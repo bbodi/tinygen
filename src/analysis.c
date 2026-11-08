@@ -1,21 +1,10 @@
 // The passes tyg_proc_end runs over a procedure's IR before lowering, and the walks over the
 // IR that the passes, the register allocator (regalloc.c) and both lowerings share.
+// tyg_proc_end (build.c) runs the passes in order and says what each is for.
 
-TG_ARRAY(tgI8Array, i8);
-TG_ARRAY(tgMemArray, tgMem);
-
-// An array of n zeroed items in the current arena.
-#define tg_array_make(a, n) do { \
-	memset((a), 0, sizeof(*(a))); \
-	(a)->arena = tg_arena(); \
-	tg_array_resize((a), (n)); \
-} while (0)
-
-// An array of n zeroed items in the current arena, with room for c.
-#define tg_array_make_cap(a, n, c) do { \
-	tg_array_make((a), (n)); \
-	tg_array_reserve((a), (c)); \
-} while (0)
+////////////////////////////////////////////////////////////////
+// IR walks
+////////////////////////////////////////////////////////////////
 
 // f(ctx, vreg, is_def). tg_for_each_vreg is inlined into its callers, so that each pass
 // calls its f directly or inlines it: the passes visit every operand of every instruction.
@@ -217,6 +206,10 @@ TG_INTERNAL bool tg_op_is_pure(tgOp op) {
 	return false;
 }
 
+////////////////////////////////////////////////////////////////
+// Promotable locals, for the register allocator
+////////////////////////////////////////////////////////////////
+
 // The scalar locals that can live in a register, heaviest first. A local qualifies when
 // every access is a plain whole-value load or store, all int or all float, so nothing can see
 // its memory. `is_float` tells which locals hold a float.
@@ -410,6 +403,10 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other
 	tg_array_free(&in_loop);
 	tg_array_free(&order);
 }
+
+////////////////////////////////////////////////////////////////
+// The cleanup pass
+////////////////////////////////////////////////////////////////
 
 // Removes what the builder leaves unused: pure values and frame loads that nothing reads,
 // stores to frame locals that nothing reads, and stores that a later store in the same block
@@ -623,6 +620,10 @@ TG_INTERNAL void tg_cleanup_proc(tgProc *p) {
 	tg_array_free(&C.work);
 }
 
+////////////////////////////////////////////////////////////////
+// The constant locals pass
+////////////////////////////////////////////////////////////////
+
 // A local that is no debug variable, whose address nothing takes, and that one store sets to a
 // constant, holds that constant wherever it is read: its loads become the constant, which the
 // lowerings put in an instruction's immediate or make at its use. A counted loop's bound
@@ -695,6 +696,10 @@ done:
 	tg_array_free(&stores);
 	tg_array_free(&value);
 }
+
+////////////////////////////////////////////////////////////////
+// The repeated loads pass
+////////////////////////////////////////////////////////////////
 
 // A load that repeats an earlier one in its block, from the same address with nothing between
 // that may write memory, becomes a copy of the earlier one's value: a loop body that reads a slice
@@ -834,6 +839,10 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p) {
 	tg_array_free(&rc.def_block);
 	tg_array_free(&escaped);
 }
+
+////////////////////////////////////////////////////////////////
+// The memory copies pass
+////////////////////////////////////////////////////////////////
 
 // A memcopy into a frame local T makes T a copy of its source S until either is written. When
 // nothing but memcopies takes T's address, T's reads in the rest of the block read S instead: a
@@ -1306,6 +1315,10 @@ TG_INTERNAL void tg__rename_uses(tgProc *p, tgInstr *in, u32 const *map) {
 #undef TG_RN_MEM
 }
 
+////////////////////////////////////////////////////////////////
+// The copies pass
+////////////////////////////////////////////////////////////////
+
 // A copy of a vreg defined earlier in the same block goes away: its readers read the source.
 // Both must be defined once, and nothing in the block may read the copy before it is made (a
 // value from the previous trip around a loop), so the source holds the copy's value wherever the
@@ -1350,7 +1363,6 @@ TG_INTERNAL bool tg__same_value(tgProc *p, u32 x, u32 y) {
 	tgVregInfo const *a = &p->vinfo.data[x], *b = &p->vinfo.data[y];
 	return a->is_k && b->is_k && a->k == b->k && p->vregs.data[x] == p->vregs.data[y];
 }
-
 
 TG_INTERNAL void tg__forward_count(void *ctx, u32 v, bool is_def) {
 	tgForward *F = (tgForward *)ctx;
@@ -1460,6 +1472,10 @@ done:
 	tg_array_free(&F.early);
 }
 
+////////////////////////////////////////////////////////////////
+// The load pairs pass
+////////////////////////////////////////////////////////////////
+
 // arm64: two loads of adjacent 1, 2 or 4 byte integers in a statement become one load of both,
 // split in registers. An image kernel reads three neighbours per row, and loads, not arithmetic,
 // limit how fast it runs: three loads and an add take longer than two loads, a shift, a mask and
@@ -1467,6 +1483,8 @@ done:
 // starts a line, so the debugger sees nothing move. Both bytes of the wider load are read anyway,
 // so it touches no memory the two did not. Only memory through a pointer takes part: the frame's
 // locals are mostly read soon after their stores, and a load spanning two stores waits for both.
+
+// Defined by ir.c, later in the unity build.
 TG_INTERNAL u32 tg_new_vreg(tgProc *p, tgType t);
 
 typedef struct tgPairCount { tgI32Array defs; } tgPairCount;

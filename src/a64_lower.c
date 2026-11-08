@@ -340,7 +340,7 @@ TG_INTERNAL bool a64_is_const(a64Lower *L, u32 v, i64 *value) {
 	return true;
 }
 
-// `scratch` was a default argument of A64_TA.
+// Defined below; a64_src and it call each other. `scratch` was a default argument of A64_TA.
 TG_INTERNAL a64Addr a64_mem(a64Lower *L, tgMem m, u8 scratch);
 
 // An x register holding v: its own, or `scratch` loaded with it. Narrow values come

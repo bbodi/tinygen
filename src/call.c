@@ -1,7 +1,6 @@
 // The public calls, and C varargs for each ABI: the variadic arguments of a call, and
 // va_start and va_arg in a variadic procedure.
 
-
 ////////////////////////////////////////////////////////////////
 // Calls
 ////////////////////////////////////////////////////////////////
@@ -192,10 +191,32 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 }
 
 ////////////////////////////////////////////////////////////////
+// C varargs: what the SysV and arm64 forms share
+////////////////////////////////////////////////////////////////
+
+TG_INTERNAL bool tg_va_check(tgProc *p, u32 ap) {
+	if (!tg_ptr_check(p, ap)) return false;
+	return true;
+}
+
+// The next argument from the overflow area, its address stored to res.
+TG_INTERNAL void tg_va_arg_overflow(tgProc *p, u32 ap, tyg_type const *t, tgMem res, bool advance) {
+	tgMem ov_m = tg_mem(tgMem_Reg, ap, 8);
+	u32 ov = tg_load(p, tgType_I64, ov_m);
+	if (t->align > 8) {
+		ov = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, ov, t->align-1), tg_iconst(p, tgType_I64, -t->align));
+	}
+	tg_store(p, tgType_I64, res, ov);
+	if (advance) {
+		tg_store(p, tgType_I64, ov_m, tg_ptr_add_const(p, ov, tg_align_up(t->size, 8)));
+	}
+}
+
+////////////////////////////////////////////////////////////////
 // C varargs, Win64
 //
 // The va_list is a char * into the 8 byte slots of the arguments: the home slots of rcx, rdx,
-// r8 and r9 in the shadow area, which the prologue fills (see tg_win64_va_spill), then the
+// r8 and r9 in the shadow area, which the prologue fills (see x64_win64_va_spill), then the
 // stack arguments right above them. A value of 1, 2, 4 or 8 bytes is in its slot, any other
 // is passed by reference: the slot holds a pointer to it.
 ////////////////////////////////////////////////////////////////
@@ -218,22 +239,136 @@ TG_INTERNAL u32 tg_win64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
 }
 
 ////////////////////////////////////////////////////////////////
-// C varargs, SysV x86-64
+// C varargs, arm64
+//
+// macOS: the va_list is a char * to the next argument on the stack. Every vararg sits in
+// 8 byte slots, an aggregate of up to 16 bytes or a float aggregate as its bytes (aligned
+// to 16 when its type is), a larger one as a pointer to a copy.
+//
+// Linux (AAPCS64): the va_list is {void *stack; void *gr_top; void *vr_top; i32 gr_offs;
+// i32 vr_offs;}. The offsets count up from minus the size of the unused part of each half
+// of the register save area (see tg_a64_va_save_area) to 0; va_arg takes an argument from
+// there while the registers its class needs last, then from the stack, like clang's
+// EmitAAPCSVAArg.
+////////////////////////////////////////////////////////////////
+
+TG_INTERNAL void tg_a64_va_start(tgProc *p, u32 ap) {
+	tgAbiFunc *abi = p->abi;
+	u32 stack = tg_lea_mem(p, tg_mem(tgMem_Incoming, 0, (i32)tg_align_up(abi->stack_size, 8)));
+	if (tg_is_darwin()) {
+		tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 0), stack);
+		return;
+	}
+	TG_ASSERT(p->va_save_local >= 0);
+	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 0), stack);
+	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 8), tg_lea_mem(p, tg_mem(tgMem_Local, (u32)p->va_save_local, TG_A64_VA_GR_SIZE)));
+	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 16), tg_lea_mem(p, tg_mem(tgMem_Local, (u32)p->va_save_local, TG_A64_VA_SAVE_SIZE)));
+	tg_store(p, tgType_I32, tg_mem(tgMem_Reg, ap, 24), tg_iconst(p, tgType_I32, -8*(8 - abi->gpr_count)));
+	tg_store(p, tgType_I32, tg_mem(tgMem_Reg, ap, 28), tg_iconst(p, tgType_I32, -16*(8 - abi->xmm_count)));
+}
+
+// Whether a vararg of type t is passed as a pointer to a copy: an aggregate larger than 16
+// bytes that is not a float aggregate.
+TG_INTERNAL bool tg_a64_va_indirect(tyg_type const *t) {
+	tgType base = tgType_None;
+	i64 members = 0;
+	return !tg_t_is_scalar(t) && t->size > 16 && !a64_hfa(t, &base, &members);
+}
+
+TG_INTERNAL u32 tg_a64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
+	bool indirect = tg_a64_va_indirect(t);
+	tgType base = tgType_None;
+	i64 members = 0;
+	bool hfa = !tg_t_is_scalar(t) && a64_hfa(t, &base, &members);
+	bool fpr = hfa || t->kind == tgT_F32 || t->kind == tgT_F64;
+	tgMem stack_m = tg_mem(tgMem_Reg, ap, 0);
+
+	if (tg_is_darwin()) {
+		u32 at = tg_load(p, tgType_I64, stack_m);
+		if (!indirect && t->align > 8) {
+			at = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, at, t->align-1), tg_iconst(p, tgType_I64, -t->align));
+		}
+		tg_store(p, tgType_I64, stack_m, tg_ptr_add_const(p, at, indirect ? 8 : tg_align_up(t->size, 8)));
+		if (indirect) return tg_load(p, tgType_I64, tg_mem(tgMem_Reg, at, 0));
+		return at;
+	}
+
+	{
+		// the register save area
+		i32 reg_size = indirect ? 8 : fpr ? 16*(hfa ? (i32)members : 1) : (i32)tg_align_up(t->size, 8);
+		tgMem offs_m = tg_mem(tgMem_Reg, ap, fpr ? 28 : 24);
+		tgMem top_m = tg_mem(tgMem_Reg, ap, fpr ? 16 : 8);
+		tgBlock *maybe_reg, *in_reg, *on_stack, *join;
+		tgMem res;
+		u32 offs, new_offs, addr, on;
+
+		if (t->size == 0) {
+			// nothing was passed
+			return tg_load(p, tgType_I64, stack_m);
+		}
+		// where the argument's address goes from the paths
+		res = tg_mem(tgMem_Local, (u32)tg_add_local_raw(p, 8, 8), 0);
+		maybe_reg = tg_new_block(p);
+		in_reg    = tg_new_block(p);
+		on_stack  = tg_new_block(p);
+		join      = tg_new_block(p);
+		offs = tg_load(p, tgType_I32, offs_m);
+
+		if (!fpr && !indirect && t->align > 8) {
+			// an even register pair
+			offs = tg_binop(p, tgOp_And, tgType_I32, tg_binop(p, tgOp_Add, tgType_I32, offs, tg_iconst(p, tgType_I32, 15)), tg_iconst(p, tgType_I32, -16));
+		}
+		// a negative offset is in the save area, else every register of the class is used
+		tg_branch(p, tg_cmp(p, tgCond_SGE, tgType_I32, offs, tg_iconst(p, tgType_I32, 0)), on_stack, maybe_reg);
+
+		// the offset moves past the argument's registers, whether they hold it or not
+		tg_start_block(p, maybe_reg, true);
+		new_offs = tg_binop(p, tgOp_Add, tgType_I32, offs, tg_iconst(p, tgType_I32, reg_size));
+		tg_store(p, tgType_I32, offs_m, new_offs);
+		tg_branch(p, tg_cmp(p, tgCond_SLE, tgType_I32, new_offs, tg_iconst(p, tgType_I32, 0)), in_reg, on_stack);
+
+		tg_start_block(p, in_reg, true);
+		addr = tg_binop(p, tgOp_Add, tgType_I64, tg_load(p, tgType_I64, top_m), tg_convop(p, tgOp_Sext, tgType_I64, tgType_I32, offs));
+		if (indirect) {
+			addr = tg_load(p, tgType_I64, tg_mem(tgMem_Reg, addr, 0));
+		} else if (hfa && members > 1) {
+			// the members are 16 bytes apart in the save area, put them together
+			i32 bsize = tg_type_size(base);
+			i64 i;
+			tgMem tmp = tg_mem(tgMem_Local, (u32)tg_add_local_raw(p, tg_align_up(t->size, 8), tg_max(t->align, (i64)8)), 0);
+			for (i = 0; i < members; i++) {
+				u32 v = tg_load(p, base, tg_mem(tgMem_Reg, addr, (i32)(16*i)));
+				tg_store(p, base, tg_mem_offset(tmp, i*bsize), v);
+			}
+			addr = tg_lea_mem(p, tmp);
+		}
+		tg_store(p, tgType_I64, res, addr);
+		tg_jump(p, join);
+
+		// from the stack
+		tg_start_block(p, on_stack, true);
+		on = tg_load(p, tgType_I64, stack_m);
+		if (!indirect && t->align > 8) {
+			on = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, on, 15), tg_iconst(p, tgType_I64, -16));
+		}
+		tg_store(p, tgType_I64, stack_m, tg_ptr_add_const(p, on, indirect ? 8 : tg_align_up(t->size, 8)));
+		if (indirect) on = tg_load(p, tgType_I64, tg_mem(tgMem_Reg, on, 0));
+		tg_store(p, tgType_I64, res, on);
+		tg_jump(p, join);
+
+		tg_start_block(p, join, true);
+		return tg_load(p, tgType_I64, res);
+	}
+}
+
+////////////////////////////////////////////////////////////////
+// C varargs, SysV x86-64, and the public calls, which pick the ABI
 //
 // The va_list is {u32 gp_offset; u32 fp_offset; void *overflow_arg_area; void *reg_save_area;}.
 // The prologue spills the argument registers the fixed parameters leave into the procedure's
 // register save area (see tg_va_save_area), and va_arg takes an argument from there while the
 // registers its class needs last, then from the stack.
 ////////////////////////////////////////////////////////////////
-
-TG_INTERNAL bool tg_va_check(tgProc *p, u32 ap) {
-	if (!tg_ptr_check(p, ap)) return false;
-	return true;
-}
-
-// The arm64 forms, below.
-TG_INTERNAL void tg_a64_va_start(tgProc *p, u32 ap);
-TG_INTERNAL u32  tg_a64_va_arg(tgProc *p, u32 ap, tyg_type const *t);
 
 void tyg_va_start(tyg_proc *p, tyg_val ap) {
 	tgAbiFunc *abi;
@@ -262,19 +397,6 @@ void tyg_va_start(tyg_proc *p, tyg_val ap) {
 	tg_store(p, tgType_I32, tg_mem(tgMem_Reg, ap, 4), tg_iconst(p, tgType_I32, TG_VA_GP_END + 16*abi->xmm_count));
 	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 8), tg_lea_mem(p, tg_mem(tgMem_Incoming, 0, abi->stack_size)));
 	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 16), tg_lea_mem(p, tg_mem(tgMem_Local, (u32)p->va_save_local, 0)));
-}
-
-// The next argument from the overflow area, its address stored to res.
-TG_INTERNAL void tg_va_arg_overflow(tgProc *p, u32 ap, tyg_type const *t, tgMem res, bool advance) {
-	tgMem ov_m = tg_mem(tgMem_Reg, ap, 8);
-	u32 ov = tg_load(p, tgType_I64, ov_m);
-	if (t->align > 8) {
-		ov = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, ov, t->align-1), tg_iconst(p, tgType_I64, -t->align));
-	}
-	tg_store(p, tgType_I64, res, ov);
-	if (advance) {
-		tg_store(p, tgType_I64, ov_m, tg_ptr_add_const(p, ov, tg_align_up(t->size, 8)));
-	}
 }
 
 tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
@@ -417,127 +539,4 @@ void tyg_va_copy(tyg_proc *p, tyg_val dst, tyg_val src) {
 	if (tg_is_arm64()) size = tg_is_darwin() ? 8 : TG_A64_VA_LIST_SIZE;
 	if (tg_is_win64()) size = 8;
 	tg_memcopy(p, tg_mem(tgMem_Reg, dst, 0), tg_mem(tgMem_Reg, src, 0), size);
-}
-
-////////////////////////////////////////////////////////////////
-// C varargs, arm64
-//
-// macOS: the va_list is a char * to the next argument on the stack. Every vararg sits in
-// 8 byte slots, an aggregate of up to 16 bytes or a float aggregate as its bytes (aligned
-// to 16 when its type is), a larger one as a pointer to a copy.
-//
-// Linux (AAPCS64): the va_list is {void *stack; void *gr_top; void *vr_top; i32 gr_offs;
-// i32 vr_offs;}. The offsets count up from minus the size of the unused part of each half
-// of the register save area (see tg_a64_va_save_area) to 0; va_arg takes an argument from
-// there while the registers its class needs last, then from the stack, like clang's
-// EmitAAPCSVAArg.
-////////////////////////////////////////////////////////////////
-
-TG_INTERNAL void tg_a64_va_start(tgProc *p, u32 ap) {
-	tgAbiFunc *abi = p->abi;
-	u32 stack = tg_lea_mem(p, tg_mem(tgMem_Incoming, 0, (i32)tg_align_up(abi->stack_size, 8)));
-	if (tg_is_darwin()) {
-		tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 0), stack);
-		return;
-	}
-	TG_ASSERT(p->va_save_local >= 0);
-	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 0), stack);
-	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 8), tg_lea_mem(p, tg_mem(tgMem_Local, (u32)p->va_save_local, TG_A64_VA_GR_SIZE)));
-	tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 16), tg_lea_mem(p, tg_mem(tgMem_Local, (u32)p->va_save_local, TG_A64_VA_SAVE_SIZE)));
-	tg_store(p, tgType_I32, tg_mem(tgMem_Reg, ap, 24), tg_iconst(p, tgType_I32, -8*(8 - abi->gpr_count)));
-	tg_store(p, tgType_I32, tg_mem(tgMem_Reg, ap, 28), tg_iconst(p, tgType_I32, -16*(8 - abi->xmm_count)));
-}
-
-// Whether a vararg of type t is passed as a pointer to a copy: an aggregate larger than 16
-// bytes that is not a float aggregate.
-TG_INTERNAL bool tg_a64_va_indirect(tyg_type const *t) {
-	tgType base = tgType_None;
-	i64 members = 0;
-	return !tg_t_is_scalar(t) && t->size > 16 && !a64_hfa(t, &base, &members);
-}
-
-TG_INTERNAL u32 tg_a64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
-	bool indirect = tg_a64_va_indirect(t);
-	tgType base = tgType_None;
-	i64 members = 0;
-	bool hfa = !tg_t_is_scalar(t) && a64_hfa(t, &base, &members);
-	bool fpr = hfa || t->kind == tgT_F32 || t->kind == tgT_F64;
-	tgMem stack_m = tg_mem(tgMem_Reg, ap, 0);
-
-	if (tg_is_darwin()) {
-		u32 at = tg_load(p, tgType_I64, stack_m);
-		if (!indirect && t->align > 8) {
-			at = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, at, t->align-1), tg_iconst(p, tgType_I64, -t->align));
-		}
-		tg_store(p, tgType_I64, stack_m, tg_ptr_add_const(p, at, indirect ? 8 : tg_align_up(t->size, 8)));
-		if (indirect) return tg_load(p, tgType_I64, tg_mem(tgMem_Reg, at, 0));
-		return at;
-	}
-
-	{
-		// the register save area
-		i32 reg_size = indirect ? 8 : fpr ? 16*(hfa ? (i32)members : 1) : (i32)tg_align_up(t->size, 8);
-		tgMem offs_m = tg_mem(tgMem_Reg, ap, fpr ? 28 : 24);
-		tgMem top_m = tg_mem(tgMem_Reg, ap, fpr ? 16 : 8);
-		tgBlock *maybe_reg, *in_reg, *on_stack, *join;
-		tgMem res;
-		u32 offs, new_offs, addr, on;
-
-		if (t->size == 0) {
-			// nothing was passed
-			return tg_load(p, tgType_I64, stack_m);
-		}
-		// where the argument's address goes from the paths
-		res = tg_mem(tgMem_Local, (u32)tg_add_local_raw(p, 8, 8), 0);
-		maybe_reg = tg_new_block(p);
-		in_reg    = tg_new_block(p);
-		on_stack  = tg_new_block(p);
-		join      = tg_new_block(p);
-		offs = tg_load(p, tgType_I32, offs_m);
-
-		if (!fpr && !indirect && t->align > 8) {
-			// an even register pair
-			offs = tg_binop(p, tgOp_And, tgType_I32, tg_binop(p, tgOp_Add, tgType_I32, offs, tg_iconst(p, tgType_I32, 15)), tg_iconst(p, tgType_I32, -16));
-		}
-		// a negative offset is in the save area, else every register of the class is used
-		tg_branch(p, tg_cmp(p, tgCond_SGE, tgType_I32, offs, tg_iconst(p, tgType_I32, 0)), on_stack, maybe_reg);
-
-		// the offset moves past the argument's registers, whether they hold it or not
-		tg_start_block(p, maybe_reg, true);
-		new_offs = tg_binop(p, tgOp_Add, tgType_I32, offs, tg_iconst(p, tgType_I32, reg_size));
-		tg_store(p, tgType_I32, offs_m, new_offs);
-		tg_branch(p, tg_cmp(p, tgCond_SLE, tgType_I32, new_offs, tg_iconst(p, tgType_I32, 0)), in_reg, on_stack);
-
-		tg_start_block(p, in_reg, true);
-		addr = tg_binop(p, tgOp_Add, tgType_I64, tg_load(p, tgType_I64, top_m), tg_convop(p, tgOp_Sext, tgType_I64, tgType_I32, offs));
-		if (indirect) {
-			addr = tg_load(p, tgType_I64, tg_mem(tgMem_Reg, addr, 0));
-		} else if (hfa && members > 1) {
-			// the members are 16 bytes apart in the save area, put them together
-			i32 bsize = tg_type_size(base);
-			i64 i;
-			tgMem tmp = tg_mem(tgMem_Local, (u32)tg_add_local_raw(p, tg_align_up(t->size, 8), tg_max(t->align, (i64)8)), 0);
-			for (i = 0; i < members; i++) {
-				u32 v = tg_load(p, base, tg_mem(tgMem_Reg, addr, (i32)(16*i)));
-				tg_store(p, base, tg_mem_offset(tmp, i*bsize), v);
-			}
-			addr = tg_lea_mem(p, tmp);
-		}
-		tg_store(p, tgType_I64, res, addr);
-		tg_jump(p, join);
-
-		// from the stack
-		tg_start_block(p, on_stack, true);
-		on = tg_load(p, tgType_I64, stack_m);
-		if (!indirect && t->align > 8) {
-			on = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, on, 15), tg_iconst(p, tgType_I64, -16));
-		}
-		tg_store(p, tgType_I64, stack_m, tg_ptr_add_const(p, on, indirect ? 8 : tg_align_up(t->size, 8)));
-		if (indirect) on = tg_load(p, tgType_I64, tg_mem(tgMem_Reg, on, 0));
-		tg_store(p, tgType_I64, res, on);
-		tg_jump(p, join);
-
-		tg_start_block(p, join, true);
-		return tg_load(p, tgType_I64, res);
-	}
 }

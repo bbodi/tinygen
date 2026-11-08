@@ -1,8 +1,9 @@
-// Primitives the rest of tinygen is written in: sized integers, strings, growable
-// arrays, hash maps and the per-thread arena.
+// Primitives the rest of tinygen is written in: sized integers, strings, the per-thread
+// arena, growable arrays, byte buffers and hash maps.
 //
 // tinygen is a unity build: tinygen.c includes every other .c file, so everything
-// that is not public API is static.
+// that is not public API is static. Names start with tg_ (types with tg) where the code is
+// shared, and with x64_ or a64_ in the files of one architecture.
 #ifndef TG_BASE_H
 #define TG_BASE_H
 
@@ -58,6 +59,7 @@ TG_NORETURN TG_INTERNAL void tg_assert_fail(char const *file, int line, char con
 #define tg_max(a, b) ((a) > (b) ? (a) : (b))
 #define tg_min(a, b) ((a) < (b) ? (a) : (b))
 #define tg_clamp(x, lo, hi) tg_min(tg_max((x), (lo)), (hi))
+#define tg_swap(T, a, b) do { T tg__swap_tmp = (a); (a) = (b); (b) = tg__swap_tmp; } while (0)
 
 TG_INTERNAL i64 tg_align_up(i64 x, i64 a) { return (x + a - 1) & ~(a - 1); }
 // x rounded up to a multiple of a, which need not be a power of two. Unlike tg_align_up, a
@@ -279,6 +281,19 @@ TG_INTERNAL void tg__array_grow(void **data, isize *cap, tgArena *arena, isize n
 #define tg_array_clear(a) ((a)->count = 0)
 #define tg_array_free(a)  do { if (!(a)->arena) free((a)->data); (a)->data = NULL; (a)->count = (a)->cap = 0; } while (0)
 
+// An array of n zeroed items in the current arena.
+#define tg_array_make(a, n) do { \
+	memset((a), 0, sizeof(*(a))); \
+	(a)->arena = tg_arena(); \
+	tg_array_resize((a), (n)); \
+} while (0)
+
+// An array of n zeroed items in the current arena, with room for c.
+#define tg_array_make_cap(a, n, c) do { \
+	tg_array_make((a), (n)); \
+	tg_array_reserve((a), (c)); \
+} while (0)
+
 // A view of items owned elsewhere.
 #define TG_SLICE(Name, T) typedef struct Name { T *data; isize count; } Name
 
@@ -293,6 +308,7 @@ TG_INTERNAL void tg__array_grow(void **data, isize *cap, tgArena *arena, isize n
 } while (0)
 
 TG_ARRAY(tgBytes, u8);
+TG_ARRAY(tgI8Array, i8);
 TG_ARRAY(tgI32Array, i32);
 TG_ARRAY(tgI64Array, i64);
 TG_ARRAY(tgU32Array, u32);
@@ -302,6 +318,51 @@ TG_ARRAY(tgStringArray, tgString);
 TG_SLICE(tgI32Slice, i32);
 TG_SLICE(tgI64Slice, i64);
 TG_SLICE(tgU8Slice, u8);
+
+////////////////////////////////////////////////////////////////
+// Byte buffers: tgb_ appends to a tgBytes, little endian. The object and debug info
+// writers are written in these.
+////////////////////////////////////////////////////////////////
+
+TG_INTERNAL void tgb_u8 (tgBytes *b, u8  v) { tg_array_add(b, v); }
+TG_INTERNAL void tgb_u16(tgBytes *b, u16 v) { tg_array_add_elems(b, (u8 *)&v, 2); }
+TG_INTERNAL void tgb_u32(tgBytes *b, u32 v) { tg_array_add_elems(b, (u8 *)&v, 4); }
+TG_INTERNAL void tgb_u64(tgBytes *b, u64 v) { tg_array_add_elems(b, (u8 *)&v, 8); }
+TG_INTERNAL void tgb_bytes(tgBytes *b, void const *p, isize n) { if (n > 0) tg_array_add_elems(b, (u8 const *)p, n); }
+TG_INTERNAL void tgb_str(tgBytes *b, tgString s) {
+	tgb_bytes(b, s.text, s.len);
+	tg_array_add(b, (u8)0);
+}
+TG_INTERNAL void tgb_cstr(tgBytes *b, char const *s) {
+	tgb_str(b, tg_str(s));
+}
+TG_INTERNAL void tgb_uleb(tgBytes *b, u64 v) {
+	do {
+		u8 byte = v & 0x7f;
+		v >>= 7;
+		if (v != 0) byte |= 0x80;
+		tg_array_add(b, byte);
+	} while (v != 0);
+}
+TG_INTERNAL void tgb_sleb(tgBytes *b, i64 v) {
+	bool more = true;
+	while (more) {
+		u8 byte = v & 0x7f;
+		v >>= 7;
+		if ((v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0)) {
+			more = false;
+		} else {
+			byte |= 0x80;
+		}
+		tg_array_add(b, byte);
+	}
+}
+TG_INTERNAL void tgb_align(tgBytes *b, isize align, u8 fill) {
+	while (b->count % align != 0) tg_array_add(b, fill);
+}
+TG_INTERNAL void tgb_patch_u32(tgBytes *b, isize at, u32 v) {
+	memmove(b->data + at, &v, 4);
+}
 
 ////////////////////////////////////////////////////////////////
 // Hash maps: u64 keys (integers, pointers) and string keys, i64 values.

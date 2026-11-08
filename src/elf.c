@@ -33,6 +33,10 @@ enum {
 	TG_R_AARCH64_TLSDESC_CALL                = 569,
 };
 
+////////////////////////////////////////////////////////////////
+// Call frame information
+////////////////////////////////////////////////////////////////
+
 // DW_CFA_offset of a register saved at cfa-8*n, for registers past the 6 bit short form too
 TG_INTERNAL void tg_cfa_offset(tgBytes *b, u32 reg, u64 n) {
 	if (reg < 64) {
@@ -52,6 +56,10 @@ TG_INTERNAL void tg_cfa_advance(tgBytes *b, u32 delta) {
 		tgb_u8(b, 0x03); tgb_u8(b, (u8)delta); tgb_u8(b, (u8)(delta >> 8)); // advance_loc2
 	}
 }
+
+////////////////////////////////////////////////////////////////
+// Sections and relocations
+////////////////////////////////////////////////////////////////
 
 // relocations for the sections this file builds (debug info, eh_frame)
 typedef struct tgExtraReloc {

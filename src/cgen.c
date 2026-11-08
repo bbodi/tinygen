@@ -542,6 +542,7 @@ TG_INTERNAL tyg_sig const *tg_c_sym_sig(tgModule *m, i32 sym) {
 // Types
 ////////////////////////////////////////////////////////////////
 
+// Defined below; tg_c_type_decl and it call each other.
 TG_INTERNAL i32 tg_c_record(tgModule *m, tyg_type const *t);
 
 // The tgMem tag of an access printed as type t at `offset` in `outer`, interned: the
@@ -925,6 +926,7 @@ TG_INTERNAL void tg_c_dt_decl(tgModule *m, tgBytes *b, tyg_dtype const *t, char 
 	tg_array_free(&d);
 }
 
+// Defined below; tg_c_dt_declare and it call each other.
 TG_INTERNAL void tg_c_dt_define(tgModule *m, tyg_dtype const *t);
 
 // Makes t nameable in the C: appends what its spelling names to m->c_dtypes. A record
@@ -1539,28 +1541,6 @@ path:
 	}
 }
 
-TG_INTERNAL void tg_c_mem(tgProc *p, tgBytes *b, tgMem m);
-
-// Prints the lvalue of the tagged access to m, see tg_c_lvalue: the outer type's address
-// is the memory operand's less the path's offset.
-TG_INTERNAL void tg_c_mem_lvalue(tgProc *p, tgBytes *b, tgMem m) {
-	tgBytes addr;
-	tgCTag ct = tg_c_tags(p->m, m.tag);
-	memset(&addr, 0, sizeof(addr));
-	m.offset -= (i32)ct.offset;
-	if (m.kind == tgMem_Local && m.offset == 0 && p->locals.data[m.base].type == ct.outer &&
-	    ct.outer->kind == tgT_Record && ct.outer != ct.type) {
-		char nm[80];   // a field of a typed local of the record: lN.f, name.f
-		if (p->c_names[m.base].len > 0) snprintf(nm, sizeof(nm), "=%s", p->c_names[m.base].text);
-		else snprintf(nm, sizeof(nm), "=l%u", m.base);
-		tg_c_lvalue(p, b, m.tag, nm, (isize)strlen(nm), true);
-		return;
-	}
-	tg_c_mem(p, &addr, m);
-	tg_c_lvalue(p, b, m.tag, (char const *)addr.data, addr.count, true);
-	tg_array_free(&addr);
-}
-
 // Prints a memory operand as a char * expression.
 TG_INTERNAL void tg_c_mem(tgProc *p, tgBytes *b, tgMem m) {
 	char off[32] = "";
@@ -1583,6 +1563,26 @@ TG_INTERNAL void tg_c_mem(tgProc *p, tgBytes *b, tgMem m) {
 	tg_fail(p, "C output: incoming stack memory is not supported");
 }
 
+// Prints the lvalue of the tagged access to m, see tg_c_lvalue: the outer type's address
+// is the memory operand's less the path's offset.
+TG_INTERNAL void tg_c_mem_lvalue(tgProc *p, tgBytes *b, tgMem m) {
+	tgBytes addr;
+	tgCTag ct = tg_c_tags(p->m, m.tag);
+	memset(&addr, 0, sizeof(addr));
+	m.offset -= (i32)ct.offset;
+	if (m.kind == tgMem_Local && m.offset == 0 && p->locals.data[m.base].type == ct.outer &&
+	    ct.outer->kind == tgT_Record && ct.outer != ct.type) {
+		char nm[80];   // a field of a typed local of the record: lN.f, name.f
+		if (p->c_names[m.base].len > 0) snprintf(nm, sizeof(nm), "=%s", p->c_names[m.base].text);
+		else snprintf(nm, sizeof(nm), "=l%u", m.base);
+		tg_c_lvalue(p, b, m.tag, nm, (isize)strlen(nm), true);
+		return;
+	}
+	tg_c_mem(p, &addr, m);
+	tg_c_lvalue(p, b, m.tag, (char const *)addr.data, addr.count, true);
+	tg_array_free(&addr);
+}
+
 // Whether an access's tag, if any, names a scalar as a whole: the access is the same as an
 // untagged one of its size.
 TG_INTERNAL bool tg_c_whole_tag(tgModule *m, u32 tag) {
@@ -1601,7 +1601,21 @@ TG_INTERNAL tyg_type const *tg_c_whole_local(tgProc *p, tgMem m, i32 size, tgTyp
 	return fl == lfl ? lt : NULL;
 }
 
-TG_INTERNAL tyg_dtype const *tg_c_local_dtype(tgProc *p, i32 local);
+// The debug variable that names a local alone: not through a pointer, nor with others.
+TG_INTERNAL tgDebugVar const *tg_c_local_var(tgProc *p, i32 local) {
+	tgDebugVar const *found = NULL;
+	for (isize i = 0; i < p->debug_vars.count; i++) {
+		tgDebugVar const *v = &p->debug_vars.data[i];
+		if (v->local != local) continue;
+		if (found != NULL || v->by_ref) return NULL;
+		found = v;
+	}
+	return found;
+}
+
+TG_INTERNAL tyg_dtype const *tg_c_local_dtype(tgProc *p, i32 local) {
+	return tg_c_local_var(p, local)->type;
+}
 
 // The debug type of the named local a load or store of `size` bytes of vreg type t reads or writes
 // whole, as its C variable (`v = f`, `f = (T)v`), or NULL; *kind its scalar kind: tgT_Int, tgT_Ptr
@@ -1937,7 +1951,7 @@ TG_INTERNAL void tg_c_structs(tgProc *p) {
 	}
 }
 
-// A tyg_switch's chain of tests as one switch on its value, which the C names unsigned: each case
+// A tyg_branch_table's chain of tests as one switch on its value, which the C names unsigned: each case
 // its value's bits in the value's width.
 TG_INTERNAL void tg_c_switch(tgProc *p, tgBytes *b, tgSwitch const *sw) {
 	char iv[32];
@@ -2323,22 +2337,6 @@ TG_INTERNAL tgString tg_c_var_name(tgProc *p, tgString name, bool suffix) {
 	return out;
 }
 
-// The debug variable that names a local alone: not through a pointer, nor with others.
-TG_INTERNAL tgDebugVar const *tg_c_local_var(tgProc *p, i32 local) {
-	tgDebugVar const *found = NULL;
-	for (isize i = 0; i < p->debug_vars.count; i++) {
-		tgDebugVar const *v = &p->debug_vars.data[i];
-		if (v->local != local) continue;
-		if (found != NULL || v->by_ref) return NULL;
-		found = v;
-	}
-	return found;
-}
-
-TG_INTERNAL tyg_dtype const *tg_c_local_dtype(tgProc *p, i32 local) {
-	return tg_c_local_var(p, local)->type;
-}
-
 // The scalar parameter the entry block stores whole to the local, or -1.
 TG_INTERNAL i32 tg_c_param_stored(tgProc *p, i32 local) {
 	tgBlock const *entry = p->blocks.data[0];
@@ -2386,7 +2384,6 @@ TG_INTERNAL void tg_c_debug_names(tgProc *p) {
 		}
 	}
 }
-
 
 ////////////////////////////////////////////////////////////////
 // Expressions
@@ -3127,7 +3124,7 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 		if (blk->s_head && !p->structs.data[blk->s_head - 1].broken) tg_c_puts(&b, "\tfor (;;) {\n");
 		isize ni = blk->instrs.count;
 		tgInstr const *last = ni > 0 ? &blk->instrs.data[ni - 1] : NULL;
-		// A tyg_switch's first test: the whole chain as a switch, the later tests left unreached.
+		// A tyg_branch_table's first test: the whole chain as a switch, the later tests left unreached.
 		bool sw = blk->sw != 0 && last != NULL && last->op == tgOp_Branch;
 		for (isize ii = 0; ii < ni - (sw ? 1 : 0); ii++) tg_c_instr(p, &b, &blk->instrs.data[ii], &line, &file);
 		if (sw) {

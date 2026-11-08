@@ -11,6 +11,10 @@
 // Thread locals follow the TLV scheme: the symbol names a descriptor in __thread_vars,
 // which points at `__tlv_bootstrap` and at the initial value, the `$tlv$init` symbol.
 
+////////////////////////////////////////////////////////////////
+// The file format
+////////////////////////////////////////////////////////////////
+
 enum {
 	MACHO_CPU_TYPE_ARM64    = 0x0100000c,
 	MACHO_CPU_TYPE_X86_64   = 0x01000007,
@@ -77,7 +81,7 @@ enum {
 	MACHO_MIN_MACOS_X86_64 = (10 << 16) | (13 << 8),
 };
 
-typedef struct machoHeader {
+typedef struct tgMachoHeader {
 	u32 magic;
 	u32 cputype;
 	u32 cpusubtype;
@@ -86,9 +90,9 @@ typedef struct machoHeader {
 	u32 sizeofcmds;
 	u32 flags;
 	u32 reserved;
-} machoHeader;
+} tgMachoHeader;
 
-typedef struct machoSegmentCommand {
+typedef struct tgMachoSegmentCommand {
 	u32  cmd;
 	u32  cmdsize;
 	char segname[16];
@@ -100,9 +104,9 @@ typedef struct machoSegmentCommand {
 	u32  initprot;
 	u32  nsects;
 	u32  flags;
-} machoSegmentCommand;
+} tgMachoSegmentCommand;
 
-typedef struct machoSection {
+typedef struct tgMachoSection {
 	char sectname[16];
 	char segname[16];
 	u64  addr;
@@ -115,27 +119,27 @@ typedef struct machoSection {
 	u32  reserved1;
 	u32  reserved2;
 	u32  reserved3;
-} machoSection;
+} tgMachoSection;
 
-typedef struct machoBuildVersion {
+typedef struct tgMachoBuildVersion {
 	u32 cmd;
 	u32 cmdsize;
 	u32 platform;
 	u32 minos;
 	u32 sdk;
 	u32 ntools;
-} machoBuildVersion;
+} tgMachoBuildVersion;
 
-typedef struct machoSymtabCommand {
+typedef struct tgMachoSymtabCommand {
 	u32 cmd;
 	u32 cmdsize;
 	u32 symoff;
 	u32 nsyms;
 	u32 stroff;
 	u32 strsize;
-} machoSymtabCommand;
+} tgMachoSymtabCommand;
 
-typedef struct machoDysymtabCommand {
+typedef struct tgMachoDysymtabCommand {
 	u32 cmd;
 	u32 cmdsize;
 	u32 ilocalsym;
@@ -145,84 +149,88 @@ typedef struct machoDysymtabCommand {
 	u32 iundefsym;
 	u32 nundefsym;
 	u32 rest[12];
-} machoDysymtabCommand;
+} tgMachoDysymtabCommand;
 
 // packed like the file's nlist_64: 16 bytes, n_value at 8
-typedef struct machoNlist {
+typedef struct tgMachoNlist {
 	u32 n_strx;
 	u8  n_type;
 	u8  n_sect;
 	u16 n_desc;
 	u64 n_value;
-} machoNlist;
+} tgMachoNlist;
 
-typedef struct machoReloc {
+typedef struct tgMachoReloc {
 	i32 r_address;
 	u32 r_info; // symbolnum:24, pcrel:1, length:2, extern:1, type:4
-} machoReloc;
+} tgMachoReloc;
+
+////////////////////////////////////////////////////////////////
+// The writer
+////////////////////////////////////////////////////////////////
 
 // A relocation before the symbol table is ordered: `sym` indexes the output symbols,
 // or the output sections when `by_section`.
-typedef struct machoPendingReloc {
+typedef struct tgMachoPendingReloc {
 	i32  address;
 	i32  sym;
 	u32  type;
 	bool pcrel;
 	u32  length; // log2 of the size
 	bool by_section;
-} machoPendingReloc;
+} tgMachoPendingReloc;
 
-TG_ARRAY(machoPendingRelocArray, machoPendingReloc);
+TG_ARRAY(tgMachoPendingRelocArray, tgMachoPendingReloc);
 
-typedef i32 machoOutSection;
+typedef i32 tgMachoOutSection;
 enum {
-	machoOut_Text,
-	machoOut_Const,      // read only data without relocations
-	machoOut_DataConst,  // read only data with relocations
-	machoOut_Data,
-	machoOut_ThreadVars,
-	machoOut_ThreadData,
-	machoOut_DebugAbbrev,
-	machoOut_DebugInfo,
-	machoOut_DebugLine,
-	machoOut_DebugRanges,
-	machoOut_CompactUnwind,
-	machoOut_Bss,        // the zerofill sections come last
-	machoOut_ThreadBss,
-	machoOut_COUNT,
+	tgMachoOut_Text,
+	tgMachoOut_Const,      // read only data without relocations
+	tgMachoOut_DataConst,  // read only data with relocations
+	tgMachoOut_Data,
+	tgMachoOut_ThreadVars,
+	tgMachoOut_ThreadData,
+	tgMachoOut_DebugAbbrev,
+	tgMachoOut_DebugInfo,
+	tgMachoOut_DebugLine,
+	tgMachoOut_DebugRanges,
+	tgMachoOut_CompactUnwind,
+	tgMachoOut_Bss,        // the zerofill sections come last
+	tgMachoOut_ThreadBss,
+	tgMachoOut_COUNT,
 };
 
 // A symbol of the output: one of the module's, or one this writer adds.
-typedef struct machoOutSym {
+typedef struct tgMachoOutSym {
 	tgString name;   // with the leading underscore, on the heap
 	u8       n_type;
 	u16      n_desc;
 	i32      out_section; // -1 if undefined
 	i64      offset;      // within the output section
 	u32      index;       // in the symbol table
-} machoOutSym;
+} tgMachoOutSym;
 
-TG_ARRAY(machoOutSymArray, machoOutSym);
+TG_ARRAY(tgMachoOutSymArray, tgMachoOutSym);
 
 // An address in the DWARF sections, relocated against its section, or an undefined symbol.
-typedef struct machoDwarfAddr { i32 sect; i64 offset; i32 target; i64 target_offset; i32 ext_sym; } machoDwarfAddr;
-TG_ARRAY(machoDwarfAddrArray, machoDwarfAddr);
+typedef struct tgMachoDwarfAddr { i32 sect; i64 offset; i32 target; i64 target_offset; i32 ext_sym; } tgMachoDwarfAddr;
+TG_ARRAY(tgMachoDwarfAddrArray, tgMachoDwarfAddr);
 
-TG_INTERNAL void macho_set_name16(char *dst, char const *src) {
+TG_INTERNAL void tg_macho_set_name16(char *dst, char const *src) {
 	memset(dst, 0, 16);
 	isize n = (isize)strlen(src);
 	memmove(dst, src, (usize)tg_min(n, (isize)16));
 }
 
-typedef struct machoSortKey {
+typedef struct tgMachoSortKey {
 	tgString name;
 	i32      index;
-} machoSortKey;
+} tgMachoSortKey;
 
 // equal names keep their order
-TG_INTERNAL int macho_sort_key_cmp(void const *a, void const *b) {
-	machoSortKey const *x = (machoSortKey const *)a;
-	machoSortKey const *y = (machoSortKey const *)b;
+TG_INTERNAL int tg_macho_sort_key_cmp(void const *a, void const *b) {
+	tgMachoSortKey const *x = (tgMachoSortKey const *)a;
+	tgMachoSortKey const *y = (tgMachoSortKey const *)b;
 	isize n = tg_min(x->name.len, y->name.len);
 	int c = n > 0 ? memcmp(x->name.text, y->name.text, (usize)n) : 0;
 	if (c == 0) c = x->name.len < y->name.len ? -1 : x->name.len > y->name.len ? 1 : 0;
@@ -231,26 +239,26 @@ TG_INTERNAL int macho_sort_key_cmp(void const *a, void const *b) {
 }
 
 // The state the helpers of tg_write_macho share.
-typedef struct machoWriter {
-	tgModule *        m;
-	machoOutSection   rodata_out;
-	machoOutSymArray  out_syms;
-} machoWriter;
+typedef struct tgMachoWriter {
+	tgModule *         m;
+	tgMachoOutSection  rodata_out;
+	tgMachoOutSymArray out_syms;
+} tgMachoWriter;
 
-TG_INTERNAL i32 macho_out_section_of(machoWriter *w, tgSection s) {
+TG_INTERNAL i32 tg_macho_out_section_of(tgMachoWriter *w, tgSection s) {
 	switch (s) {
-	case tgSection_Text:   return machoOut_Text;
+	case tgSection_Text:   return tgMachoOut_Text;
 	case tgSection_Rodata: return w->rodata_out;
-	case tgSection_Data:   return machoOut_Data;
-	case tgSection_Bss:    return machoOut_Bss;
-	case tgSection_TData:  return machoOut_ThreadData;
-	case tgSection_TBss:   return machoOut_ThreadBss;
+	case tgSection_Data:   return tgMachoOut_Data;
+	case tgSection_Bss:    return tgMachoOut_Bss;
+	case tgSection_TData:  return tgMachoOut_ThreadData;
+	case tgSection_TBss:   return tgMachoOut_ThreadBss;
 	}
 	return -1;
 }
 
-TG_INTERNAL i32 macho_add_sym(machoWriter *w, tgString name, char const *prefix, char const *suffix) {
-	machoOutSym os;
+TG_INTERNAL i32 tg_macho_add_sym(tgMachoWriter *w, tgString name, char const *prefix, char const *suffix) {
+	tgMachoOutSym os;
 	memset(&os, 0, sizeof(os));
 	isize pl = (isize)strlen(prefix), sl = (isize)strlen(suffix);
 	isize len = pl + name.len + sl;
@@ -266,8 +274,8 @@ TG_INTERNAL i32 macho_add_sym(machoWriter *w, tgString name, char const *prefix,
 	return (i32)(w->out_syms.count - 1);
 }
 
-TG_INTERNAL machoPendingReloc macho_pending_reloc(i32 address, i32 sym, u32 type, bool pcrel, u32 length, bool by_section) {
-	machoPendingReloc r;
+TG_INTERNAL tgMachoPendingReloc tg_macho_pending_reloc(i32 address, i32 sym, u32 type, bool pcrel, u32 length, bool by_section) {
+	tgMachoPendingReloc r;
 	r.address = address;
 	r.sym = sym;
 	r.type = type;
@@ -279,17 +287,17 @@ TG_INTERNAL machoPendingReloc macho_pending_reloc(i32 address, i32 sym, u32 type
 
 // Writes the module as a Mach-O relocatable object into `out`.
 TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
-	tgBytes sec[machoOut_COUNT];
-	i64 sec_size[machoOut_COUNT];
-	i64 sec_align[machoOut_COUNT];
-	machoPendingRelocArray sec_relocs[machoOut_COUNT];
+	tgBytes sec[tgMachoOut_COUNT];
+	i64 sec_size[tgMachoOut_COUNT];
+	i64 sec_align[tgMachoOut_COUNT];
+	tgMachoPendingRelocArray sec_relocs[tgMachoOut_COUNT];
 	memset(sec, 0, sizeof(sec));
 	memset(sec_size, 0, sizeof(sec_size));
 	memset(sec_relocs, 0, sizeof(sec_relocs));
-	for (isize i = 0; i < machoOut_COUNT; i++) sec_align[i] = 1;
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) sec_align[i] = 1;
 
 	bool arm64 = tg_is_arm64();
-	machoWriter w;
+	tgMachoWriter w;
 	memset(&w, 0, sizeof(w));
 	w.m = m;
 
@@ -297,23 +305,23 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	for (isize i = 0; i < m->relocs.count; i++) {
 		if (m->relocs.data[i].section == tgSection_Rodata) rodata_has_relocs = true;
 	}
-	w.rodata_out = rodata_has_relocs ? machoOut_DataConst : machoOut_Const;
+	w.rodata_out = rodata_has_relocs ? tgMachoOut_DataConst : tgMachoOut_Const;
 
 	{
 		tgSection const take[4] = {tgSection_Text, tgSection_Rodata, tgSection_Data, tgSection_TData};
 		for (isize k = 0; k < 4; k++) {
 			tgSection from = take[k];
-			i32 to = macho_out_section_of(&w, from);
+			i32 to = tg_macho_out_section_of(&w, from);
 			tgb_bytes(&sec[to], m->sections[from].data, m->sections[from].count);
 			sec_size[to] = m->sections[from].count;
 			sec_align[to] = tg_max(m->section_align[from], (i64)1);
 		}
 	}
-	sec_align[machoOut_Text] = tg_max(sec_align[machoOut_Text], (i64)4);
-	sec_size[machoOut_Bss] = m->nobits_size[tgSection_Bss];
-	sec_align[machoOut_Bss] = tg_max(m->section_align[tgSection_Bss], (i64)1);
-	sec_size[machoOut_ThreadBss] = m->nobits_size[tgSection_TBss];
-	sec_align[machoOut_ThreadBss] = tg_max(m->section_align[tgSection_TBss], (i64)1);
+	sec_align[tgMachoOut_Text] = tg_max(sec_align[tgMachoOut_Text], (i64)4);
+	sec_size[tgMachoOut_Bss] = m->nobits_size[tgSection_Bss];
+	sec_align[tgMachoOut_Bss] = tg_max(m->section_align[tgSection_Bss], (i64)1);
+	sec_size[tgMachoOut_ThreadBss] = m->nobits_size[tgSection_TBss];
+	sec_align[tgMachoOut_ThreadBss] = tg_max(m->section_align[tgSection_TBss], (i64)1);
 
 	// symbols
 	tg_array_reserve(&w.out_syms, m->symbols.count + 16);
@@ -334,7 +342,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		bool global = (s->flags & tgSymbolFlag_Global) != 0;
 		if (s->section == tgSection_Undef) {
 			if (!referenced[i]) continue;
-			i32 o = macho_add_sym(&w, s->name, "_", "");
+			i32 o = tg_macho_add_sym(&w, s->name, "_", "");
 			w.out_syms.data[o].n_type = MACHO_N_UNDF | MACHO_N_EXT;
 			if (s->flags & tgSymbolFlag_Weak) w.out_syms.data[o].n_desc |= MACHO_N_WEAK_REF;
 			sym_out[i] = o;
@@ -355,48 +363,48 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 
 		if (s->flags & tgSymbolFlag_TLS) {
 			// the initial value, then the descriptor that carries the symbol's own name
-			i32 init = macho_add_sym(&w, s->name, "_", "$tlv$init");
+			i32 init = tg_macho_add_sym(&w, s->name, "_", "$tlv$init");
 			w.out_syms.data[init].n_type = MACHO_N_SECT;
-			w.out_syms.data[init].out_section = macho_out_section_of(&w, s->section);
+			w.out_syms.data[init].out_section = tg_macho_out_section_of(&w, s->section);
 			w.out_syms.data[init].offset = s->offset;
 
 			if (tlv_bootstrap < 0) {
-				tlv_bootstrap = macho_add_sym(&w, tg_str_lit("_tlv_bootstrap"), "_", "");
+				tlv_bootstrap = tg_macho_add_sym(&w, tg_str_lit("_tlv_bootstrap"), "_", "");
 				w.out_syms.data[tlv_bootstrap].n_type = MACHO_N_UNDF | MACHO_N_EXT;
 			}
-			tgBytes *tv = &sec[machoOut_ThreadVars];
+			tgBytes *tv = &sec[tgMachoOut_ThreadVars];
 			i64 at = tv->count;
 			tg_array_resize(tv, at + 24); // zeroed
-			sec_size[machoOut_ThreadVars] = tv->count;
-			sec_align[machoOut_ThreadVars] = 8;
+			sec_size[tgMachoOut_ThreadVars] = tv->count;
+			sec_align[tgMachoOut_ThreadVars] = 8;
 
-			i32 o = macho_add_sym(&w, s->name, "_", "");
+			i32 o = tg_macho_add_sym(&w, s->name, "_", "");
 			w.out_syms.data[o].n_type = n_type;
 			w.out_syms.data[o].n_desc = n_desc;
-			w.out_syms.data[o].out_section = machoOut_ThreadVars;
+			w.out_syms.data[o].out_section = tgMachoOut_ThreadVars;
 			w.out_syms.data[o].offset = at;
 			sym_out[i] = o;
 
 			// symbol numbers are patched in once the table is ordered
-			tg_array_add(&sec_relocs[machoOut_ThreadVars], macho_pending_reloc((i32)at, tlv_bootstrap, MACHO_RELOC_UNSIGNED, false, 3, false));
-			tg_array_add(&sec_relocs[machoOut_ThreadVars], macho_pending_reloc((i32)(at + 16), init, MACHO_RELOC_UNSIGNED, false, 3, false));
+			tg_array_add(&sec_relocs[tgMachoOut_ThreadVars], tg_macho_pending_reloc((i32)at, tlv_bootstrap, MACHO_RELOC_UNSIGNED, false, 3, false));
+			tg_array_add(&sec_relocs[tgMachoOut_ThreadVars], tg_macho_pending_reloc((i32)(at + 16), init, MACHO_RELOC_UNSIGNED, false, 3, false));
 			continue;
 		}
 
-		i32 o = macho_add_sym(&w, s->name, "_", "");
+		i32 o = tg_macho_add_sym(&w, s->name, "_", "");
 		w.out_syms.data[o].n_type = n_type;
 		w.out_syms.data[o].n_desc = n_desc;
-		w.out_syms.data[o].out_section = macho_out_section_of(&w, s->section);
+		w.out_syms.data[o].out_section = tg_macho_out_section_of(&w, s->section);
 		w.out_syms.data[o].offset = s->offset;
 		sym_out[i] = o;
 	}
 
 	for (isize i = 0; i < m->relocs.count; i++) {
 		tgReloc const *r = &m->relocs.data[i];
-		i32 to = macho_out_section_of(&w, r->section);
+		i32 to = tg_macho_out_section_of(&w, r->section);
 		TG_ASSERT(to >= 0);
 		TG_ASSERT_MSG(sym_out[r->sym] >= 0, m->symbols.data[r->sym].name.text);
-		machoPendingReloc ar = macho_pending_reloc((i32)r->offset, sym_out[r->sym], 0, false, 2, false);
+		tgMachoPendingReloc ar = tg_macho_pending_reloc((i32)r->offset, sym_out[r->sym], 0, false, 2, false);
 		// x86-64 stores the addend in place, counted from the end of the field like COFF
 		i32 rel_addend = (i32)(r->addend + 4);
 		switch (r->kind) {
@@ -445,7 +453,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	// take the slots right below rbp.
 	for (isize pi = 0; pi < m->proc_debug.count; pi++) {
 		tgProcDebug const *pd = &m->proc_debug.data[pi];
-		tgBytes *cu = &sec[machoOut_CompactUnwind];
+		tgBytes *cu = &sec[tgMachoOut_CompactUnwind];
 		i64 at = cu->count;
 		tg_array_resize(cu, at + 32); // zeroed
 		u32 length = (u32)(pd->end - pd->start);
@@ -479,34 +487,34 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		memmove(cu->data + at + 8, &length, 4);
 		memmove(cu->data + at + 12, &encoding, 4);
 		TG_ASSERT(sym_out[pd->sym] >= 0);
-		tg_array_add(&sec_relocs[machoOut_CompactUnwind], macho_pending_reloc((i32)at, sym_out[pd->sym], MACHO_RELOC_UNSIGNED, false, 3, false));
+		tg_array_add(&sec_relocs[tgMachoOut_CompactUnwind], tg_macho_pending_reloc((i32)at, sym_out[pd->sym], MACHO_RELOC_UNSIGNED, false, 3, false));
 	}
-	sec_size[machoOut_CompactUnwind] = sec[machoOut_CompactUnwind].count;
-	sec_align[machoOut_CompactUnwind] = 8;
+	sec_size[tgMachoOut_CompactUnwind] = sec[tgMachoOut_CompactUnwind].count;
+	sec_align[tgMachoOut_CompactUnwind] = 8;
 
 	// DWARF stays in the object: dsymutil and lldb read it there through the executable's debug map.
 	// Its addresses are object addresses with a relocation against their section, as clang writes them.
-	machoDwarfAddrArray dwarf_addrs;
+	tgMachoDwarfAddrArray dwarf_addrs;
 	memset(&dwarf_addrs, 0, sizeof(dwarf_addrs));
 	if (tg_debug_info()) {
 		tgDwarf d;
 		tg_dwarf_build(m, &d);
-		sec[machoOut_DebugAbbrev] = d.abbrev;
-		sec[machoOut_DebugInfo] = d.info;
-		sec[machoOut_DebugLine] = d.line;
-		sec[machoOut_DebugRanges] = d.ranges;
-		for (i32 i = machoOut_DebugAbbrev; i <= machoOut_DebugRanges; i++) {
+		sec[tgMachoOut_DebugAbbrev] = d.abbrev;
+		sec[tgMachoOut_DebugInfo] = d.info;
+		sec[tgMachoOut_DebugLine] = d.line;
+		sec[tgMachoOut_DebugRanges] = d.ranges;
+		for (i32 i = tgMachoOut_DebugAbbrev; i <= tgMachoOut_DebugRanges; i++) {
 			sec_size[i] = sec[i].count;
 		}
 		for (i32 pass = 0; pass < 2; pass++) {
-			i32 sect = pass == 0 ? machoOut_DebugInfo : machoOut_DebugLine;
+			i32 sect = pass == 0 ? tgMachoOut_DebugInfo : tgMachoOut_DebugLine;
 			tgDwarfAddrArray const *addrs = pass == 0 ? &d.info_addrs : &d.line_addrs;
 			for (isize i = 0; i < addrs->count; i++) {
 				tgDwarfAddr const *a = &addrs->data[i];
-				machoDwarfAddr da;
+				tgMachoDwarfAddr da;
 				da.sect = sect;
 				da.offset = (i64)a->offset;
-				da.target = machoOut_Text;
+				da.target = tgMachoOut_Text;
 				da.target_offset = a->addend;
 				da.ext_sym = -1;
 				if (a->sym >= 0) {
@@ -535,7 +543,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	for (i32 pass = 0; pass < 3; pass++) {
 		isize first = order.count;
 		for (isize i = 0; i < w.out_syms.count; i++) {
-			machoOutSym const *os = &w.out_syms.data[i];
+			tgMachoOutSym const *os = &w.out_syms.data[i];
 			bool ext = (os->n_type & MACHO_N_EXT) != 0;
 			bool undef = os->out_section < 0;
 			i32 kind = !ext ? 0 : undef ? 2 : 1;
@@ -544,13 +552,13 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		isize n = order.count - first;
 		if (pass > 0 && n > 0) {
 			// sorted by name, like the objects of other tools
-			machoSortKey *keys = (machoSortKey *)calloc((usize)n, sizeof(machoSortKey));
+			tgMachoSortKey *keys = (tgMachoSortKey *)calloc((usize)n, sizeof(tgMachoSortKey));
 			TG_ASSERT(keys != NULL);
 			for (isize k = 0; k < n; k++) {
 				keys[k].name = w.out_syms.data[order.data[first+k]].name;
 				keys[k].index = order.data[first+k];
 			}
-			qsort(keys, (usize)n, sizeof(machoSortKey), macho_sort_key_cmp);
+			qsort(keys, (usize)n, sizeof(tgMachoSortKey), tg_macho_sort_key_cmp);
 			for (isize k = 0; k < n; k++) {
 				order.data[first+k] = keys[k].index;
 			}
@@ -565,8 +573,8 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	}
 
 	// sections: the ones with contents, the zerofill ones last
-	typedef struct SectInfo { char const *sect; char const *seg; u32 flags; bool zerofill; } SectInfo;
-	SectInfo const infos[machoOut_COUNT] = {
+	typedef struct tgMachoSectInfo { char const *sect; char const *seg; u32 flags; bool zerofill; } tgMachoSectInfo;
+	tgMachoSectInfo const infos[tgMachoOut_COUNT] = {
 		{"__text",        "__TEXT", MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTRUCTIONS | MACHO_S_ATTR_SOME_INSTRUCTIONS, false},
 		{"__const",       "__TEXT", MACHO_S_REGULAR, false},
 		{"__const",       "__DATA", MACHO_S_REGULAR, false},
@@ -581,22 +589,22 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		{"__bss",         "__DATA", MACHO_S_ZEROFILL, true},
 		{"__thread_bss",  "__DATA", MACHO_S_THREAD_LOCAL_ZEROFILL, true},
 	};
-	i32 sect_number[machoOut_COUNT]; // 1 based, 0 if not written
-	i64 sect_addr[machoOut_COUNT];
+	i32 sect_number[tgMachoOut_COUNT]; // 1 based, 0 if not written
+	i64 sect_addr[tgMachoOut_COUNT];
 	memset(sect_number, 0, sizeof(sect_number));
 	memset(sect_addr, 0, sizeof(sect_addr));
 	// An empty section stays when a symbol is defined in it. __text always stays, like
 	// clang's: the debug info's low_pc refers to it.
-	bool keep[machoOut_COUNT];
+	bool keep[tgMachoOut_COUNT];
 	memset(keep, 0, sizeof(keep));
-	keep[machoOut_Text] = true;
+	keep[tgMachoOut_Text] = true;
 	for (isize i = 0; i < w.out_syms.count; i++) {
 		if (w.out_syms.data[i].out_section >= 0) keep[w.out_syms.data[i].out_section] = true;
 	}
 	i32 nsects = 0;
 	i64 addr = 0;
 	i64 file_end_addr = 0;
-	for (isize i = 0; i < machoOut_COUNT; i++) {
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 		if (sec_size[i] == 0 && !keep[i]) continue;
 		addr = tg_align_up(addr, sec_align[i]);
 		sect_addr[i] = addr;
@@ -606,19 +614,19 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	}
 	i64 vmsize = addr;
 
-	u32 sizeofcmds = (u32)(sizeof(machoSegmentCommand) + (usize)nsects*sizeof(machoSection) +
-	                       sizeof(machoBuildVersion) + sizeof(machoSymtabCommand) + sizeof(machoDysymtabCommand));
-	i64 data_start = tg_align_up((i64)(sizeof(machoHeader) + sizeofcmds), 16);
+	u32 sizeofcmds = (u32)(sizeof(tgMachoSegmentCommand) + (usize)nsects*sizeof(tgMachoSection) +
+	                       sizeof(tgMachoBuildVersion) + sizeof(tgMachoSymtabCommand) + sizeof(tgMachoDysymtabCommand));
+	i64 data_start = tg_align_up((i64)(sizeof(tgMachoHeader) + sizeofcmds), 16);
 	i64 max_align = 16;
-	for (isize i = 0; i < machoOut_COUNT; i++) {
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 		if (sect_number[i]) max_align = tg_max(max_align, sec_align[i]);
 	}
 	// section addresses only line up with file offsets when the data starts that aligned
 	data_start = tg_align_up(data_start, max_align);
 
 	for (isize i = 0; i < dwarf_addrs.count; i++) {
-		machoDwarfAddr const *da = &dwarf_addrs.data[i];
-		machoPendingReloc r = macho_pending_reloc((i32)da->offset, da->ext_sym, MACHO_RELOC_UNSIGNED, false, 3, false);
+		tgMachoDwarfAddr const *da = &dwarf_addrs.data[i];
+		tgMachoPendingReloc r = tg_macho_pending_reloc((i32)da->offset, da->ext_sym, MACHO_RELOC_UNSIGNED, false, 3, false);
 		u64 value = 0;
 		if (da->ext_sym < 0) {
 			TG_ASSERT(sect_number[da->target] != 0);
@@ -634,21 +642,21 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	tg_array_reserve(out, data_start + file_end_addr + 4096);
 	tg_array_resize(out, data_start + file_end_addr); // zeroed
 	memset(out->data, 0, (usize)out->count);
-	for (isize i = 0; i < machoOut_COUNT; i++) {
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 		if (!sect_number[i] || infos[i].zerofill) continue;
 		if (sec[i].count) memmove(out->data + data_start + sect_addr[i], sec[i].data, (usize)sec[i].count);
 	}
 
 	// relocations, with the final symbol numbers
-	i64 reloff[machoOut_COUNT];
+	i64 reloff[tgMachoOut_COUNT];
 	memset(reloff, 0, sizeof(reloff));
 	tgb_align(out, 8, 0);
-	for (isize i = 0; i < machoOut_COUNT; i++) {
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 		if (!sect_number[i]) continue;
 		reloff[i] = out->count;
 		for (isize k = 0; k < sec_relocs[i].count; k++) {
-			machoPendingReloc const *pr = &sec_relocs[i].data[k];
-			machoReloc r;
+			tgMachoPendingReloc const *pr = &sec_relocs[i].data[k];
+			tgMachoReloc r;
 			r.r_address = pr->address;
 			if (pr->by_section) {
 				r.r_info = (u32)sect_number[pr->sym] | ((pr->pcrel ? 1u : 0u) << 24) | (pr->length << 25) | (pr->type << 28);
@@ -668,8 +676,8 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	tgb_align(out, 8, 0);
 	i64 symoff = out->count;
 	for (isize i = 0; i < order.count; i++) {
-		machoOutSym const *os = &w.out_syms.data[order.data[i]];
-		machoNlist nl;
+		tgMachoOutSym const *os = &w.out_syms.data[order.data[i]];
+		tgMachoNlist nl;
 		memset(&nl, 0, sizeof(nl));
 		nl.n_strx = (u32)strtab.count;
 		tgb_str(&strtab, os->name);
@@ -691,10 +699,10 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	memset(&cmds, 0, sizeof(cmds));
 	tg_array_reserve(&cmds, sizeofcmds);
 	{
-		machoSegmentCommand sc;
+		tgMachoSegmentCommand sc;
 		memset(&sc, 0, sizeof(sc));
 		sc.cmd = MACHO_LC_SEGMENT_64;
-		sc.cmdsize = (u32)(sizeof(machoSegmentCommand) + (usize)nsects*sizeof(machoSection));
+		sc.cmdsize = (u32)(sizeof(tgMachoSegmentCommand) + (usize)nsects*sizeof(tgMachoSection));
 		sc.vmaddr = 0;
 		sc.vmsize = (u64)vmsize;
 		sc.fileoff = (u64)data_start;
@@ -703,12 +711,12 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		sc.initprot = 7;
 		sc.nsects = (u32)nsects;
 		tgb_bytes(&cmds, &sc, (isize)sizeof(sc));
-		for (isize i = 0; i < machoOut_COUNT; i++) {
+		for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 			if (!sect_number[i]) continue;
-			machoSection s;
+			tgMachoSection s;
 			memset(&s, 0, sizeof(s));
-			macho_set_name16(s.sectname, infos[i].sect);
-			macho_set_name16(s.segname, infos[i].seg);
+			tg_macho_set_name16(s.sectname, infos[i].sect);
+			tg_macho_set_name16(s.segname, infos[i].seg);
 			s.addr = (u64)sect_addr[i];
 			s.size = (u64)sec_size[i];
 			s.offset = infos[i].zerofill ? 0 : (u32)(data_start + sect_addr[i]);
@@ -722,7 +730,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		}
 	}
 	{
-		machoBuildVersion bv;
+		tgMachoBuildVersion bv;
 		memset(&bv, 0, sizeof(bv));
 		bv.cmd = MACHO_LC_BUILD_VERSION;
 		bv.cmdsize = (u32)sizeof(bv);
@@ -731,7 +739,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		tgb_bytes(&cmds, &bv, (isize)sizeof(bv));
 	}
 	{
-		machoSymtabCommand st;
+		tgMachoSymtabCommand st;
 		memset(&st, 0, sizeof(st));
 		st.cmd = MACHO_LC_SYMTAB;
 		st.cmdsize = (u32)sizeof(st);
@@ -742,7 +750,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		tgb_bytes(&cmds, &st, (isize)sizeof(st));
 	}
 	{
-		machoDysymtabCommand dt;
+		tgMachoDysymtabCommand dt;
 		memset(&dt, 0, sizeof(dt));
 		dt.cmd = MACHO_LC_DYSYMTAB;
 		dt.cmdsize = (u32)sizeof(dt);
@@ -756,7 +764,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	}
 	TG_ASSERT(cmds.count == (isize)sizeofcmds);
 
-	machoHeader h;
+	tgMachoHeader h;
 	memset(&h, 0, sizeof(h));
 	h.magic = MACHO_MH_MAGIC_64;
 	h.cputype = arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64;
@@ -769,7 +777,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	memmove(out->data, &h, sizeof(h));
 	memmove(out->data + sizeof(h), cmds.data, (usize)cmds.count);
 
-	for (isize i = 0; i < machoOut_COUNT; i++) {
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 		tg_array_free(&sec[i]);
 		tg_array_free(&sec_relocs[i]);
 	}

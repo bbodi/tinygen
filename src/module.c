@@ -4,8 +4,6 @@
 // Every array of the module lives on the heap (arena = NULL). Strings the module
 // keeps (symbol and file names) are copies in m->arena.
 
-TG_INTERNAL i32 x64_helper(tgModule *m, bool set);
-
 // A zero terminated copy of the string that lives as long as the module.
 TG_INTERNAL tgString tg_module_string(tgModule *m, tgString s) {
 	char *p = (char *)tg_arena_alloc(&m->arena, s.len + 1, 1);

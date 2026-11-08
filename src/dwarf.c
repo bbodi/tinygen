@@ -1,51 +1,10 @@
-// DWARF 4 debug info, shared by the ELF and Mach-O object writers, and the byte buffer
-// helpers every object writer uses.
+// DWARF 4 debug info, shared by the ELF and Mach-O object writers.
 //
 // The types are tinygen's debug types (tyg_dtype), written the way clang -gdwarf-4 writes
 // C types.
 
-TG_INTERNAL void tgb_u8 (tgBytes *b, u8  v) { tg_array_add(b, v); }
-TG_INTERNAL void tgb_u16(tgBytes *b, u16 v) { tg_array_add_elems(b, (u8 *)&v, 2); }
-TG_INTERNAL void tgb_u32(tgBytes *b, u32 v) { tg_array_add_elems(b, (u8 *)&v, 4); }
-TG_INTERNAL void tgb_u64(tgBytes *b, u64 v) { tg_array_add_elems(b, (u8 *)&v, 8); }
-TG_INTERNAL void tgb_bytes(tgBytes *b, void const *p, isize n) { if (n > 0) tg_array_add_elems(b, (u8 const *)p, n); }
-TG_INTERNAL void tgb_str(tgBytes *b, tgString s) {
-	tgb_bytes(b, s.text, s.len);
-	tg_array_add(b, (u8)0);
-}
-TG_INTERNAL void tgb_cstr(tgBytes *b, char const *s) {
-	tgb_str(b, tg_str(s));
-}
-TG_INTERNAL void tgb_uleb(tgBytes *b, u64 v) {
-	do {
-		u8 byte = v & 0x7f;
-		v >>= 7;
-		if (v != 0) byte |= 0x80;
-		tg_array_add(b, byte);
-	} while (v != 0);
-}
-TG_INTERNAL void tgb_sleb(tgBytes *b, i64 v) {
-	bool more = true;
-	while (more) {
-		u8 byte = v & 0x7f;
-		v >>= 7;
-		if ((v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0)) {
-			more = false;
-		} else {
-			byte |= 0x80;
-		}
-		tg_array_add(b, byte);
-	}
-}
-TG_INTERNAL void tgb_align(tgBytes *b, isize align, u8 fill) {
-	while (b->count % align != 0) tg_array_add(b, fill);
-}
-TG_INTERNAL void tgb_patch_u32(tgBytes *b, isize at, u32 v) {
-	memmove(b->data + at, &v, 4);
-}
-
 ////////////////////////////////////////////////////////////////
-// DWARF
+// Constants and abbreviations
 ////////////////////////////////////////////////////////////////
 
 enum {
@@ -433,6 +392,10 @@ TG_INTERNAL void tg_dwarf_abbrevs(tgBytes *b, bool cu_ranges) {
 
 #undef TG_ABBREV
 
+////////////////////////////////////////////////////////////////
+// Types
+////////////////////////////////////////////////////////////////
+
 // A reference to a type whose DIE is written later.
 typedef struct tgDwarfPendingType {
 	isize             at;
@@ -659,6 +622,10 @@ TG_INTERNAL void tg_dwarf_write_type(tgDwarfTypes *dt, tyg_dtype const *t) {
 	TG_PANIC("unknown debug type kind");
 }
 
+////////////////////////////////////////////////////////////////
+// The sections
+////////////////////////////////////////////////////////////////
+
 // An address in .debug_info, .debug_line or .debug_ranges, relocated by the object writer.
 typedef struct tgDwarfAddr {
 	isize     offset;  // in the debug section
@@ -706,6 +673,10 @@ TG_INTERNAL void tg_dwarf_range_base(tgBytes *ranges, tgDwarfAddrArray *addrs, t
 	tg_array_add(addrs, a);
 	tgb_u64(ranges, 0);
 }
+
+////////////////////////////////////////////////////////////////
+// Procedures
+////////////////////////////////////////////////////////////////
 
 // The lexical blocks of a procedure. Like LLVM, a scope gets one when it has variables of its
 // own and code; otherwise its variables and blocks go to the parent's block.
@@ -1016,6 +987,10 @@ TG_INTERNAL isize tg_dwarf_last_slash(tgString f) {
 	for (isize j = f.len-1; j > 0; j--) if (f.text[j] == '/') return j;
 	return -1;
 }
+
+////////////////////////////////////////////////////////////////
+// The compilation unit
+////////////////////////////////////////////////////////////////
 
 // Builds the DWARF sections of the module. Free them with tg_dwarf_free.
 TG_INTERNAL void tg_dwarf_build(tgModule *m, tgDwarf *d) {

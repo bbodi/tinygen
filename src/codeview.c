@@ -101,6 +101,10 @@ enum {
 	TG_CV_T_PTR64   = 0x600, // the mode of a 64-bit pointer to a simple type
 };
 
+////////////////////////////////////////////////////////////////
+// Types
+////////////////////////////////////////////////////////////////
+
 typedef struct tgCv {
 	tgCoffWriter *       w;
 	tgBytes *            t;
@@ -169,8 +173,8 @@ TG_INTERNAL void tg_cv_field_pad(tgBytes *b) {
 	while (b->count % 4 != 0) tgb_u8(b, (u8)(0xf0 | (4 - b->count % 4)));
 }
 
+// Defined below; the type records and it call each other.
 TG_INTERNAL u32 tg_cv_type(tgCv *cv, tyg_dtype const *t);
-TG_INTERNAL u32 tg_cv_complete_type(tgCv *cv, tyg_dtype const *t);
 
 // LF_POINTER, 64-bit: `reference` makes it an lvalue reference, `mods` 1 const, 2 volatile
 TG_INTERNAL u32 tg_cv_pointer(tgCv *cv, u32 referent, bool reference, u32 mods) {
@@ -700,6 +704,10 @@ TG_INTERNAL void tg_cv_scopes(tgCvScopes *sc, tgProcDebug const *pd, u32 len) {
 	free(own);
 }
 
+////////////////////////////////////////////////////////////////
+// Procedures
+////////////////////////////////////////////////////////////////
+
 // What the symbols of one procedure need.
 typedef struct tgCvProc {
 	tgCv *              cv;
@@ -806,6 +814,10 @@ TG_INTERNAL void tg_cv_emit_scope(tgCvProc *cp, i32 s) {
 	}
 }
 
+////////////////////////////////////////////////////////////////
+// Line tables
+////////////////////////////////////////////////////////////////
+
 // One block of a line table: the lines of one file.
 typedef struct tgCvLine { u32 offset; i32 line; i32 column; } tgCvLine;
 TG_ARRAY(tgCvLineArray, tgCvLine);
@@ -850,6 +862,10 @@ TG_INTERNAL void tg_cv_add_line(tgCvLines *l, i32 f, u32 offset, i32 line, i32 c
 	e.column = column;
 	tg_array_add(&l->lines, e);
 }
+
+////////////////////////////////////////////////////////////////
+// The sections
+////////////////////////////////////////////////////////////////
 
 TG_INTERNAL void tg_codeview_emit(tgCoffWriter *w) {
 	tgModule *m = w->m;

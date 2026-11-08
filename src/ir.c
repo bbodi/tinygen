@@ -6,7 +6,6 @@
 // builder call after it is a no-op that returns a fresh dummy value, and tyg_proc_end
 // discards the procedure and reports the reason.
 
-
 ////////////////////////////////////////////////////////////////
 // Failure
 ////////////////////////////////////////////////////////////////
@@ -247,6 +246,7 @@ TG_INTERNAL i64 tg_fold_shift(tgOp op, tgType t, i64 x, i64 c) {
 	return 0;
 }
 
+// Defined below; tg_add_const and it call each other.
 TG_INTERNAL u32 tg_binop(tgProc *p, tgOp op, tgType t, u32 a, u32 b);
 
 // base + k at t's width: base itself for 0, a sub for a negative k
@@ -659,7 +659,7 @@ TG_INTERNAL tgMem tg_tls_mem(tgProc *p, i32 sym) {
 		return tg_mem(tgMem_Reg, addr, 0);
 	}
 	if (!tg_is_pic() || tg_is_win64()) {
-		// Windows goes through _tls_index in every build mode, see tg_win64_tls_opnd
+		// Windows goes through _tls_index in every build mode, see x64_win64_tls_opnd
 		return tg_mem(tgMem_Sym, (u32)sym, 0);
 	}
 	tyg_symbol(p->m, "__tls_get_addr", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);

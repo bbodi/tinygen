@@ -93,19 +93,35 @@ void tyg_module_free(tyg_module *m) {
 	free(m);
 }
 
-void tyg_module_language(tyg_module *m, unsigned dwarf_language) {
-	if (dwarf_language == 0 || dwarf_language > 0xffff) {
-		tg_set_error(m, "tyg_module_language: bad DWARF language %u", dwarf_language);
+void tyg_module_language(tyg_module *m, tyg_language language) {
+	if ((unsigned)language == 0 || (unsigned)language > 0xffff) {
+		tg_set_error(m, "tyg_module_language: bad DWARF language %u", (unsigned)language);
 		return;
 	}
-	m->language = (u16)dwarf_language;
+	m->language = (u16)language;
 }
 
 const char *tyg_error(tyg_module *m) {
 	return m && m->has_error ? m->error : NULL;
 }
 
-TG_INTERNAL bool tg_resolve_aliases(tgModule *m);
+// Gives every alias its target's place, before the object is written.
+TG_INTERNAL bool tg_resolve_aliases(tgModule *m) {
+	for (isize i = 0; i < m->symbols.count; i++) {
+		tgSymbol *s = &m->symbols.data[i];
+		if (s->alias_of == 0) continue;
+		tgSymbol const *t = tg_alias_target(m, (i32)i);
+		if (t == NULL || t->section == tgSection_Undef) {
+			tg_set_error(m, "the alias %s has no defined target", s->name.text);
+			return false;
+		}
+		s->section = t->section;
+		s->offset = t->offset;
+		s->size = t->size;
+		s->flags |= (u16)(t->flags & (tgSymbolFlag_Func | tgSymbolFlag_TLS));
+	}
+	return true;
+}
 
 int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
 	if (m->proc != NULL) {
@@ -147,6 +163,12 @@ int tyg_module_write(tyg_module *m, const char *path) {
 		return 1;
 	}
 	return 0;
+}
+
+void tyg_c_header(tyg_module *m, const char *text) {
+	if (m == NULL || text == NULL) return;
+	tg_array_add_elems(&m->c_header, text, (isize)strlen(text));
+	tg_array_add(&m->c_header, (u8)'\n');
 }
 
 ////////////////////////////////////////////////////////////////
@@ -192,12 +214,6 @@ void tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags) {
 	}
 	if ((flags & TYG_SYM_DECLARED) && !tg_c_declared_name_ok(m, m->symbols.data[sym].name.text)) return;
 	m->symbols.data[sym].flags |= tg_sym_flags_from_public(flags);
-}
-
-void tyg_c_header(tyg_module *m, const char *text) {
-	if (m == NULL || text == NULL) return;
-	tg_array_add_elems(&m->c_header, text, (isize)strlen(text));
-	tg_array_add(&m->c_header, (u8)'\n');
 }
 
 int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes, int64_t size, int64_t align) {
@@ -331,24 +347,6 @@ int tyg_common(tyg_module *m, tyg_sym sym, int64_t size, int64_t align) {
 	m->symbols.data[sym].size = size;
 	m->symbols.data[sym].common_align = align;
 	return 0;
-}
-
-// Gives every alias its target's place, before the object is written.
-TG_INTERNAL bool tg_resolve_aliases(tgModule *m) {
-	for (isize i = 0; i < m->symbols.count; i++) {
-		tgSymbol *s = &m->symbols.data[i];
-		if (s->alias_of == 0) continue;
-		tgSymbol const *t = tg_alias_target(m, (i32)i);
-		if (t == NULL || t->section == tgSection_Undef) {
-			tg_set_error(m, "the alias %s has no defined target", s->name.text);
-			return false;
-		}
-		s->section = t->section;
-		s->offset = t->offset;
-		s->size = t->size;
-		s->flags |= (u16)(t->flags & (tgSymbolFlag_Func | tgSymbolFlag_TLS));
-	}
-	return true;
 }
 
 ////////////////////////////////////////////////////////////////

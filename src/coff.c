@@ -78,10 +78,22 @@ TG_INTERNAL void tg_coff_add_reloc(tgCoffWriter *w, tgCoffSec in, u32 offset, tg
 	tg_array_add(&w->relocs[in], r);
 }
 
-// Defined by codeview.c, which follows this file in the unity build.
+// Defined by codeview.c, later in the unity build.
 TG_INTERNAL void tg_codeview_emit(tgCoffWriter *w);
 
-TG_INTERNAL void tg_coff_write_addend(tgCoffWriter *w, tgCoffSec in, u32 offset, u16 type, i64 value);
+// The addend of a relocation, which COFF keeps in the bytes it patches.
+TG_INTERNAL void tg_coff_write_addend(tgCoffWriter *w, tgCoffSec in, u32 offset, u16 type, i64 value) {
+	u8 *p = w->sec[in].data + offset;
+	if (type == TG_IMAGE_REL_AMD64_ADDR64) {
+		memmove(p, &value, 8);
+	} else if (type == TG_IMAGE_REL_AMD64_SECTION) {
+		u16 v = (u16)value;
+		memmove(p, &v, 2);
+	} else {
+		i32 v = (i32)value;
+		memmove(p, &v, 4);
+	}
+}
 
 // The DWARF sections, as MinGW's gcc writes them: offsets into the other debug sections are
 // SECREL, addresses ADDR64, with the addend in the bytes.
@@ -256,20 +268,6 @@ TG_INTERNAL u32 tg_coff_add_sym(tgCoffSymArray *syms, u32 *sym_count, tgCoffSym 
 	tg_array_add(syms, *s);
 	*sym_count += 1 + s->aux_count;
 	return index;
-}
-
-// The addend of a relocation, which COFF keeps in the bytes it patches.
-TG_INTERNAL void tg_coff_write_addend(tgCoffWriter *w, tgCoffSec in, u32 offset, u16 type, i64 value) {
-	u8 *p = w->sec[in].data + offset;
-	if (type == TG_IMAGE_REL_AMD64_ADDR64) {
-		memmove(p, &value, 8);
-	} else if (type == TG_IMAGE_REL_AMD64_SECTION) {
-		u16 v = (u16)value;
-		memmove(p, &v, 2);
-	} else {
-		i32 v = (i32)value;
-		memmove(p, &v, 4);
-	}
 }
 
 // The suffix that makes the names of the defaults of weak definitions unique, like LLVM's:

@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
 	for (int i = 0; i < nproc; i++) {
 		tyg_proc *p = tyg_proc_begin(m, syms[i], sig);
 		int line = 1 + i*20;
-		tyg_debug_proc(p, "proc", file, line, ftype);
+		tyg_debug_proc(p, "proc", ftype, file, line);
 		tyg_loc(p, file, line, 1);
 		tyg_local s = tyg_local_new(p, 8, 8);
 		tyg_local k = tyg_local_new(p, 8, 8);

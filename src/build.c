@@ -205,7 +205,6 @@ TG_INTERNAL bool tg_block_check(tgProc *p, tyg_block b) {
 	return true;
 }
 
-
 // A condition as the IR's branches and selects take it: a byte that is 0 or not.
 TG_INTERNAL u32 tg_cond_bool(tgProc *p, u32 cond) {
 	tgType t = p->vregs.data[cond];
@@ -215,7 +214,7 @@ TG_INTERNAL u32 tg_cond_bool(tgProc *p, u32 cond) {
 }
 
 // The frame or symbol memory that the pointer v is the address of, when v comes from a
-// tg_lea in the current or the entry block, like the parameters' addresses.
+// Lea in the current or the entry block, like the parameters' addresses.
 TG_INTERNAL bool tg_val_addr_mem(tgProc *p, u32 v, tgMem *out) {
 	tgBlock *look[2];
 	i32 k;
@@ -473,23 +472,11 @@ tyg_local tyg_local_new(tyg_proc *p, int64_t size, int64_t align) {
 	return (tyg_local)tg_add_local_raw(p, size, align);
 }
 
-tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t) {
+tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t, int64_t align) {
 	i32 l;
 	if (!tg_b_ok(p)) return p ? (tyg_local)tg_add_local_raw(p, 1, 1) : 0;
-	if (t == NULL || t->kind == tgT_Void || t->size <= 0) {
-		tg_fail(p, "tyg_local_typed: a type with a size");
-		return (tyg_local)tg_add_local_raw(p, 1, 1);
-	}
-	l = tg_add_local_raw(p, t->size, t->align);
-	p->locals.data[l].type = t;
-	return (tyg_local)l;
-}
-
-tyg_local tyg_local_typed_align(tyg_proc *p, const tyg_type *t, int64_t align) {
-	i32 l;
-	if (!tg_b_ok(p)) return p ? (tyg_local)tg_add_local_raw(p, 1, 1) : 0;
-	if (t == NULL || t->kind == tgT_Void || t->size <= 0 || align <= 0 || !tg_is_pow2(align)) {
-		tg_fail(p, "tyg_local_typed_align: a type with a size, a power of two");
+	if (t == NULL || t->kind == tgT_Void || t->size <= 0 || align < 0 || (align != 0 && !tg_is_pow2(align))) {
+		tg_fail(p, "tyg_local_typed: a type with a size, and an alignment of 0 or a power of two");
 		return (tyg_local)tg_add_local_raw(p, 1, 1);
 	}
 	l = tg_add_local_raw(p, t->size, tg_max(t->align, align));
@@ -1091,10 +1078,6 @@ TG_INTERNAL i32 tg_s_find(tgProc *p, bool loop, int depth, char const *who) {
 	return -1;
 }
 
-TG_INTERNAL void tg_if(tgProc *p, tyg_val cond, bool neg);
-void tyg_if(tyg_proc *p, tyg_val cond) { tg_if(p, cond, false); }
-void tyg_if_not(tyg_proc *p, tyg_val cond) { tg_if(p, cond, true); }
-
 TG_INTERNAL void tg_if(tgProc *p, tyg_val cond, bool neg) {
 	tgStruct st;
 	if (!tg_b_ok(p) || tg_val_check(p, cond) == tgType_None) return;
@@ -1121,6 +1104,9 @@ TG_INTERNAL void tg_if(tgProc *p, tyg_val cond, bool neg) {
 	end->s_end = s + 1;
 	tyg_block_set(p, then_->index);
 }
+
+void tyg_if(tyg_proc *p, tyg_val cond) { tg_if(p, cond, false); }
+void tyg_if_not(tyg_proc *p, tyg_val cond) { tg_if(p, cond, true); }
 
 void tyg_else(tyg_proc *p) {
 	if (!tg_b_ok(p)) return;
@@ -1222,16 +1208,16 @@ void tyg_endloop(tyg_proc *p) {
 	tyg_block_set(p, p->structs.data[s].end);
 }
 
-void tyg_switch_begin(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int *cases, int ncases) {
+void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int *cases, int ncases) {
 	tgStruct st;
 	if (!tg_b_ok(p)) return;
 	if (ncases < 1 || cases == NULL) {
-		tg_fail(p, "tyg_switch_begin: at least one case");
+		tg_fail(p, "tyg_switch: at least one case");
 		return;
 	}
 	for (int i = 0; i < n; i++)
 		if (cases[i] < 0 || cases[i] >= ncases) {
-			tg_fail(p, "tyg_switch_begin: a value's case out of range");
+			tg_fail(p, "tyg_switch: a value's case out of range");
 			return;
 		}
 	memset(&st, 0, sizeof(st));
@@ -1251,7 +1237,7 @@ void tyg_switch_begin(tyg_proc *p, tyg_val v, int n, const int64_t *values, cons
 		tg_jump(p, p->blocks.data[def]);
 		st.broken = true;
 	} else if (!st.broken) {
-		tyg_switch(p, v, n, values, targets, def);
+		tyg_branch_table(p, v, n, values, targets, def);
 		st.sw = (i32)p->switches.count;
 		p->switches.data[st.sw - 1].st = s + 1;
 	}
@@ -1264,7 +1250,7 @@ void tyg_switch_begin(tyg_proc *p, tyg_val v, int n, const int64_t *values, cons
 	for (int k = 0; k < ncases; k++) tg_array_add(&p->sw_bodies, (i32)bodies[k]);
 	p->structs.data[s].cond = (u32)(p->sw_bodies.count - ncases - 1);   // where they start
 	p->blocks.data[end]->s_end = s + 1;
-	// the code between tyg_switch_begin and the first tyg_case is unreachable
+	// the code between tyg_switch and the first tyg_case is unreachable
 	tyg_block dead = tyg_block_new(p);
 	p->blocks.data[dead]->sw_chain = true;   // not printed, as the chain
 	tyg_block_set(p, dead);
@@ -1290,7 +1276,7 @@ TG_INTERNAL void tg_s_case_end(tgProc *p, i32 s) {
 
 void tyg_case(tyg_proc *p, int k) {
 	if (!tg_b_ok(p)) return;
-	i32 s = tg_s_switch(p, "tyg_case: no tyg_switch_begin open");
+	i32 s = tg_s_switch(p, "tyg_case: no tyg_switch open");
 	if (s < 0) return;
 	i32 at = (i32)p->structs.data[s].cond;
 	if (k < 0 || k >= p->sw_bodies.data[at]) {
@@ -1303,7 +1289,7 @@ void tyg_case(tyg_proc *p, int k) {
 
 void tyg_default(tyg_proc *p) {
 	if (!tg_b_ok(p)) return;
-	i32 s = tg_s_switch(p, "tyg_default: no tyg_switch_begin open");
+	i32 s = tg_s_switch(p, "tyg_default: no tyg_switch open");
 	if (s < 0) return;
 	tg_s_case_end(p, s);
 	tyg_block_set(p, p->structs.data[s].head);
@@ -1311,7 +1297,7 @@ void tyg_default(tyg_proc *p) {
 
 void tyg_endswitch(tyg_proc *p) {
 	if (!tg_b_ok(p)) return;
-	i32 s = tg_s_switch(p, "tyg_endswitch: no tyg_switch_begin open");
+	i32 s = tg_s_switch(p, "tyg_endswitch: no tyg_switch open");
 	if (s < 0) return;
 	// a default never started: none of the values, which leaves the switch
 	tgBlock *def = p->blocks.data[p->structs.data[s].head];
@@ -1324,14 +1310,14 @@ void tyg_endswitch(tyg_proc *p) {
 	tyg_block_set(p, p->structs.data[s].end);
 }
 
-void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const tyg_block *targets,
+void tyg_branch_table(tyg_proc *p, tyg_val v, int n, const int64_t *values, const tyg_block *targets,
                 tyg_block def) {
 	tgType t;
 	if (!tg_b_ok(p)) return;
 	t = tg_val_check(p, v);
 	if (t == tgType_None) return;
 	if (!tg_type_is_int(t) || n < 1 || values == NULL || targets == NULL) {
-		tg_fail(p, "tyg_switch: an integer value and at least one case");
+		tg_fail(p, "tyg_branch_table: an integer value and at least one case");
 		return;
 	}
 	for (int i = 0; i < n; i++)
@@ -1594,7 +1580,7 @@ void tyg_loc(tyg_proc *p, tyg_file file, int line, int column) {
 	tg_set_debug_loc(p, file, line, column);
 }
 
-void tyg_debug_proc(tyg_proc *p, const char *name, tyg_file file, int line, const tyg_dtype *type) {
+void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_dtype *type, tyg_file file, int line) {
 	if (!tg_b_ok(p)) return;
 	p->debug_name = tg_module_str(p->m, name);
 	p->decl_file = file;

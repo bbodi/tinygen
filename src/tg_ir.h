@@ -2,7 +2,8 @@
 //
 // Pipeline: the builder API (build.c, call.c) -> tyg IR per procedure -> analysis and
 // register allocation -> machine code (x64_lower.c, a64_lower.c) -> the module's
-// sections -> an ELF, COFF or Mach-O object with DWARF or CodeView.
+// sections -> an ELF, COFF or Mach-O object with DWARF or CodeView. tinygen.c lists the
+// files by stage.
 #ifndef TG_IR_H
 #define TG_IR_H
 
@@ -105,6 +106,8 @@ TG_INTERNAL tgMem tg_mem_offset(tgMem m, i64 offset) {
 	return m;
 }
 
+TG_ARRAY(tgMemArray, tgMem);
+
 ////////////////////////////////////////////////////////////////
 // Instructions
 ////////////////////////////////////////////////////////////////
@@ -202,7 +205,7 @@ enum {
 	tgOp_MulHiU,      // dst = high 64 bits of the unsigned product a * b
 	tgOp_Cpuid,       // [mem] = eax, ebx, ecx, edx of cpuid(eax = a, ecx = b)
 	tgOp_Xgetbv,      // [mem] = eax, edx of xgetbv(ecx = a)
-	tgOp_Vec128,      // [mem] = x86 vector instruction tg_vec_intrinsics[aux] on [a], [b], [c]; a, b, c are pointers, imm = immediate
+	tgOp_Vec128,      // [mem] = x86 vector instruction x64_vec_intrinsics[aux] on [a], [b], [c]; a, b, c are pointers, imm = immediate
 	tgOp_Valgrind,    // dst = valgrind client request(default = a, args = [b])
 	tgOp_Alloca,      // dst = a bytes of fresh stack memory aligned to imm
 	tgOp_TlsAddr,     // dst = this thread's address of the thread local symbol imm
@@ -528,8 +531,8 @@ typedef struct tgBlock {
 	i32           sw;    // 1 + the index of the tgSwitch whose chain of tests this block's branch begins, 0: none
 	i32           s_else, s_end, s_head; // 1 + the tgStruct whose else part, end (an if's join, a
 	                                     // loop's exit) or loop body starts here, 0: none
-	bool          sw_chain;              // a later test of a tyg_switch's chain: not printed in C
-	i32           s_case;                // 1 + the switch (tyg_switch_begin) whose case or default body starts here
+	bool          sw_chain;              // a later test of a tyg_branch_table's chain: not printed in C
+	i32           s_case;                // 1 + the switch (tyg_switch) whose case or default body starts here
 } tgBlock;
 
 // A structured construct (tyg_if, tyg_loop), for the C output. An if: its branch ends the block
@@ -547,13 +550,13 @@ typedef struct tgStruct {
 
 TG_ARRAY(tgStructArray, tgStruct);
 
-// A tyg_switch: a chain of equality tests on v, its cases in the procedure's sw_values and
+// A tyg_branch_table: a chain of equality tests on v, its cases in the procedure's sw_values and
 // sw_targets from `first`, which the C output prints as a switch.
 typedef struct tgSwitch {
 	u32 v;
 	i32 first, n;
 	i32 def;
-	i32 st;   // 1 + the tgStruct of the tyg_switch_begin it is, 0: a tyg_switch alone
+	i32 st;   // 1 + the tgStruct of the tyg_switch it is, 0: a tyg_branch_table alone
 	i32 at;   // the block whose branch begins the chain
 	i32 chain, nchain; // the chain's later tests: blocks chain .. chain + nchain - 1
 } tgSwitch;
@@ -720,12 +723,12 @@ struct tyg_proc {
 
 	tgBlockPtrArray   blocks;
 	tgBlockPtrArray   order;
-	tgSwitchArray     switches;   // tyg_switch's, for the C output
+	tgSwitchArray     switches;   // tyg_branch_table's, for the C output
 	tgStructArray     structs;    // tyg_if's and tyg_loop's, for the C output
 	tgI32Array        s_open;     // the constructs open, innermost last
 	tgI64Array        sw_values;
 	tgI32Array        sw_targets;
-	tgI32Array        sw_bodies;  // tyg_switch_begin's: each switch's count of cases, then its bodies
+	tgI32Array        sw_bodies;  // tyg_switch's: each switch's count of cases, then its bodies
 	tgBlock *         curr;
 	tgTypeArray       vregs;   // vreg 0 is no value
 	tgVregInfoArray   vinfo;
@@ -881,6 +884,10 @@ typedef struct tgLowerOut {
 	i64                align;
 	tgSection         section; // where the code goes: .text, or a named section
 } tgLowerOut;
+
+// What the previous instruction stored, still in a register for a load right after it. Both
+// lowerings keep one.
+typedef struct tgLowerStored { bool valid; bool fp; u8 reg; i32 size; tgMem mem; bool fresh; } tgLowerStored;
 
 ////////////////////////////////////////////////////////////////
 // Debug types (the public tyg_dtype)

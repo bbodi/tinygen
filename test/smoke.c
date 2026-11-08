@@ -90,7 +90,7 @@ static void build_sum(void) {
 	tyg_proc *p = tyg_proc_begin(m, sym, sig);
 	const tyg_dtype *ll_dt = tyg_dt_base(m, "long long", 8, TYG_DT_SIGNED);
 	const tyg_dtype *pt[1] = {ll_dt};
-	tyg_debug_proc(p, "tg_sum", file, 5, tyg_dt_func(m, ll_dt, pt, 1, 0));
+	tyg_debug_proc(p, "tg_sum", tyg_dt_func(m, ll_dt, pt, 1, 0), file, 5);
 	tyg_loc(p, file, 5, 1);
 	tyg_local nl = tyg_local_new(p, 8, 8);
 	tyg_store(p, TYG_I64, tyg_at_local(nl, 0), tyg_param(p, 0), 0);
@@ -160,7 +160,7 @@ static void build_big(void) {
 		tyg_dt_member(m, big_dt, "c", ll_dt, 16);
 		tyg_dt_record_complete(m, big_dt, 24, 8);
 		const tyg_dtype *pt[1] = {big_dt};
-		tyg_debug_proc(p, "tg_big_sum", file, 14, tyg_dt_func(m, ll_dt, pt, 1, 0));
+		tyg_debug_proc(p, "tg_big_sum", tyg_dt_func(m, ll_dt, pt, 1, 0), file, 14);
 		tyg_loc(p, file, 14, 1);
 		tyg_val b = tyg_param(p, 0);
 		tyg_debug_param(p, "b", big_dt, tyg_at_val(b, 0), file, 14);
@@ -531,7 +531,7 @@ static void build_in_section(void) {
 		fprintf(stderr, "tyg_proc_section: %s\n", failed ? tyg_error(m) : "no error off ELF");
 		exit(1);
 	}
-	tyg_debug_proc(p, "tg_sec_twice", file, 60, fn_dt);
+	tyg_debug_proc(p, "tg_sec_twice", fn_dt, file, 60);
 	tyg_loc(p, file, 60, 1);
 	tyg_arg args[2];
 	args[0] = val_arg(tyg_param(p, 0));
@@ -543,7 +543,7 @@ static void build_in_section(void) {
 
 	p = tyg_proc_begin(m, tyg_symbol(m, "tg_sec_fn", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	if (is_elf) check(tyg_proc_section(p, "tg_code"));
-	tyg_debug_proc(p, "tg_sec_fn", file, 62, fn_dt);
+	tyg_debug_proc(p, "tg_sec_fn", fn_dt, file, 62);
 	tyg_loc(p, file, 62, 1);
 	tyg_local xl = tyg_local_new(p, 4, 4);
 	tyg_store(p, TYG_I32, tyg_at_local(xl, 0), tyg_param(p, 0), 0);
@@ -661,7 +661,7 @@ static void build_node_sum(void) {
 	tyg_sig *sig = tyg_sig_new(m, i64t(), params, 2, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_node_sum", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	const tyg_dtype *fparams[2] = {node_ptr, point_td};
-	tyg_debug_proc(p, "tg_node_sum", file, 50, tyg_dt_func(m, ll_dt, fparams, 2, 0));
+	tyg_debug_proc(p, "tg_node_sum", tyg_dt_func(m, ll_dt, fparams, 2, 0), file, 50);
 	tyg_local nl = tyg_local_new(p, 8, 8);
 	tyg_store(p, TYG_I64, tyg_at_local(nl, 0), tyg_param(p, 0), 0);
 	tyg_debug_param(p, "n", node_ptr, tyg_at_local(nl, 0), file, 50);

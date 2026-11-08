@@ -1,13 +1,60 @@
-// The ABI side of calls, returns and parameters: the pieces of each argument and result
-// go to their registers and stack slots, and the parameters land in locals.
+// The ABI side of calls, returns and parameters: the ABI of a signature, then the pieces
+// of each argument and result go to their registers and stack slots, and the parameters
+// land in locals.
 
+////////////////////////////////////////////////////////////////
+// The ABI of a signature, from the target's ABI code: x64_abi.c (SysV), x64_win64.c or
+// a64_abi.c
+////////////////////////////////////////////////////////////////
+
+// long double fails here on the targets that do not support it, before their ABI code sees it.
+TG_INTERNAL bool tg_abi_check_ld(tyg_sig const *sig, tyg_type const *const *extra, i32 extra_count, char const **reason) {
+	i32 i;
+	bool bad = tg_t_unsupported_ld(sig->ret);
+	for (i = 0; i < sig->count && !bad; i++) bad = tg_t_unsupported_ld(sig->params[i]);
+	for (i = 0; i < extra_count && !bad; i++) bad = tg_t_unsupported_ld(extra[i]);
+	if (bad) *reason = "long double is not supported on this target yet";
+	return !bad;
+}
+
+TG_INTERNAL bool tg_abi_check_sig(tyg_sig const *sig, char const **reason) {
+	return tg_abi_check_ld(sig, NULL, 0, reason);
+}
+
+// Returns NULL when the signature uses something this backend does not support yet.
+// The result lives in the module's arena.
+TG_INTERNAL tgAbiFunc *tg_abi_compute(tyg_sig const *sig, char const **reason) {
+	if (!tg_abi_check_sig(sig, reason)) return NULL;
+	if (tg_is_arm64()) return a64_abi_compute(sig, NULL, 0, &sig->m->arena, reason);
+	if (tg_is_win64()) return x64_abi_compute_win64(sig, NULL, 0, &sig->m->arena, reason);
+	return x64_abi_compute_sysv(sig, NULL, 0, &sig->m->arena, reason);
+}
+
+// The description of one call of a variadic sig with the varargs of the given types,
+// in the procedure's arena. params has one entry per fixed and per variadic argument.
+TG_INTERNAL tgAbiFunc *tg_abi_compute_call(tyg_sig const *sig, tyg_type const *const *vararg_types, i32 vararg_count,
+                                           char const **reason) {
+	if (!tg_abi_check_ld(sig, vararg_types, vararg_count, reason)) return NULL;
+	if (tg_is_arm64()) return a64_abi_compute(sig, vararg_types, vararg_count, tg_arena(), reason);
+	if (tg_is_win64()) return x64_abi_compute_win64(sig, vararg_types, vararg_count, tg_arena(), reason);
+	return x64_abi_compute_sysv(sig, vararg_types, vararg_count, tg_arena(), reason);
+}
+
+// The sig's abi, computed on first use.
+TG_INTERNAL tgAbiFunc *tg_sig_abi(tyg_sig *sig, char const **reason) {
+	if (!sig->abi_done) {
+		char const *why = NULL;
+		sig->abi = tg_abi_compute(sig, &why);
+		sig->abi_reason = why;
+		sig->abi_done = true;
+	}
+	*reason = sig->abi_reason;
+	return sig->abi;
+}
 
 ////////////////////////////////////////////////////////////////
 // Calls
 ////////////////////////////////////////////////////////////////
-
-// The SysV integer argument registers
-static u8 const tg_build_sysv_int_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
 
 // A scalar held in memory, for an ABI piece that takes part of it.
 TG_INTERNAL tgMem tg_value_to_mem(tgProc *p, tgType t, u32 v) {
@@ -244,7 +291,7 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 	stack_size = abi->stack_size;
 	sse_count = -1;
 	if (abi->c_vararg && tg_is_win64()) {
-		stack_size = tg_win64_varargs(p, abi, &call_args, args, arg_index, arg_count);
+		stack_size = x64_win64_varargs(p, abi, &call_args, args, arg_index, arg_count);
 	} else if (abi->c_vararg && tg_is_arm64()) {
 		stack_size = tg_a64_varargs(p, abi, &call_args, args, arg_count, arg_index);
 	} else if (abi->c_vararg) {
@@ -283,7 +330,7 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 			} else {
 				if (gpr < 6) {
 					a.kind = tgCallArg_Gpr;
-					a.reg = tg_build_sysv_int_regs[gpr++];
+					a.reg = x64_sysv_int_regs[gpr++];
 				} else {
 					a.kind = tgCallArg_Stack;
 					a.stack_offset = stack;
@@ -473,7 +520,7 @@ TG_INTERNAL void tg_va_save_area(tgProc *p, tgAbiFunc *abi) {
 		tgParamIn in;
 		memset(&in, 0, sizeof(in));
 		in.loc = tgLoc_Gpr;
-		in.reg = tg_build_sysv_int_regs[i];
+		in.reg = x64_sysv_int_regs[i];
 		in.type = tgType_I64;
 		in.size = 8;
 		in.dst = tg_mem(tgMem_Local, (u32)p->va_save_local, 8*i);
@@ -561,7 +608,7 @@ TG_INTERNAL void tg_begin_params(tgProc *p) {
 	}
 
 	if ((sig->flags & TYG_SIG_VARIADIC) && tg_is_win64()) {
-		tg_win64_va_spill(p, abi);
+		x64_win64_va_spill(p, abi);
 	} else if (sig->flags & TYG_SIG_VARIADIC) {
 		tg_va_save_area(p, abi);
 	}

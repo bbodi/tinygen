@@ -167,7 +167,7 @@ static void build_select(void) {
 		int64_t res[4] = { 10, 50, -30, 99 };
 		tyg_block t[4], def = tyg_block_new(p);
 		for (int k = 0; k < 4; k++) t[k] = tyg_block_new(p);
-		tyg_switch(p, tyg_param(p, 0), 4, vals, t, def);
+		tyg_branch_table(p, tyg_param(p, 0), 4, vals, t, def);
 		for (int k = 0; k < 4; k++) {
 			tyg_block_set(p, t[k]);
 			tyg_ret(p, k64(p, res[k]));
@@ -181,8 +181,8 @@ static void build_select(void) {
 	// own address to 7; returns a * 1000 + (int64_t)f + n, the C output assigns them plainly
 	p = begin("tg_typed_locals", TYG_SYM_GLOBAL, sig(ty(TYG_I64), ty(TYG_I64), tyg_type_ptr(m), NULL, 0));
 	{
-		tyg_local la = tyg_local_typed(p, ty(TYG_I64)), lq = tyg_local_typed(p, tyg_type_ptr(m));
-		tyg_local lf = tyg_local_typed(p, ty(TYG_F64)), ln = tyg_local_typed(p, ty(TYG_I32));
+		tyg_local la = tyg_local_typed(p, ty(TYG_I64), 0), lq = tyg_local_typed(p, tyg_type_ptr(m), 0);
+		tyg_local lf = tyg_local_typed(p, ty(TYG_F64), 0), ln = tyg_local_typed(p, ty(TYG_I32), 0);
 		tyg_val x = tyg_param(p, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(la, 0), x, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(lq, 0), tyg_param(p, 1), 0);
@@ -209,7 +209,7 @@ static void build_select(void) {
 	// no local left (tg_c_fold_locals)
 	p = begin("tg_chain", TYG_SYM_GLOBAL, sig(ty(TYG_I64), ty(TYG_I64), NULL, NULL, 0));
 	{
-		tyg_local la = tyg_local_typed(p, ty(TYG_I64)), lb = tyg_local_typed(p, ty(TYG_I64));
+		tyg_local la = tyg_local_typed(p, ty(TYG_I64), 0), lb = tyg_local_typed(p, ty(TYG_I64), 0);
 		tyg_store(p, TYG_I64, tyg_at_local(la, 0), tyg_bin(p, TYG_MUL, tyg_param(p, 0), k64(p, 5)), 0);
 		tyg_store(p, TYG_I64, tyg_at_local(lb, 0), tyg_load(p, TYG_I64, tyg_at_local(la, 0), 0), 0);
 		tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_local(lb, 0), 0), k64(p, 1)));
@@ -221,7 +221,7 @@ static void build_select(void) {
 	//   both); break; } i += 1; } return s;
 	p = begin("tg_struct", TYG_SYM_GLOBAL, sig(ty(TYG_I64), ty(TYG_I64), NULL, NULL, 0));
 	{
-		tyg_local ls = tyg_local_typed(p, ty(TYG_I64)), li = tyg_local_typed(p, ty(TYG_I64));
+		tyg_local ls = tyg_local_typed(p, ty(TYG_I64), 0), li = tyg_local_typed(p, ty(TYG_I64), 0);
 		tyg_val n = tyg_param(p, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(ls, 0), k64(p, 0), 0);
 		tyg_store(p, TYG_I64, tyg_at_local(li, 0), k64(p, 0), 0);
@@ -254,13 +254,13 @@ static void build_select(void) {
 		tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(ls, 0), 0));
 	}
 	check(tyg_proc_end(p));
-	// int64_t tg_switch_body(int64_t x): a switch with its bodies (tyg_switch_begin):
+	// int64_t tg_switch_body(int64_t x): a switch with its bodies (tyg_switch):
 	//   s = 0; i = 0; for (;;) { if (!(i < x)) break; v = i % 5; i += 1; switch (v) { case 0: case 2:
 	//   s += 1; break; case 1: s += 10; if (s > 100) <break out of the loop>; break; case 3: continue;
 	//   default: s += 1000; } s += 5; } return s;
 	p = begin("tg_switch_body", TYG_SYM_GLOBAL, sig(ty(TYG_I64), ty(TYG_I64), NULL, NULL, 0));
 	{
-		tyg_local ls = tyg_local_typed(p, ty(TYG_I64)), li = tyg_local_typed(p, ty(TYG_I64));
+		tyg_local ls = tyg_local_typed(p, ty(TYG_I64), 0), li = tyg_local_typed(p, ty(TYG_I64), 0);
 		tyg_val x = tyg_param(p, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(ls, 0), k64(p, 0), 0);
 		tyg_store(p, TYG_I64, tyg_at_local(li, 0), k64(p, 0), 0);
@@ -273,7 +273,7 @@ static void build_select(void) {
 		tyg_store(p, TYG_I64, tyg_at_local(li, 0), tyg_bin(p, TYG_ADD, i, k64(p, 1)), 0);
 		int64_t vals[4] = { 0, 2, 1, 3 };
 		int cases[4] = { 0, 0, 1, 2 };
-		tyg_switch_begin(p, v, 4, vals, cases, 3);
+		tyg_switch(p, v, 4, vals, cases, 3);
 		tyg_case(p, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(ls, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_local(ls, 0), 0), k64(p, 1)), 0);
 		tyg_case(p, 1);
@@ -291,17 +291,17 @@ static void build_select(void) {
 		tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(ls, 0), 0));
 	}
 	check(tyg_proc_end(p));
-	// int64_t tg_two_switches(int64_t x): a switch with bodies, then a tyg_switch in the same
+	// int64_t tg_two_switches(int64_t x): a switch with bodies, then a tyg_branch_table in the same
 	// procedure: y = x == 1 ? 10 : x == 2 ? 20 : 0; then 100 + y for x == 3, 200 + y for x == 1,
 	// y else
 	p = begin("tg_two_switches", TYG_SYM_GLOBAL, sig(ty(TYG_I64), ty(TYG_I64), NULL, NULL, 0));
 	{
-		tyg_local ly = tyg_local_typed(p, ty(TYG_I64));
+		tyg_local ly = tyg_local_typed(p, ty(TYG_I64), 0);
 		tyg_val x = tyg_param(p, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(ly, 0), k64(p, 0), 0);
 		int64_t v1[2] = { 1, 2 };
 		int c1[2] = { 0, 1 };
-		tyg_switch_begin(p, x, 2, v1, c1, 2);
+		tyg_switch(p, x, 2, v1, c1, 2);
 		tyg_case(p, 0);
 		tyg_store(p, TYG_I64, tyg_at_local(ly, 0), k64(p, 10), 0);
 		tyg_case(p, 1);
@@ -309,7 +309,7 @@ static void build_select(void) {
 		tyg_endswitch(p);
 		int64_t v2[2] = { 3, 1 };
 		tyg_block t[2] = { tyg_block_new(p), tyg_block_new(p) }, def = tyg_block_new(p);
-		tyg_switch(p, x, 2, v2, t, def);
+		tyg_branch_table(p, x, 2, v2, t, def);
 		tyg_val y;
 		tyg_block_set(p, t[0]);
 		y = tyg_load(p, TYG_I64, tyg_at_local(ly, 0), 0);
@@ -337,7 +337,7 @@ static void build_select(void) {
 		tyg_val q = tyg_param(p, 0);
 		tyg_addr ay = tyg_at_field(tyg_at_val(q, 0), pt, 1);
 		tyg_store(p, TYG_I32, ay, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, ay, 0), k32(p, 1)), 0);
-		tyg_local lz = tyg_local_typed_align(p, zt, 8);   // named pz: pz.z in the C
+		tyg_local lz = tyg_local_typed(p, zt, 8);   // named pz: pz.z in the C
 		tyg_debug_var(p, "pz", tyg_dt_base(m, "int", 4, TYG_DT_SIGNED), tyg_at_local(lz, 0), file, 80);
 		tyg_addr az = tyg_at_field(tyg_at_local(lz, 0), zt, 0);
 		tyg_store(p, TYG_I32, az, tyg_load(p, TYG_I32, ay, 0), 0);
@@ -351,7 +351,7 @@ static void build_select(void) {
 	p = begin("tg_entry_last", TYG_SYM_GLOBAL, sig(ty(TYG_I64), ty(TYG_I64), NULL, NULL, 0));
 	{
 		tyg_block late = tyg_block_new(p), body = tyg_block_new(p);
-		tyg_local l = tyg_local_typed(p, ty(TYG_I64));
+		tyg_local l = tyg_local_typed(p, ty(TYG_I64), 0);
 		tyg_val x = tyg_param(p, 0);
 		tyg_jump(p, late);
 		tyg_block_set(p, body);
@@ -381,7 +381,7 @@ static void build_select(void) {
 		int64_t vals[3] = { 0, 5, 9 };
 		tyg_block t[3], def = tyg_block_new(p);
 		for (int k = 0; k < 3; k++) t[k] = tyg_block_new(p);
-		tyg_switch(p, k64(p, 5), 3, vals, t, def);
+		tyg_branch_table(p, k64(p, 5), 3, vals, t, def);
 		for (int k = 0; k < 3; k++) {
 			tyg_block_set(p, t[k]);
 			tyg_ret(p, k64(p, 10 * vals[k]));
@@ -397,7 +397,7 @@ static void build_select(void) {
 		tyg_block two = tyg_block_new(p), seven = tyg_block_new(p), def = tyg_block_new(p);
 		tyg_block t[3] = { two, two, seven };
 		tyg_val x = tyg_param(p, 0);
-		tyg_switch(p, x, 3, vals, t, def);
+		tyg_branch_table(p, x, 3, vals, t, def);
 		tyg_block_set(p, two);
 		tyg_ret(p, tyg_bin(p, TYG_MUL, tyg_convert(p, TYG_SEXT, TYG_I32, x), k32(p, 2)));
 		tyg_block_set(p, seven);
@@ -1287,7 +1287,8 @@ int main(int argc, char **argv) {
 		}
 		t.arch = targets[i].arch;
 		t.os = targets[i].os;
-		t.pic = t.debug_info = 1;
+		t.pic = 1;
+		t.debug_info = TYG_DEBUG_DEFAULT;
 		t.output = c_for ? TYG_OUTPUT_C : TYG_OUTPUT_OBJECT;
 	}
 	module_target = t;

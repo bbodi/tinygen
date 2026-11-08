@@ -7,7 +7,9 @@
  * object with DWARF or CodeView debug info. The object follows the platform's
  * C ABI, so it links with objects from any C compiler.
  *
- * tinygen does not optimize. It exists to make debug builds fast.
+ * tinygen exists to make debug builds fast. It only optimizes where that is cheap and
+ * local: it folds constants, reuses repeated loads, forwards copies and removes dead
+ * values.
  *
  * Model
  * -----
@@ -37,21 +39,13 @@ extern "C" {
 
 typedef enum tyg_arch { TYG_ARCH_X64, TYG_ARCH_ARM64 } tyg_arch;
 typedef enum tyg_os   { TYG_OS_LINUX, TYG_OS_DARWIN, TYG_OS_WINDOWS } tyg_os;
+
+/* What tyg_module_write writes: an object file, or with TYG_OUTPUT_C a C99 source file for
+ * the target's arch and os, to be compiled by any C compiler for that platform. */
 typedef enum tyg_output { TYG_OUTPUT_OBJECT = 0, TYG_OUTPUT_C } tyg_output;
 
-typedef struct tyg_target {
-	tyg_arch arch;
-	tyg_os   os;
-	int      pic;        /* position independent code: data of foreign symbols through the GOT */
-	int      debug_info; /* a tyg_debug_format: none, DWARF, or CodeView on Windows */
-	/* a tyg_output. With TYG_OUTPUT_C, tyg_module_write writes a C99 source file for the
-	 * target's arch and os, to be compiled by any C compiler for that platform, and
-	 * tyg_module_emit returns the text. */
-	int      output;
-} tyg_target;
-
-/* tyg_target.debug_info. DEFAULT is the platform's format: DWARF, CodeView on Windows for
- * the Microsoft debuggers. DWARF writes DWARF on Windows too, in the COFF object, for gdb,
+/* The debug info format. DEFAULT is the platform's: DWARF, CodeView on Windows for the
+ * Microsoft debuggers. DWARF writes DWARF on Windows too, in the COFF object, for gdb,
  * lldb and the MinGW toolchain. README.md lists what each debugger shows of each format. */
 typedef enum tyg_debug_format {
 	TYG_DEBUG_NONE    = 0,
@@ -59,16 +53,18 @@ typedef enum tyg_debug_format {
 	TYG_DEBUG_DWARF   = 2,
 } tyg_debug_format;
 
+typedef struct tyg_target {
+	tyg_arch         arch;
+	tyg_os           os;
+	int              pic;  /* position independent code: data of foreign symbols through the GOT */
+	tyg_debug_format debug_info;
+	tyg_output       output;
+} tyg_target;
+
 /* The target this library was compiled for. */
 tyg_target tyg_host_target(void);
 
 typedef struct tyg_module tyg_module;
-
-/* C output: appends `text` to the C that is printed verbatim after tinygen's prelude and
- * before everything the module declares (types, symbols, data, procedures), for example
- * `#include "runtime.h"`. Calls append in order, each followed by a newline. Pair it with
- * TYG_SYM_DECLARED for the symbols the text declares. Object output ignores it. */
-void tyg_c_header(tyg_module *m, const char *text);
 
 /* NULL when the target is not supported: x86-64 and arm64 Linux and macOS, and x86-64
  * Windows are. macOS gets Mach-O objects, Linux ELF, Windows COFF. */
@@ -78,15 +74,15 @@ void        tyg_module_free(tyg_module *m);
 /* The source language for the debug info: a DWARF DW_LANG_* code. The default
  * is TYG_LANG_C99. A language without a code of its own may use the code of the
  * language whose rules for names and values it is closest to. */
-enum {
-	TYG_LANG_C89        = 0x01,
-	TYG_LANG_C          = 0x02,
+typedef enum tyg_language {
+	TYG_LANG_C89         = 0x01,
+	TYG_LANG_C           = 0x02,
 	TYG_LANG_C_PLUS_PLUS = 0x04,
-	TYG_LANG_C99        = 0x0c,
-	TYG_LANG_RUST       = 0x1c,
-	TYG_LANG_C11        = 0x1d,
-};
-void tyg_module_language(tyg_module *m, unsigned dwarf_language);
+	TYG_LANG_C99         = 0x0c,
+	TYG_LANG_RUST        = 0x1c,
+	TYG_LANG_C11         = 0x1d,
+} tyg_language;
+void tyg_module_language(tyg_module *m, tyg_language language);
 
 /* Writes the object file, or the C source with TYG_OUTPUT_C. Returns 0 on success.
  * In the C output, TYG_STACK_POINTER and TYG_STACK_RESTORE are not supported: the
@@ -99,6 +95,12 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size);
 
 /* The last error, or NULL. Every failing call sets it. */
 const char *tyg_error(tyg_module *m);
+
+/* C output: appends `text` to the C that is printed verbatim after tinygen's prelude and
+ * before everything the module declares (types, symbols, data, procedures), for example
+ * `#include "runtime.h"`. Calls append in order, each followed by a newline. Pair it with
+ * TYG_SYM_DECLARED for the symbols the text declares. Object output ignores it. */
+void tyg_c_header(tyg_module *m, const char *text);
 
 /* -------------------------------------------------------------------------
  * Symbols and data
@@ -218,12 +220,12 @@ const tyg_type *tyg_type_scalar(tyg_module *m, tyg_scalar s);
 const tyg_type *tyg_type_int(tyg_module *m, tyg_scalar s, int is_signed);
 const tyg_type *tyg_type_ptr(tyg_module *m);
 const tyg_type *tyg_type_array(tyg_module *m, const tyg_type *elem, int64_t count);
-/* Names a record for the C output, before anything is printed with it: `struct name`, its fields
-   field_names[i] (NULL, or a NULL entry: f<i>). A name another record has gets a suffix; a field
-   name that is not an identifier or repeats one stays f<i>. Returns 0 on success. */
-int tyg_type_name(tyg_module *m, const tyg_type *record, const char *name, const char *const *field_names);
 const tyg_type *tyg_type_record(tyg_module *m, int64_t size, int64_t align,
                                 const tyg_field *fields, int count);
+/* Names a record for the C output, before anything is printed with it: `struct name`, its fields
+ * field_names[i] (NULL, or a NULL entry: f<i>). A name another record has gets a suffix; a field
+ * name that is not an identifier or repeats one stays f<i>. Returns 0 on success. */
+int tyg_type_name(tyg_module *m, const tyg_type *record, const char *name, const char *const *field_names);
 
 int64_t tyg_type_size(const tyg_type *t);
 int64_t tyg_type_align(const tyg_type *t);
@@ -315,12 +317,10 @@ int tyg_proc_section(tyg_proc *p, const char *section);
 
 tyg_local tyg_local_new(tyg_proc *p, int64_t size, int64_t align);
 /* A local of type t: tyg_local_new's storage with t's size and alignment, which the C output
-   declares with t's C type; a load or store of the whole local as its scalar prints there as a
-   plain assignment. */
-tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t);
-/* tyg_local_typed aligned to at least `align` (a power of two), for a type whose own alignment is
-   lower (a packed record's). */
-tyg_local tyg_local_typed_align(tyg_proc *p, const tyg_type *t, int64_t align);
+ * declares with t's C type; a load or store of the whole local as its scalar prints there as a
+ * plain assignment. `align`, a power of two, raises the alignment above t's own, for a type
+ * whose alignment is lower than its use needs (a packed record's); 0 keeps t's. */
+tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t, int64_t align);
 
 /* A scalar parameter's value. For an aggregate parameter, the address of the
  * memory that holds it, which the procedure may write. */
@@ -385,10 +385,10 @@ tyg_val tyg_convert(tyg_proc *p, tyg_conv op, tyg_scalar to, tyg_val a);
 tyg_val tyg_select(tyg_proc *p, tyg_val cond, tyg_val a, tyg_val b);
 
 /* Arithmetic that tells whether it overflowed: the result is a op b at the operands' integer type,
-   wrapped like tyg_bin's, and *overflow is a TYG_I8 1 where the exact result does not fit the
-   type, read as signed or unsigned by the op. A branch on *overflow right after it is one jump on
-   the flags (x86-64 jo, jb; arm64 b.vs, b.hs, b.lo); the C output calls __builtin_add_overflow and
-   the like. */
+ * wrapped like tyg_bin's, and *overflow is a TYG_I8 1 where the exact result does not fit the
+ * type, read as signed or unsigned by the op. A branch on *overflow right after it is one jump on
+ * the flags (x86-64 jo, jb; arm64 b.vs, b.hs, b.lo); the C output calls __builtin_add_overflow and
+ * the like. */
 typedef enum tyg_ovfop {
 	TYG_SADD_OVF, TYG_UADD_OVF,
 	TYG_SSUB_OVF, TYG_USUB_OVF,
@@ -400,13 +400,17 @@ tyg_val tyg_bin_ovf(tyg_proc *p, tyg_ovfop op, tyg_val a, tyg_val b, tyg_val *ov
 /* Control flow */
 void tyg_jump(tyg_proc *p, tyg_block target);
 void tyg_branch(tyg_proc *p, tyg_val cond, tyg_block if_true, tyg_block if_false);
+/* To targets[i] where the integer v equals values[i], else to def. Built as a chain of equality
+ * tests, which the C output prints as one C switch on v; the values are distinct, n >= 1. */
+void tyg_branch_table(tyg_proc *p, tyg_val v, int n, const int64_t *values, const tyg_block *targets,
+                      tyg_block def);
 /* Structured control flow: the same blocks and branches that tyg_branch and tyg_jump build, which
-   the C output prints as if/else, loops, break and continue instead of labels and gotos. They
-   nest; tyg_block_set and the other jumps may still be used inside them.
-   tyg_if: the then part follows, on cond; tyg_else: the else part follows; tyg_endif: the code
-   after the if. tyg_loop: a loop whose body follows (C: for (;;)); falling off the end of the body
-   at tyg_endloop goes back to its start, and the code after the loop follows. tyg_break and
-   tyg_continue leave or restart the depth-th enclosing loop, 0 the innermost. */
+ * the C output prints as if/else, loops, break and continue instead of labels and gotos. They
+ * nest; tyg_block_set and the other jumps may still be used inside them.
+ * tyg_if: the then part follows, on cond; tyg_else: the else part follows; tyg_endif: the code
+ * after the if. tyg_loop: a loop whose body follows (C: for (;;)); falling off the end of the body
+ * at tyg_endloop goes back to its start, and the code after the loop follows. tyg_break and
+ * tyg_continue leave or restart the depth-th enclosing loop, 0 the innermost. */
 void tyg_if(tyg_proc *p, tyg_val cond);
 void tyg_if_not(tyg_proc *p, tyg_val cond);   /* tyg_if whose then part runs where cond is 0 */
 void tyg_else(tyg_proc *p);
@@ -416,18 +420,14 @@ void tyg_break(tyg_proc *p, int depth);
 void tyg_continue(tyg_proc *p, int depth);
 void tyg_endloop(tyg_proc *p);
 /* A switch whose bodies follow, printed in C as a switch with them inside: on v, each of the n
-   values going to case cases[i] (0 .. ncases - 1; several values may share one). tyg_case(k)
-   starts case k's body, tyg_default the default's (where v is none of the values), tyg_endswitch
-   the code after the switch; falling off a body goes there (C: break). Built as tyg_switch's chain;
-   a tyg_break of a loop from inside it is a goto in C. */
-void tyg_switch_begin(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int *cases, int ncases);
+ * values going to case cases[i] (0 .. ncases - 1; several values may share one). tyg_case(k)
+ * starts case k's body, tyg_default the default's (where v is none of the values), tyg_endswitch
+ * the code after the switch; falling off a body goes there (C: break). Built as
+ * tyg_branch_table's chain; a tyg_break of a loop from inside it is a goto in C. */
+void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int *cases, int ncases);
 void tyg_case(tyg_proc *p, int k);
 void tyg_default(tyg_proc *p);
 void tyg_endswitch(tyg_proc *p);
-/* To targets[i] where the integer v equals values[i], else to def. Built as a chain of equality
-   tests, which the C output prints as one C switch on v; the values are distinct, n >= 1. */
-void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const tyg_block *targets,
-                tyg_block def);
 void tyg_ret(tyg_proc *p, tyg_val v);         /* 0 for a void procedure */
 void tyg_ret_mem(tyg_proc *p, tyg_addr a);    /* an aggregate result */
 void tyg_trap(tyg_proc *p);
@@ -558,7 +558,7 @@ tyg_dtype *tyg_dt_enum(tyg_module *m, const char *name, const tyg_dtype *underly
 void tyg_dt_enumerator(tyg_module *m, tyg_dtype *e, const char *name, int64_t value);
 
 /* The procedure's own debug entry: its source name, position and type. */
-void tyg_debug_proc(tyg_proc *p, const char *name, tyg_file file, int line, const tyg_dtype *type);
+void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_dtype *type, tyg_file file, int line);
 /* Lexical scopes nest; scope 0 is the procedure's. */
 void tyg_scope_begin(tyg_proc *p);
 void tyg_scope_end(tyg_proc *p);

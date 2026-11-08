@@ -9,6 +9,10 @@
 // arrives in or moves to a callee saved one. A constant with one definition gets no register,
 // the lowering materializes it at each use.
 
+////////////////////////////////////////////////////////////////
+// The result
+////////////////////////////////////////////////////////////////
+
 // tgRegAlloc::reg holds general registers as themselves and float registers as TG_FREG + n
 enum {
 	TG_NOREG = -1,
@@ -79,8 +83,13 @@ TG_INTERNAL void tg_reg_alloc_free(tgRegAlloc *R) {
 //   wants(ctx, p, in, note, nctx):  note(nctx, vreg, reg) for each argument `in` reads in a fixed register
 //   reads_first(ctx, in):           whether `in` reads all its operands before it writes its
 //                                   result, so the result may go to a register an operand leaves
+////////////////////////////////////////////////////////////////
+// Linear scan
+////////////////////////////////////////////////////////////////
+
 typedef void (*tgNoteWantProc)(void *ctx, u32 v, i32 r);
 
+// What the lowering tells the allocator of its target.
 typedef struct tgRegTarget {
 	void *ctx;
 	bool (*clobbers)(void *ctx, tgInstr const *in);
@@ -987,6 +996,10 @@ TG_INTERNAL void tg_alloc_regs(tgProc *p, tgRegAlloc *R, tgRegPools pools, tgReg
 	tg_array_free(&X->active);
 	tg_array_free(&X->expire);
 }
+
+////////////////////////////////////////////////////////////////
+// Frame slots
+////////////////////////////////////////////////////////////////
 
 // The state the helper of tg_alloc_slots shares.
 typedef struct tgSlotCtx {
