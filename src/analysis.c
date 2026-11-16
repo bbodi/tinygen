@@ -905,6 +905,19 @@ TG_INTERNAL i32 tg__copy_kill(tgCopyFact *f, i32 nf, i64 l) {
 	return n;
 }
 
+// Whether nothing jumps to the entry block, so that it runs once.
+TG_INTERNAL bool tg__entry_runs_once(tgProc *p) {
+	i32 entry = p->order.data[0]->index;
+	for (isize bi = 0; bi < p->order.count; bi++) {
+		tgBlock const *b = p->order.data[bi];
+		for (isize ii = 0; ii < b->instrs.count; ii++) {
+			tgInstr const *in = &b->instrs.data[ii];
+			if ((in->op == tgOp_Jump && in->imm == entry) || (in->op == tgOp_Branch && (in->imm == entry || in->c == (u32)entry))) return false;
+		}
+	}
+	return true;
+}
+
 // A parameter whose prologue store lands in a local that only one copy in the entry block reads,
 // copying it whole to another local before anything writes that one, lands there right away. A
 // front end that stores an aggregate parameter's registers to a slot and copies the slot to the
@@ -913,14 +926,7 @@ TG_INTERNAL void tg__params_in_place(tgProc *p, tgI32Array const *lea_local, tgI
                                      tgBoolArray const *dbg, tgI32Array *reads, tgI32Array const *writes) {
 	if (p->params_in.count == 0 || p->order.count == 0) return;
 	tgBlock *b = p->order.data[0];
-	// the entry block runs once
-	for (isize bi = 0; bi < p->order.count; bi++) {
-		tgBlock const *x = p->order.data[bi];
-		for (isize ii = 0; ii < x->instrs.count; ii++) {
-			tgInstr const *in = &x->instrs.data[ii];
-			if ((in->op == tgOp_Jump && in->imm == b->index) || (in->op == tgOp_Branch && (in->imm == b->index || in->c == (u32)b->index))) return;
-		}
-	}
+	bool runs_once = false; // found out at the first copy that may move
 	for (isize ii = 0; ii < b->instrs.count; ii++) {
 		tgInstr *in = &b->instrs.data[ii];
 		if (in->op != tgOp_MemCopy && in->op != tgOp_MemMove) continue;
@@ -939,6 +945,8 @@ TG_INTERNAL void tg__params_in_place(tgProc *p, tgI32Array const *lea_local, tgI
 			ok = d->offset >= soff && d->offset + p->params_in.data[i].size <= soff + n;
 		}
 		if (!ok || !some) continue;
+		if (!runs_once && !tg__entry_runs_once(p)) return;
+		runs_once = true;
 		// nothing before the copy writes t, which would now overwrite the parameter
 		for (isize k = 0; k < ii && ok; k++) {
 			tgInstr const *e = &b->instrs.data[k];
