@@ -101,6 +101,10 @@ typedef struct tgRegTarget {
 typedef struct tgAllocEvent { i32 id; i32 block; bool kill; } tgAllocEvent;
 TG_ARRAY(tgAllocEventArray, tgAllocEvent);
 
+// a store or a call's result written to a promoted local
+typedef struct tgAllocWrite { i32 local; i32 pos; } tgAllocWrite;
+TG_ARRAY(tgAllocWriteArray, tgAllocWrite);
+
 // the vregs and locals holding a register, listed under the position after their last
 typedef struct tgAllocActive { u32 v; i32 next; bool dead; i32 len; } tgAllocActive;
 TG_ARRAY(tgAllocActiveArray, tgAllocActive);
@@ -132,6 +136,7 @@ typedef struct tgAllocCtx {
 	tgAllocEventArray  events;
 	tgI32Array         ev_block;   // the block of the item's last event
 	tgBytes            ev_state;   // 1: gen noted, 2: killed
+	tgAllocWriteArray  writes;     // in the order of their positions
 	u32                free_x, free_v;
 	tgAllocActiveArray active;
 	i32                owner[64];  // the active entry holding each general register, and each float register at TG_FREG + n
@@ -558,7 +563,8 @@ TG_INTERNAL void tg__alloc_number_items(tgAllocCtx *X) {
 }
 
 // Per block, the events of each item (read before written, or written), the successors, and
-// the positions each debug scope covers.
+// the positions each debug scope covers. Also the writes to the promoted locals, for
+// tg__alloc_local_copies.
 TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 	tgProc *p = X->p;
 	isize gn = X->gvreg.count;
@@ -571,6 +577,7 @@ TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 	tg_array_make_cap(&X->events, 0, 4*gn);
 	tg_array_make(&X->ev_block, gn); // the block of the item's last event
 	tg_array_make(&X->ev_state, gn); // 1: gen noted, 2: killed
+	tg_array_make_cap(&X->writes, 0, 64);
 	for (isize i = 0; i < gn; i++) {
 		X->glo.data[i] = INT32_MAX;
 		X->ghi.data[i] = -1;
@@ -622,11 +629,21 @@ TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 			}
 			// an instruction names the vregs it reads before the ones it writes
 			tg_for_each_vreg(p, in, tg__alloc_note_vreg, X);
-			if (local && in->op == tgOp_Store) tg__alloc_note(X, X->lgid.data[in->mem.base], true);
+			tgAllocWrite write;
+			write.pos = linear;
+			if (local && in->op == tgOp_Store) {
+				tg__alloc_note(X, X->lgid.data[in->mem.base], true);
+				write.local = (i32)in->mem.base;
+				tg_array_add(&X->writes, write);
+			}
 			if (call) {
 				for (isize ri = 0; ri < call->rets.count; ri++) {
 					tgCallRet const *r = &call->rets.data[ri];
-					if (r->dst.kind == tgMem_Local && X->lgid.data[r->dst.base] >= 0) tg__alloc_note(X, X->lgid.data[r->dst.base], true);
+					if (r->dst.kind != tgMem_Local || X->lgid.data[r->dst.base] < 0) continue;
+					tg__alloc_note(X, X->lgid.data[r->dst.base], true);
+					if (in->op != tgOp_Call) continue;
+					write.local = (i32)r->dst.base;
+					tg_array_add(&X->writes, write);
 				}
 			}
 			if (in->op == tgOp_Jump) {
@@ -730,35 +747,17 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 	tg_array_make(&alias_end, p->locals.count);
 	for (isize i = 0; i < p->locals.count; i++) alias_end.data[i] = -1;
 	// the positions writing each promoted local, in order: wpos[wstart[l] .. wstart[l+1])
-	tgI32Array wstart, wpos;
+	tgI32Array wstart, wpos, fill;
 	tg_array_make(&wstart, p->locals.count + 1);
-	tg_array_make_cap(&wpos, 0, 64);
-	for (int pass = 0; pass < 2; pass++) {
-		tgI32Array fill;
-		tg_array_make(&fill, p->locals.count);
-		for (isize bi = 0; bi < bc; bi++) {
-			tgBlock *b = p->order.data[bi];
-			for (isize i = 0; i < b->instrs.count; i++) {
-				tgInstr const *in = &b->instrs.data[i];
-				i32 at = F->bstart.data[bi] + (i32)i;
-#define TG_NOTE_WRITE(l_) do { i32 l__ = (l_); if (l__ >= 0) { \
-					if (pass == 0) wstart.data[l__+1]++; \
-					else           wpos.data[wstart.data[l__] + fill.data[l__]++] = at; } } while (0)
-				if (in->op == tgOp_Store) {
-					TG_NOTE_WRITE(tg__alloc_local_of(X, &in->mem));
-				} else if (in->op == tgOp_Call) {
-					tgCall const *c = &p->calls.data[(isize)in->imm];
-					for (isize ri = 0; ri < c->rets.count; ri++) TG_NOTE_WRITE(tg__alloc_local_of(X, &c->rets.data[ri].dst));
-				}
-#undef TG_NOTE_WRITE
-			}
-		}
-		tg_array_free(&fill);
-		if (pass == 0) {
-			for (isize l = 0; l < p->locals.count; l++) wstart.data[l+1] += wstart.data[l];
-			tg_array_resize(&wpos, wstart.data[p->locals.count]);
-		}
+	tg_array_make(&wpos, X->writes.count);
+	tg_array_make(&fill, p->locals.count);
+	for (isize i = 0; i < X->writes.count; i++) wstart.data[X->writes.data[i].local+1]++;
+	for (isize l = 0; l < p->locals.count; l++) wstart.data[l+1] += wstart.data[l];
+	for (isize i = 0; i < X->writes.count; i++) {
+		tgAllocWrite const *write = &X->writes.data[i];
+		wpos.data[wstart.data[write->local] + fill.data[write->local]++] = write->pos;
 	}
+	tg_array_free(&fill);
 	for (isize bi = 0; bi < bc; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize i = 0; i < b->instrs.count; i++) {
@@ -948,6 +947,7 @@ TG_INTERNAL void tg_alloc_regs(tgProc *p, tgRegAlloc *R, tgRegPools pools, tgReg
 		tg_array_free(&X->events);
 		tg_array_free(&X->ev_block);
 		tg_array_free(&X->ev_state);
+		tg_array_free(&X->writes);
 	}
 
 	tg__alloc_assign_regs(X);
