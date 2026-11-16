@@ -137,8 +137,9 @@ TG_INTERNAL tgType x64_sysv_int_type(i64 bytes) {
 // The register pieces of a classified aggregate, one per eightbyte that holds data,
 // each sized to the data it carries, like clang's GetINTEGERTypeAtOffset and
 // GetSSETypeAtOffset: struct {float a, b, c;} is <2 x float> and float.
-TG_INTERNAL void x64_sysv_pieces(x64SysVClass const *c, tgAbiPieceArray *out, i32 *needed_int, i32 *needed_sse) {
+TG_INTERNAL void x64_sysv_pieces(x64SysVClass const *c, tgAbiPiece *out, i32 *count, i32 *needed_int, i32 *needed_sse) {
 	i32 i;
+	*count = 0;
 	*needed_int = 0;
 	*needed_sse = 0;
 	for (i = 0; i < c->words; i++) {
@@ -169,7 +170,7 @@ TG_INTERNAL void x64_sysv_pieces(x64SysVClass const *c, tgAbiPieceArray *out, i3
 		default:
 			TG_PANIC("unhandled class");
 		}
-		tg_array_add(out, p);
+		out[(*count)++] = p;
 	}
 }
 
@@ -183,7 +184,8 @@ TG_INTERNAL tgExtKind x64_sysv_ext_for(tyg_type const *t) {
 typedef struct x64SysVArgResult {
 	tgArgKind       kind;
 	i32             byval_align;
-	tgAbiPieceArray pieces;
+	tgAbiPiece      pieces[2];    // one per eightbyte
+	i32             piece_count;
 	i32             needed_int;
 	i32             needed_sse;
 	bool            is_aggregate;
@@ -194,7 +196,7 @@ typedef struct x64SysVArgResult {
 TG_INTERNAL x64SysVArgResult x64_sysv_type(tyg_type const *t) {
 	x64SysVArgResult res;
 	x64SysVClass c;
-	memset(&res, 0, sizeof(res)); // pieces on the heap, freed by the caller
+	memset(&res, 0, sizeof(res));
 
 	if (t->kind == tgT_Void) {
 		res.kind = tgArg_Ignore;
@@ -214,7 +216,8 @@ TG_INTERNAL x64SysVArgResult x64_sysv_type(tyg_type const *t) {
 			res.needed_int = 1;
 		}
 		res.kind = tgArg_Direct;
-		tg_array_add(&res.pieces, p);
+		res.pieces[0] = p;
+		res.piece_count = 1;
 		return res;
 	}
 
@@ -224,9 +227,9 @@ TG_INTERNAL x64SysVArgResult x64_sysv_type(tyg_type const *t) {
 		res.byval_align = (i32)tg_max((i64)8, t->align);
 		return res;
 	}
-	x64_sysv_pieces(&c, &res.pieces, &res.needed_int, &res.needed_sse);
+	x64_sysv_pieces(&c, res.pieces, &res.piece_count, &res.needed_int, &res.needed_sse);
 	// an empty struct, or one of only padding, is not passed at all
-	res.kind = res.pieces.count == 0 ? tgArg_Ignore : tgArg_Direct;
+	res.kind = res.piece_count == 0 ? tgArg_Ignore : tgArg_Direct;
 	return res;
 }
 
@@ -277,8 +280,8 @@ TG_INTERNAL void x64_sysv_add_pointer_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAb
 	tg_array_add(&f->pieces, p);
 }
 
-TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg *arg, tgAbiPieceArray const *pieces, i32 byval_size) {
-	isize i;
+TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg *arg, tgAbiPiece const *pieces, i32 piece_count, i32 byval_size) {
+	i32 i;
 	switch (arg->kind) {
 	case tgArg_Ignore:
 		return true;
@@ -295,9 +298,9 @@ TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg 
 	}
 	case tgArg_Direct:
 		arg->piece_index = (i32)f->pieces.count;
-		arg->piece_count = (i32)pieces->count;
-		for (i = 0; i < pieces->count; i++) {
-			tgAbiPiece p = pieces->data[i];
+		arg->piece_count = piece_count;
+		for (i = 0; i < piece_count; i++) {
+			tgAbiPiece p = pieces[i];
 			x64_sysv_assign_piece(s, &p);
 			tg_array_add(&f->pieces, p);
 		}
@@ -306,14 +309,14 @@ TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg 
 	return false;
 }
 
-TG_INTERNAL bool x64_sysv_assign_ret(tgAbiFunc *f, tgAbiArg *arg, tgAbiPieceArray const *pieces) {
-	isize i;
+TG_INTERNAL bool x64_sysv_assign_ret(tgAbiFunc *f, tgAbiArg *arg, tgAbiPiece const *pieces, i32 piece_count) {
+	i32 i;
 	i32 gpr = 0;
 	i32 xmm = 0;
 	arg->piece_index = (i32)f->pieces.count;
-	arg->piece_count = (i32)pieces->count;
-	for (i = 0; i < pieces->count; i++) {
-		tgAbiPiece p = pieces->data[i];
+	arg->piece_count = piece_count;
+	for (i = 0; i < piece_count; i++) {
+		tgAbiPiece p = pieces[i];
 		if (p.loc == tgLoc_X87) {
 			// st(0) holds it, no register to hand out
 		} else if (p.loc == tgLoc_Gpr) {
@@ -360,8 +363,8 @@ TG_INTERNAL tgAbiFunc *x64_abi_compute_sysv(tyg_sig const *sig, tyg_type const *
 		f->ret.kind = tgArg_Direct;
 		f->ret.type = sig->ret;
 		rr.kind = tgArg_Direct;
-		rr.pieces.count = 0;
-		tg_array_add(&rr.pieces, p);
+		rr.pieces[0] = p;
+		rr.piece_count = 1;
 	} else if (rr.kind == tgArg_ByVal) {
 		f->has_sret = true;
 		f->sret.kind = tgArg_Indirect;
@@ -385,7 +388,6 @@ TG_INTERNAL tgAbiFunc *x64_abi_compute_sysv(tyg_sig const *sig, tyg_type const *
 		memset(&arg, 0, sizeof(arg));
 		if (t == NULL || t->kind == tgT_Void) {
 			*reason = "abi param";
-			tg_array_free(&rr.pieces);
 			return NULL;
 		}
 		r = x64_sysv_type(t);
@@ -402,11 +404,9 @@ TG_INTERNAL tgAbiFunc *x64_abi_compute_sysv(tyg_sig const *sig, tyg_type const *
 		arg.kind = r.kind;
 		arg.type = t;
 		arg.byval_align = r.byval_align;
-		ok = x64_sysv_assign_arg(f, &s, &arg, &r.pieces, (i32)t->size);
-		tg_array_free(&r.pieces);
+		ok = x64_sysv_assign_arg(f, &s, &arg, r.pieces, r.piece_count, (i32)t->size);
 		if (!ok) {
 			*reason = "abi param";
-			tg_array_free(&rr.pieces);
 			return NULL;
 		}
 		tg_array_add(&f->params, arg);
@@ -416,12 +416,10 @@ TG_INTERNAL tgAbiFunc *x64_abi_compute_sysv(tyg_sig const *sig, tyg_type const *
 	f->stack_size = s.stack;
 
 	if (f->ret.kind == tgArg_Direct) {
-		if (!x64_sysv_assign_ret(f, &f->ret, &rr.pieces)) {
+		if (!x64_sysv_assign_ret(f, &f->ret, rr.pieces, rr.piece_count)) {
 			*reason = "abi return";
-			tg_array_free(&rr.pieces);
 			return NULL;
 		}
 	}
-	tg_array_free(&rr.pieces);
 	return f;
 }
