@@ -93,6 +93,13 @@ int tyg_module_write(tyg_module *m, const char *path);
 /* The object file (or C source) in memory, valid until tyg_module_free. */
 int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size);
 
+/* Timing hooks, for a host that measures where the time goes. tinygen calls `begin` with a
+ * stage's name (a string literal) when the stage starts and `end` when it stops, on the
+ * thread doing the work; stages nest. The stages are the passes, register allocation and
+ * lowering of tyg_proc_end, and the parts of tyg_module_emit. The hooks are for the whole
+ * process: set them before any module is built. NULL, NULL (the default) turns them off. */
+void tyg_trace_hooks(void (*begin)(const char *name), void (*end)(void));
+
 /* The last error, or NULL. Every failing call sets it. */
 const char *tyg_error(tyg_module *m);
 

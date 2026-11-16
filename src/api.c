@@ -1,6 +1,12 @@
 // The public module calls: targets, modules, symbols, data, debug files and globals,
 // and writing the object.
 
+void tyg_trace_hooks(void (*begin)(const char *name), void (*end)(void)) {
+	bool both = begin != NULL && end != NULL;
+	tg_stage_begin = both ? begin : NULL;
+	tg_stage_end = both ? end : NULL;
+}
+
 tyg_target tyg_host_target(void) {
 	tyg_target t;
 	memset(&t, 0, sizeof(t));
@@ -131,10 +137,12 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
 	tg_cur_target = m->target;
 	tg_array_clear(&m->output);
 	if (!tg_resolve_aliases(m)) return 1;
+	TG_STAGE(m->target.output == TYG_OUTPUT_C ? "tinygen: write C" : "tinygen: write object");
 	bool ok = m->target.output == TYG_OUTPUT_C ? tg_write_c(m, &m->output)     :
 	          m->target.os == TYG_OS_DARWIN  ? tg_write_macho(m, &m->output) :
 	          m->target.os == TYG_OS_WINDOWS ? tg_write_coff(m, &m->output)  :
 	                                           tg_write_elf(m, &m->output);
+	TG_STAGE_END();
 	if (!ok) {
 		if (!m->has_error) tg_set_error(m, "writing the object failed");
 		return 1;
@@ -156,8 +164,10 @@ int tyg_module_write(tyg_module *m, const char *path) {
 		tg_set_error(m, "cannot open %s for writing", path);
 		return 1;
 	}
+	TG_STAGE("tinygen: write file");
 	size_t written = size ? fwrite(bytes, 1, size, f) : 0;
 	int closed = fclose(f);
+	TG_STAGE_END();
 	if (written != size || closed != 0) {
 		tg_set_error(m, "cannot write %s", path);
 		return 1;

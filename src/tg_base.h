@@ -216,6 +216,13 @@ static TG_THREAD_LOCAL tgArena *tg_arena_cur;
 
 TG_INTERNAL tgArena *tg_arena(void) { return tg_arena_cur ? tg_arena_cur : &tg_arena_own; }
 
+// The host's timing hooks (tyg_trace_hooks), NULL unless a host listens. A stage that
+// begins must end on every path out.
+static void (*tg_stage_begin)(const char *name);
+static void (*tg_stage_end)(void);
+#define TG_STAGE(name) do { if (tg_stage_begin != NULL) tg_stage_begin(name); } while (0)
+#define TG_STAGE_END() do { if (tg_stage_end != NULL) tg_stage_end(); } while (0)
+
 #define tg_alloc_item(T) ((T *)tg_arena_alloc(tg_arena(), (isize)sizeof(T), 16))
 #define tg_alloc_items(T, n) ((T *)tg_arena_alloc(tg_arena(), (isize)sizeof(T)*(isize)(n), 16))
 

@@ -100,7 +100,9 @@ TG_INTERNAL void tg_coff_write_addend(tgCoffWriter *w, tgCoffSec in, u32 offset,
 TG_INTERNAL void tg_coff_dwarf(tgCoffWriter *w) {
 	tgModule *m = w->m;
 	tgDwarf d;
+	TG_STAGE("tinygen: dwarf");
 	tg_dwarf_build(m, &d);
+	TG_STAGE_END();
 	w->sec[tgCoff_DebugAbbrev] = d.abbrev;
 	w->sec[tgCoff_DebugInfo] = d.info;
 	w->sec[tgCoff_DebugLine] = d.line;

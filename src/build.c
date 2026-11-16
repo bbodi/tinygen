@@ -383,7 +383,10 @@ int tyg_proc_end(tyg_proc *p) {
 		TG_CHECK_IR_AFTER(p, "the builder");
 		s->section = p->code_section != 0 ? p->code_section : tgSection_Text;
 		s->flags |= tgSymbolFlag_Func;
-		if (!tg_c_proc(p)) {
+		TG_STAGE("tinygen: C procedure");
+		bool written = tg_c_proc(p);
+		TG_STAGE_END();
+		if (!written) {
 			s->section = tgSection_Undef;
 			s->flags = flags;
 			tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
@@ -412,36 +415,52 @@ int tyg_proc_end(tyg_proc *p) {
 	TG_CHECK_IR_AFTER(p, "the builder");
 	// A load of a local that one store sets to a constant becomes that constant. The store
 	// stays for tg_cleanup_proc.
+	TG_STAGE("tinygen: fold_const_locals");
 	tg_fold_const_locals(p);
+	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_fold_const_locals");
 	// A read of a memcopy's destination reads its source, and a memcopy nothing reads goes.
 	// It also rewrites p->params_in and the memory operands of call arguments.
+	TG_STAGE("tinygen: forward_mem_copies");
 	tg_forward_mem_copies(p);
+	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_forward_mem_copies");
 	// A load that repeats one in its block becomes a Copy of the earlier value, defined in the
 	// same block, so that the next pass can drop it.
+	TG_STAGE("tinygen: reuse_loads");
 	tg_reuse_loads(p);
+	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_reuse_loads");
 	// Those copies and repeated pure operations go, and their readers read the value itself.
 	// Without this pass the copies stay, which the lowerings handle.
+	TG_STAGE("tinygen: forward_copies");
 	tg_forward_copies(p);
+	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_forward_copies");
 	// arm64: two narrow loads next to each other become one wide load. The only pass that adds
 	// vregs, three per pair, each with one definition.
+	TG_STAGE("tinygen: pair_loads");
 	tg_pair_loads(p);
+	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_pair_loads");
 	// Last, since it removes what the passes before leave dead: unused values and loads, and
 	// stores to locals that nothing reads or that a later store overwrites.
+	TG_STAGE("tinygen: cleanup_proc");
 	tg_cleanup_proc(p);
+	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_cleanup_proc");
 	// tg_alloc_regs sizes its facts from the final p->vregs.count
+	TG_STAGE("tinygen: lower");
 	if (tg_is_arm64()) {
 		a64_lower_proc(p, &out);
 	} else {
 		x64_lower_proc(p, &out);
 	}
+	TG_STAGE_END();
 	out.section = p->code_section != 0 ? p->code_section : tgSection_Text;
+	TG_STAGE("tinygen: append");
 	tg_append_lowered(m, &out);
+	TG_STAGE_END();
 	tg_proc_discard(m);
 	return 0;
 }

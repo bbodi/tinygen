@@ -236,7 +236,9 @@ TG_INTERNAL void a64_lower_layout(a64Lower *L) {
 	target.clobbers = a64_target_clobbers;
 	target.wants = a64_target_wants;
 	target.reads_first = a64_target_reads_first;
+	TG_STAGE("tinygen: regalloc");
 	tg_alloc_regs(p, &R, pools, &target);
+	TG_STAGE_END();
 	L->uses      = R.uses;
 	L->reg       = R.reg;
 	L->is_const  = R.is_const;

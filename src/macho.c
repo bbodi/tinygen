@@ -498,7 +498,9 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	memset(&dwarf_addrs, 0, sizeof(dwarf_addrs));
 	if (tg_debug_info()) {
 		tgDwarf d;
+		TG_STAGE("tinygen: dwarf");
 		tg_dwarf_build(m, &d);
+		TG_STAGE_END();
 		sec[tgMachoOut_DebugAbbrev] = d.abbrev;
 		sec[tgMachoOut_DebugInfo] = d.info;
 		sec[tgMachoOut_DebugLine] = d.line;

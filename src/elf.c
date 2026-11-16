@@ -342,7 +342,9 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	bool debug = tg_debug_info();
 	if (debug) {
 		tgDwarf d;
+		TG_STAGE("tinygen: dwarf");
 		tg_dwarf_build(m, &d);
+		TG_STAGE_END();
 		sec[tgOut_DebugAbbrev] = d.abbrev;
 		sec[tgOut_DebugInfo] = d.info;
 		sec[tgOut_DebugLine] = d.line;
