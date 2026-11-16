@@ -1022,9 +1022,15 @@ TG_INTERNAL void tg_alloc_slots(tgProc *p, tgRegAlloc *R, i32 *cur) {
 	S.cur = cur;
 	S.linear = 0;
 
+	// many procedures keep every vreg in a register
+	bool any = false;
+	for (isize v = 1; v < p->vregs.count && !any; v++) {
+		any = S.fx[v].defs > 0 && R->reg.data[v] == TG_NOREG && !R->is_const.data[v] && !R->remat.data[v];
+	}
+	if (!any) return;
+
 	tg_array_make_cap(&S.free_slots, 0, 64);
 	tg_array_make_cap(&S.to_free, 0, 8);
-	S.linear = 0;
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
