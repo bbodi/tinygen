@@ -262,7 +262,7 @@ TG_INTERNAL void tg_vreg_counts_free(tgVregCounts *counts) {
 // every access is a plain whole-value load or store, all int or all float, so nothing can see
 // its memory. `is_float` tells which locals hold a float.
 // Each access weighs `loop_weight` inside a loop and `other_weight` elsewhere, and a
-// local needs more than `min_weight`.
+// local needs more than `min_weight`. `loop_depth` comes from tg_block_loop_depths.
 typedef struct tgRankedLocal { i32 weight; i32 index; } tgRankedLocal;
 TG_ARRAY(tgRankedLocalArray, tgRankedLocal);
 
@@ -280,15 +280,13 @@ TG_INTERNAL bool tg_call_mem_is_local(tgProc *p, tgMem const *m, i32 size) {
 	return m->kind == tgMem_Local && m->offset == 0 && p->locals.data[m->base].size == size;
 }
 
-// Per block in p->order, whether it is in a loop: a later block jumps back to or before it.
-TG_INTERNAL void tg_blocks_in_loops(tgProc *p, tgBoolArray *in_loop) {
+// Per block in p->order, the loops around it: a loop is a jump back to or before its block.
+TG_INTERNAL void tg_block_loop_depths(tgProc *p, tgI32Array *depth) {
 	isize bc = p->order.count;
-	tg_array_make(in_loop, bc);
 	tgIsizeArray pos;
 	tg_array_make(&pos, p->blocks.count);
 	// the loops starting at each block minus those ending before it, summed up below
-	tgI32Array diff;
-	tg_array_make(&diff, bc + 1);
+	tg_array_make(depth, bc + 1);
 	for (isize i = 0; i < bc; i++) pos.data[p->order.data[i]->index] = i;
 	for (isize i = 0; i < bc; i++) {
 		tgBlock *b = p->order.data[i];
@@ -300,18 +298,13 @@ TG_INTERNAL void tg_blocks_in_loops(tgProc *p, tgBoolArray *in_loop) {
 			for (i32 ti = 0; ti < 2; ti++) {
 				i32 t = targets[ti];
 				if (t < 0 || !p->blocks.data[t]->placed || pos.data[t] > i) continue;
-				diff.data[pos.data[t]] += 1;
-				diff.data[i+1] -= 1;
+				depth->data[pos.data[t]] += 1;
+				depth->data[i+1] -= 1;
 			}
 		}
 	}
-	i32 loops = 0;
-	for (isize i = 0; i < bc; i++) {
-		loops += diff.data[i];
-		in_loop->data[i] = loops > 0;
-	}
+	for (isize i = 1; i < bc; i++) depth->data[i] += depth->data[i-1];
 	tg_array_free(&pos);
-	tg_array_free(&diff);
 }
 
 TG_INTERNAL void tg__rank_bad(tgBoolArray *ok, tgMem const *m) {
@@ -326,7 +319,7 @@ TG_INTERNAL void tg__rank_access(tgBoolArray *ok, tgBytes *kind, i32 l, bool fp)
 }
 
 // call_mem and by_ref_reg were default arguments, false.
-TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other_weight, i32 min_weight, tgI32Array *ranked, tgBoolArray *is_float, bool call_mem, bool by_ref_reg) {
+TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_depth, i32 loop_weight, i32 other_weight, i32 min_weight, tgI32Array *ranked, tgBoolArray *is_float, bool call_mem, bool by_ref_reg) {
 	tg_array_make_cap(ranked, 0, 8);
 	isize n = p->locals.count;
 	tg_array_make(is_float, n);
@@ -349,11 +342,9 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other
 	}
 
 	isize bc = p->order.count;
-	tgBoolArray in_loop;
-	tg_blocks_in_loops(p, &in_loop);
-
 	for (isize bi = 0; bi < bc; bi++) {
 		tgBlock *blk = p->order.data[bi];
+		i32 access_weight = loop_depth->data[bi] > 0 ? loop_weight : other_weight;
 		for (isize ii = 0; ii < blk->instrs.count; ii++) {
 			tgInstr const *in = &blk->instrs.data[ii];
 			switch (in->op) {
@@ -366,7 +357,7 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other
 				             !(in->flags & tgInstrFlag_Volatile);
 				if (!plain) ok.data[in->mem.base] = false;
 				tg__rank_access(&ok, &kind, (i32)in->mem.base, fp);
-				weight.data[in->mem.base] += in_loop.data[bi] ? loop_weight : other_weight;
+				weight.data[in->mem.base] += access_weight;
 				break;
 			}
 			case tgOp_Lea:
@@ -390,7 +381,7 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other
 					if (arg->kind == tgCallArg_Gpr || arg->kind == tgCallArg_Xmm || arg->kind == tgCallArg_Stack) continue;
 					if (call_mem && arg->kind == tgCallArg_GprMem && tg_call_mem_is_local(p, &arg->mem, arg->size)) {
 						tg__rank_access(&ok, &kind, (i32)arg->mem.base, false);
-						weight.data[arg->mem.base] += in_loop.data[bi] ? loop_weight : other_weight;
+						weight.data[arg->mem.base] += access_weight;
 						continue;
 					}
 					tg__rank_bad(&ok, &arg->mem);
@@ -399,7 +390,7 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other
 					tgCallRet const *r = &c->rets.data[ri];
 					if (call_mem && in->op == tgOp_Call && c->rets.count == 1 && r->loc == tgLoc_Gpr && tg_call_mem_is_local(p, &r->dst, r->size)) {
 						tg__rank_access(&ok, &kind, (i32)r->dst.base, false);
-						weight.data[r->dst.base] += in_loop.data[bi] ? loop_weight : other_weight;
+						weight.data[r->dst.base] += access_weight;
 						continue;
 					}
 					tg__rank_bad(&ok, &r->dst);
@@ -448,7 +439,6 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, i32 loop_weight, i32 other
 	tg_array_free(&ok);
 	tg_array_free(&weight);
 	tg_array_free(&kind);
-	tg_array_free(&in_loop);
 	tg_array_free(&order);
 }
 

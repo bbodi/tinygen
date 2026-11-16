@@ -113,6 +113,7 @@ typedef struct tgAllocCtx {
 	tgVregFacts *      fx;
 	tgI32Array         clobbers;   // prefix counts of target.clobbers
 	tgBoolArray        local_fp;
+	tgI32Array         loop_depth; // per block in p->order, see tg_block_loop_depths
 	tgI8Array          arrive;     // a parameter's register
 	tgBoolArray        is_param;
 	u32                arrive_v;   // the float registers parameters arrive in
@@ -433,7 +434,8 @@ TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	// register it arrives in
 	tg_array_make(&R->local_reg, p->locals.count);
 	for (isize i = 0; i < p->locals.count; i++) R->local_reg.data[i] = TG_NOREG;
-	tg_rank_promotable_locals(p, 16, 1, 0, &X->ranked, &X->local_fp, true, true);
+	tg_block_loop_depths(p, &X->loop_depth);
+	tg_rank_promotable_locals(p, &X->loop_depth, 16, 1, 0, &X->ranked, &X->local_fp, true, true);
 	tg_array_make(&X->arrive, p->locals.count); // a parameter's register
 	for (isize i = 0; i < p->locals.count; i++) X->arrive.data[i] = TG_NOREG;
 	tg_array_make(&X->is_param, p->locals.count);
@@ -476,36 +478,11 @@ TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	}
 }
 
-// The spill cost of an item: its references, each 8 times more for each loop around it;
-// a loop is a jump back to or before its block.
+// The spill cost of an item: its references, each 8 times more for each loop around it.
 TG_INTERNAL void tg__alloc_block_weights(tgAllocCtx *X) {
 	tgProc *p = X->p;
 	tg_array_make(&X->bweight, p->blocks.count);
-	isize bc = p->order.count;
-	tgIsizeArray pos;
-	tgI32Array depth; // as differences first, see below
-	tg_array_make(&pos, p->blocks.count);
-	tg_array_make(&depth, bc + 1);
-	for (isize i = 0; i < bc; i++) pos.data[p->order.data[i]->index] = i;
-	for (isize i = 0; i < bc; i++) {
-		tgBlock *b = p->order.data[i];
-		for (isize ii = 0; ii < b->instrs.count; ii++) {
-			tgInstr const *in = &b->instrs.data[ii];
-			i32 targets[2] = {-1, -1};
-			if (in->op == tgOp_Jump) targets[0] = (i32)in->imm;
-			if (in->op == tgOp_Branch) { targets[0] = (i32)in->imm; targets[1] = (i32)in->c; }
-			for (i32 ti = 0; ti < 2; ti++) {
-				i32 t = targets[ti];
-				if (t < 0 || !p->blocks.data[t]->placed || pos.data[t] > i) continue;
-				depth.data[pos.data[t]] += 1;
-				depth.data[i+1] -= 1;
-			}
-		}
-	}
-	for (isize i = 1; i < bc; i++) depth.data[i] += depth.data[i-1];
-	for (isize i = 0; i < bc; i++) X->bweight.data[p->order.data[i]->index] = 1ll << (3*tg_min(depth.data[i], 6));
-	tg_array_free(&pos);
-	tg_array_free(&depth);
+	for (isize i = 0; i < p->order.count; i++) X->bweight.data[p->order.data[i]->index] = 1ll << (3*tg_min(X->loop_depth.data[i], 6));
 }
 
 // One pass over the instructions in block order collects each vreg's facts: its definitions,
@@ -980,6 +957,7 @@ TG_INTERNAL void tg_alloc_regs(tgProc *p, tgRegAlloc *R, tgRegPools pools, tgReg
 
 	tg_array_free(&X->ranked);
 	tg_array_free(&X->local_fp);
+	tg_array_free(&X->loop_depth);
 	tg_array_free(&X->arrive);
 	tg_array_free(&X->is_param);
 	tg_array_free(&X->clobbers);
