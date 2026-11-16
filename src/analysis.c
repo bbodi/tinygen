@@ -219,7 +219,7 @@ typedef struct tgVregCounts {
 	i32        bi, ii; // the instruction being counted
 } tgVregCounts;
 
-TG_INTERNAL void tg__count_vreg(void *ctx, u32 v, bool is_def) {
+TG_FORCEINLINE void tg__count_vreg(void *ctx, u32 v, bool is_def) {
 	tgVregCounts *c = (tgVregCounts *)ctx;
 	if (v == 0) return;
 	if (is_def) {

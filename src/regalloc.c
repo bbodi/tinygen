@@ -153,7 +153,7 @@ TG_INTERNAL void tg__alloc_note_want(void *ctx, u32 v, i32 r) {
 	fx[v].want = fx[v].want == TG_NOREG || fx[v].want == r ? (i8)r : (i8)-2;
 }
 
-TG_INTERNAL void tg__alloc_scan(void *ctx, u32 v, bool is_def) {
+TG_FORCEINLINE void tg__alloc_scan(void *ctx, u32 v, bool is_def) {
 	tgAllocCtx *X = (tgAllocCtx *)ctx;
 	tgVregFacts *fx = X->fx;
 	tgRegAlloc *R = X->R;
@@ -381,12 +381,12 @@ TG_INTERNAL bool tg__alloc_coalesce(tgAllocCtx *X, u32 v, i32 end) {
 	return true;
 }
 
-TG_INTERNAL void tg__alloc_assign(void *ctx, u32 v, bool is_def) {
-	tgAllocCtx *X = (tgAllocCtx *)ctx;
+// A register for v, which the instruction at X->linear defines and only its block reads.
+TG_INTERNAL void tg__alloc_assign_def(tgAllocCtx *X, u32 v) {
 	tgRegAlloc *R = X->R;
 	tgVregFacts *fx = X->fx;
 	i32 linear = X->linear;
-	if (v == 0 || !is_def || !R->in_block.data[v] || R->is_const.data[v] || R->remat.data[v] || R->reg.data[v] != TG_NOREG) return;
+	if (!R->in_block.data[v] || R->is_const.data[v] || R->remat.data[v] || R->reg.data[v] != TG_NOREG) return;
 	tgType t = X->p->vregs.data[v];
 	if (!tg_type_is_int(t) && !tg_type_is_float(t)) return;
 	if (R->via.data[v] >= 0 && R->local_reg.data[R->via.data[v]] >= 0) {
@@ -420,6 +420,10 @@ TG_INTERNAL void tg__alloc_assign(void *ctx, u32 v, bool is_def) {
 		}
 	}
 	tg__alloc_take(X, v, end, X->clobbers.data[end+1] - X->clobbers.data[linear+1] > 0);
+}
+
+TG_FORCEINLINE void tg__alloc_assign(void *ctx, u32 v, bool is_def) {
+	if (is_def && v != 0) tg__alloc_assign_def((tgAllocCtx *)ctx, v);
 }
 
 // The block layout the interval phases share: each block's first and last position and its
@@ -989,7 +993,7 @@ typedef struct tgSlotCtx {
 	i32           linear;
 } tgSlotCtx;
 
-TG_INTERNAL void tg__slots_visit(void *ctx, u32 v, bool is_def) {
+TG_FORCEINLINE void tg__slots_visit(void *ctx, u32 v, bool is_def) {
 	tgSlotCtx *S = (tgSlotCtx *)ctx;
 	tgRegAlloc *R = S->R;
 	tgVregFacts const *fx = S->fx;
