@@ -207,6 +207,54 @@ TG_INTERNAL bool tg_op_is_pure(tgOp op) {
 }
 
 ////////////////////////////////////////////////////////////////
+// Definition and use counts
+////////////////////////////////////////////////////////////////
+
+// Per vreg, the instructions writing and reading it, and where the last write is: its block's
+// place in p->order and its place in the block. The passes up to tg_forward_copies share one
+// count: they change what an instruction reads or does, and leave each definition in its place.
+typedef struct tgVregCounts {
+	tgI32Array defs, uses;
+	tgI32Array def_block, def_at;
+	i32        bi, ii; // the instruction being counted
+} tgVregCounts;
+
+TG_INTERNAL void tg__count_vreg(void *ctx, u32 v, bool is_def) {
+	tgVregCounts *c = (tgVregCounts *)ctx;
+	if (v == 0) return;
+	if (is_def) {
+		c->defs.data[v]++;
+		c->def_block.data[v] = c->bi;
+		c->def_at.data[v] = c->ii;
+	} else {
+		c->uses.data[v]++;
+	}
+}
+
+TG_INTERNAL void tg_count_vregs(tgProc *p, tgVregCounts *counts) {
+	isize vn = p->vregs.count;
+	tg_array_make(&counts->defs, vn);
+	tg_array_make(&counts->uses, vn);
+	tg_array_make(&counts->def_block, vn);
+	tg_array_make(&counts->def_at, vn);
+	for (isize bi = 0; bi < p->order.count; bi++) {
+		tgBlock *b = p->order.data[bi];
+		counts->bi = (i32)bi;
+		for (isize ii = 0; ii < b->instrs.count; ii++) {
+			counts->ii = (i32)ii;
+			tg_for_each_vreg(p, &b->instrs.data[ii], tg__count_vreg, counts);
+		}
+	}
+}
+
+TG_INTERNAL void tg_vreg_counts_free(tgVregCounts *counts) {
+	tg_array_free(&counts->defs);
+	tg_array_free(&counts->uses);
+	tg_array_free(&counts->def_block);
+	tg_array_free(&counts->def_at);
+}
+
+////////////////////////////////////////////////////////////////
 // Promotable locals, for the register allocator
 ////////////////////////////////////////////////////////////////
 
@@ -712,29 +760,15 @@ done:
 typedef struct tgSeenLoad { tgMem mem; tgType type; u32 dst; } tgSeenLoad;
 TG_ARRAY(tgSeenLoadArray, tgSeenLoad);
 
-typedef struct tgReuseCount { tgI32Array defs, def_block; i32 bi; } tgReuseCount;
-
-TG_INTERNAL void tg__reuse_count(void *ctx, u32 v, bool is_def) {
-	tgReuseCount *c = (tgReuseCount *)ctx;
-	if (v == 0 || !is_def) return;
-	c->defs.data[v]++;
-	c->def_block.data[v] = c->bi;
-}
-
-TG_INTERNAL void tg_reuse_loads(tgProc *p) {
+TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts const *counts) {
 	isize vn = p->vregs.count;
-	tgReuseCount rc;
-	tg_array_make(&rc.defs, vn);
-	tg_array_make(&rc.def_block, vn);
-	tgI32Array defs = rc.defs;
+	tgI32Array defs = counts->defs;
 	tgBoolArray escaped; // a local whose address is taken: a pointer or a call may write it
 	tg_array_make(&escaped, p->locals.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
-		rc.bi = (i32)bi;
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
 			tgInstr const *in = &b->instrs.data[ii];
-			tg_for_each_vreg(p, in, tg__reuse_count, &rc);
 			if (in->op != tgOp_Load && in->op != tgOp_Store && in->mem.kind == tgMem_Local) escaped.data[in->mem.base] = true;
 		}
 	}
@@ -785,7 +819,7 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p) {
 				tgLocal const *l = &p->locals.data[in->mem.base];
 				// a value made in this block, so that tg_forward_copies can drop the copy
 				if (in->mem.offset == 0 && tg_type_size(in->type) == l->size && in->type != tgType_V128 && defs.data[in->a] == 1 &&
-				    rc.def_block.data[in->a] == (i32)bi &&
+				    counts->def_block.data[in->a] == (i32)bi &&
 				    p->vregs.data[in->a] == in->type && seen.count < 64) {
 					tgSeenLoad sl;
 					sl.mem = in->mem;
@@ -835,8 +869,6 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p) {
 	}
 	tg_array_free(&seen);
 	tg_array_free(&same);
-	tg_array_free(&rc.defs);
-	tg_array_free(&rc.def_block);
 	tg_array_free(&escaped);
 }
 
@@ -862,15 +894,6 @@ typedef struct tgCopyFact {
 	u32   sbase; // the copy's source pointer
 	bool  plain; // the source is a local that only instructions naming it write
 } tgCopyFact;
-
-typedef struct tgCopyCount { tgI32Array defs, uses; } tgCopyCount;
-
-TG_INTERNAL void tg__copy_count(void *ctx, u32 v, bool is_def) {
-	tgCopyCount *c = (tgCopyCount *)ctx;
-	if (v == 0) return;
-	if (is_def) c->defs.data[v]++;
-	else        c->uses.data[v]++;
-}
 
 // The copy that covers bytes [off, off + size) of local t, or -1.
 TG_INTERNAL i32 tg__copy_find(tgCopyFact const *f, i32 nf, u32 t, i64 off, i64 size) {
@@ -956,13 +979,10 @@ TG_INTERNAL void tg__params_in_place(tgProc *p, tgI32Array const *lea_local, tgI
 	}
 }
 
-TG_INTERNAL void tg_forward_mem_copies(tgProc *p) {
+TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 	isize vn = p->vregs.count;
 	isize ln = p->locals.count;
 	if (ln == 0) return;
-	tgCopyCount cc;
-	tg_array_make(&cc.defs, vn);
-	tg_array_make(&cc.uses, vn);
 	tgI32Array copy_uses; // a vreg's reads as a memcopy's pointer
 	tg_array_make(&copy_uses, vn);
 	tgI32Array lea_local; // a vreg that one lea makes of a local: the local, else -1
@@ -996,7 +1016,6 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
 			tgInstr const *in = &b->instrs.data[ii];
-			tg_for_each_vreg(p, in, tg__copy_count, &cc);
 			switch (in->op) {
 			case tgOp_MemCopy:
 			case tgOp_MemMove:
@@ -1047,7 +1066,7 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p) {
 	for (isize v = 1; v < vn; v++) {
 		i32 l = lea_local.data[v];
 		if (l < 0) continue;
-		if (cc.defs.data[v] != 1 || cc.uses.data[v] != copy_uses.data[v]) {
+		if (counts->defs.data[v] != 1 || counts->uses.data[v] != copy_uses.data[v]) {
 			escaped.data[l] = true;
 			lea_local.data[v] = -1;
 		}
@@ -1130,7 +1149,7 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p) {
 				i32 dl = lea_local.data[in->a];
 				if (dl >= 0 && escaped.data[dl]) dl = -1; // a pointer may reach it
 				nf = tg__copy_kill(facts, nf, dl);
-				if (dl < 0 || in->imm <= 0 || in->imm > 0x7fffffff || cc.defs.data[in->b] != 1 || (in->flags & tgInstrFlag_Volatile)) continue;
+				if (dl < 0 || in->imm <= 0 || in->imm > 0x7fffffff || counts->defs.data[in->b] != 1 || (in->flags & tgInstrFlag_Volatile)) continue;
 				// the source, by its own memory operand when a lea makes it
 				tgCopyFact f;
 				memset(&f, 0, sizeof(f));
@@ -1145,7 +1164,7 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p) {
 					if (sl == dl) continue;
 					f.src = tg_mem(tgMem_Local, (u32)sl, lea_off.data[in->b]);
 					f.plain = !escaped.data[sl];
-				} else if (cc.defs.data[in->b] == 1 && (lm.kind == tgMem_Sym || (lm.kind == tgMem_Reg && cc.defs.data[lm.base] == 1))) {
+				} else if (counts->defs.data[in->b] == 1 && (lm.kind == tgMem_Sym || (lm.kind == tgMem_Reg && counts->defs.data[lm.base] == 1))) {
 					// the symbol, or the pointer and the offset, the lea adds up
 					f.src = lm;
 				}
@@ -1192,8 +1211,6 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p) {
 		}
 	}
 done:
-	tg_array_free(&cc.defs);
-	tg_array_free(&cc.uses);
 	tg_array_free(&copy_uses);
 	tg_array_free(&lea_local);
 	tg_array_free(&lea_off);
@@ -1328,7 +1345,7 @@ typedef struct tgForward {
 	tgI32Array def_block;
 	tgI32Array def_at;
 	tgBytes    early;    // read in its block before it is defined
-	i32        bi, ii;
+	i32        bi, ii;   // the instruction being read
 } tgForward;
 
 // The ops a block may compute once for repeats with the same operands: pure, and unable to trap.
@@ -1364,111 +1381,81 @@ TG_INTERNAL bool tg__same_value(tgProc *p, u32 x, u32 y) {
 	return a->is_k && b->is_k && a->k == b->k && p->vregs.data[x] == p->vregs.data[y];
 }
 
-TG_INTERNAL void tg__forward_count(void *ctx, u32 v, bool is_def) {
-	tgForward *F = (tgForward *)ctx;
-	if (v == 0 || !is_def) return;
-	F->defs.data[v]++;
-	F->def_block.data[v] = F->bi;
-	F->def_at.data[v] = F->ii;
-}
-
 TG_INTERNAL void tg__forward_early(void *ctx, u32 v, bool is_def) {
 	tgForward *F = (tgForward *)ctx;
 	if (v != 0 && !is_def && F->def_block.data[v] == F->bi && F->def_at.data[v] >= F->ii) F->early.data[v] = true;
 }
 
-TG_INTERNAL void tg_forward_copies(tgProc *p) {
+TG_INTERNAL void tg_forward_copies(tgProc *p, tgVregCounts const *counts) {
 	isize vn = p->vregs.count;
 	tgForward F;
 	memset(&F, 0, sizeof(F));
-	tg_array_make(&F.defs, vn);
-	tg_array_make(&F.def_block, vn);
-	tg_array_make(&F.def_at, vn);
+	F.defs = counts->defs;
+	F.def_block = counts->def_block;
+	F.def_at = counts->def_at;
 	tg_array_make(&F.early, vn);
-	bool any = false;
+	tgU32Array map;
+	tg_array_make(&map, vn);
+	for (isize v = 0; v < vn; v++) map.data[v] = (u32)v;
+	bool renamed = false;
+	tgCseEntry cse[64];
+	i32 ncse = 0;
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
-		F.bi = (i32)bi;
+		ncse = 0;
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
-			tgInstr const *in = &b->instrs.data[ii];
-			if (in->op == tgOp_Copy || tg__cse_op(in->op)) any = true;
+			tgInstr *in = &b->instrs.data[ii];
+			// a definition comes after the reads that make it early, or with them
+			F.bi = (i32)bi;
 			F.ii = (i32)ii;
-			tg_for_each_vreg(p, in, tg__forward_count, &F);
+			tg_for_each_vreg(p, in, tg__forward_early, &F);
+			if (tg__cse_op(in->op)) {
+				// an operation repeated with the same operands, after the copies are gone
+				u32 v = in->dst;
+				if (v == 0 || F.defs.data[v] != 1 || F.early.data[v]) continue;
+				u32 a = map.data[in->a], c = tg__cse_two(in->op) ? map.data[in->b] : 0;
+				if (!tg__cse_operand(p, &F, a) || (tg__cse_two(in->op) && !tg__cse_operand(p, &F, c))) continue;
+				bool commutes = in->op == tgOp_Add || in->op == tgOp_Mul || in->op == tgOp_And || in->op == tgOp_Or || in->op == tgOp_Xor;
+				i32 k = 0;
+				for (; k < ncse; k++) {
+					tgCseEntry const *e = &cse[k];
+					if (e->op != in->op || e->type != in->type || e->aux != in->aux || p->vregs.data[e->dst] != p->vregs.data[v]) continue;
+					if ((tg__same_value(p, e->a, a) && tg__same_value(p, e->b, c)) ||
+					    (commutes && tg__same_value(p, e->a, c) && tg__same_value(p, e->b, a))) break;
+				}
+				if (k < ncse) {
+					map.data[v] = cse[k].dst;
+					*in = tg_instr(tgOp_Nop);
+					renamed = true;
+				} else {
+					tgCseEntry e;
+					e.op = in->op;
+					e.type = in->type;
+					e.aux = in->aux;
+					e.a = a;
+					e.b = c;
+					e.dst = v;
+					cse[ncse < 64 ? ncse++ : (ii % 64)] = e;
+				}
+				continue;
+			}
+			if (in->op != tgOp_Copy) continue;
+			u32 v = in->dst, a = in->a;
+			if (v == 0 || a == 0 || F.defs.data[v] != 1 || F.defs.data[a] != 1 || F.early.data[v] ||
+			    F.def_block.data[a] != bi || F.def_at.data[a] >= ii ||
+			    p->vregs.data[v] != p->vregs.data[a] || in->type != p->vregs.data[v]) continue;
+			map.data[v] = map.data[a];
+			*in = tg_instr(tgOp_Nop);
+			renamed = true;
 		}
 	}
-	if (!any) goto done;
-	for (isize bi = 0; bi < p->order.count; bi++) {
-		tgBlock *b = p->order.data[bi];
-		F.bi = (i32)bi;
-		for (isize ii = 0; ii < b->instrs.count; ii++) {
-			F.ii = (i32)ii;
-			tg_for_each_vreg(p, &b->instrs.data[ii], tg__forward_early, &F);
-		}
-	}
-	{
-		tgU32Array map;
-		tg_array_make(&map, vn);
-		for (isize v = 0; v < vn; v++) map.data[v] = (u32)v;
-		bool renamed = false;
-		tgCseEntry cse[64];
-		i32 ncse = 0;
+	if (renamed) {
 		for (isize bi = 0; bi < p->order.count; bi++) {
 			tgBlock *b = p->order.data[bi];
-			ncse = 0;
-			for (isize ii = 0; ii < b->instrs.count; ii++) {
-				tgInstr *in = &b->instrs.data[ii];
-				if (tg__cse_op(in->op)) {
-					// an operation repeated with the same operands, after the copies are gone
-					u32 v = in->dst;
-					if (v == 0 || F.defs.data[v] != 1 || F.early.data[v]) continue;
-					u32 a = map.data[in->a], c = tg__cse_two(in->op) ? map.data[in->b] : 0;
-					if (!tg__cse_operand(p, &F, a) || (tg__cse_two(in->op) && !tg__cse_operand(p, &F, c))) continue;
-					bool commutes = in->op == tgOp_Add || in->op == tgOp_Mul || in->op == tgOp_And || in->op == tgOp_Or || in->op == tgOp_Xor;
-					i32 k = 0;
-					for (; k < ncse; k++) {
-						tgCseEntry const *e = &cse[k];
-						if (e->op != in->op || e->type != in->type || e->aux != in->aux || p->vregs.data[e->dst] != p->vregs.data[v]) continue;
-						if ((tg__same_value(p, e->a, a) && tg__same_value(p, e->b, c)) ||
-						    (commutes && tg__same_value(p, e->a, c) && tg__same_value(p, e->b, a))) break;
-					}
-					if (k < ncse) {
-						map.data[v] = cse[k].dst;
-						*in = tg_instr(tgOp_Nop);
-						renamed = true;
-					} else {
-						tgCseEntry e;
-						e.op = in->op;
-						e.type = in->type;
-						e.aux = in->aux;
-						e.a = a;
-						e.b = c;
-						e.dst = v;
-						cse[ncse < 64 ? ncse++ : (ii % 64)] = e;
-					}
-					continue;
-				}
-				if (in->op != tgOp_Copy) continue;
-				u32 v = in->dst, a = in->a;
-				if (v == 0 || a == 0 || F.defs.data[v] != 1 || F.defs.data[a] != 1 || F.early.data[v] ||
-				    F.def_block.data[a] != bi || F.def_at.data[a] >= ii ||
-				    p->vregs.data[v] != p->vregs.data[a] || in->type != p->vregs.data[v]) continue;
-				map.data[v] = map.data[a];
-				*in = tg_instr(tgOp_Nop);
-				renamed = true;
-			}
+			for (isize ii = 0; ii < b->instrs.count; ii++) tg__rename_uses(p, &b->instrs.data[ii], map.data);
 		}
-		if (renamed) {
-			for (isize bi = 0; bi < p->order.count; bi++) {
-				tgBlock *b = p->order.data[bi];
-				for (isize ii = 0; ii < b->instrs.count; ii++) tg__rename_uses(p, &b->instrs.data[ii], map.data);
-			}
-		}
-		tg_array_free(&map);
 	}
-done:
-	tg_array_free(&F.defs);
-	tg_array_free(&F.def_block);
-	tg_array_free(&F.def_at);
+	tg_array_free(&map);
 	tg_array_free(&F.early);
 }
 

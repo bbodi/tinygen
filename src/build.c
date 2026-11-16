@@ -408,11 +408,18 @@ int tyg_proc_end(tyg_proc *p) {
 	out.lines.arena = tg_arena();
 	out.pending.arena = tg_arena();
 
-	// The passes over the IR, in order. Each walks p->order, recounts the definitions and uses
-	// it needs, and acts only on vregs with one definition. None adds a block or a local, and
-	// none gives a vreg a second definition, so each pass may rely on the builder's single
-	// definitions. Each turns what it removes into a Nop, which keeps positions stable.
+	// The passes over the IR, in order. Each walks p->order and acts only on vregs with one
+	// definition. None adds a block or a local, and none gives a vreg a second definition, so
+	// each pass may rely on the builder's single definitions. Each turns what it removes into a
+	// Nop, which keeps positions stable.
 	TG_CHECK_IR_AFTER(p, "the builder");
+	// The definitions and uses of each vreg, for the passes up to tg_forward_copies: none of
+	// them moves or removes a definition before that pass, and only tg_forward_mem_copies
+	// reads the uses, which the pass before it leaves alone.
+	tgVregCounts counts;
+	TG_STAGE("tinygen: count_vregs");
+	tg_count_vregs(p, &counts);
+	TG_STAGE_END();
 	// A load of a local that one store sets to a constant becomes that constant. The store
 	// stays for tg_cleanup_proc.
 	TG_STAGE("tinygen: fold_const_locals");
@@ -422,20 +429,21 @@ int tyg_proc_end(tyg_proc *p) {
 	// A read of a memcopy's destination reads its source, and a memcopy nothing reads goes.
 	// It also rewrites p->params_in and the memory operands of call arguments.
 	TG_STAGE("tinygen: forward_mem_copies");
-	tg_forward_mem_copies(p);
+	tg_forward_mem_copies(p, &counts);
 	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_forward_mem_copies");
 	// A load that repeats one in its block becomes a Copy of the earlier value, defined in the
 	// same block, so that the next pass can drop it.
 	TG_STAGE("tinygen: reuse_loads");
-	tg_reuse_loads(p);
+	tg_reuse_loads(p, &counts);
 	TG_STAGE_END();
 	TG_CHECK_IR_AFTER(p, "tg_reuse_loads");
 	// Those copies and repeated pure operations go, and their readers read the value itself.
 	// Without this pass the copies stay, which the lowerings handle.
 	TG_STAGE("tinygen: forward_copies");
-	tg_forward_copies(p);
+	tg_forward_copies(p, &counts);
 	TG_STAGE_END();
+	tg_vreg_counts_free(&counts);
 	TG_CHECK_IR_AFTER(p, "tg_forward_copies");
 	// arm64: two narrow loads next to each other become one wide load. The only pass that adds
 	// vregs, three per pair, each with one definition.
