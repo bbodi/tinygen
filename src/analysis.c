@@ -876,6 +876,8 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts const *counts) {
 // memory through a pointer or a symbol, which any write to memory but one to such a local may
 // change. A debugger may write a debug variable, or memory, at a line, so past a line marker only
 // copies between two locals that are no debug variables stay.
+TG_ARRAY(tgInstrPtrArray, tgInstr *);
+
 typedef struct tgCopyFact {
 	u32   t;     // the local holding the copy
 	i32   toff;  // where in it the copy starts
@@ -991,7 +993,8 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 	tg_array_make(&lea_mem, vn);
 	tgBoolArray fwd;      // a local some read of which now reads the copy's source
 	tg_array_make(&fwd, ln);
-	bool any = false;
+	tgInstrPtrArray copies; // the memcopies, in order
+	tg_array_make_cap(&copies, 0, 16);
 	for (isize v = 0; v < vn; v++) lea_local.data[v] = -1;
 	for (isize i = 0; i < ln; i++) {
 		if (p->locals.data[i].over_align > 16) escaped.data[i] = true;
@@ -1005,13 +1008,13 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
-			tgInstr const *in = &b->instrs.data[ii];
+			tgInstr *in = &b->instrs.data[ii];
 			switch (in->op) {
 			case tgOp_MemCopy:
 			case tgOp_MemMove:
 				copy_uses.data[in->a]++;
 				copy_uses.data[in->b]++;
-				any = true;
+				tg_array_add(&copies, in);
 				break;
 			case tgOp_Lea:
 				lea_mem.data[in->dst] = in->mem;
@@ -1052,7 +1055,7 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 			}
 		}
 	}
-	if (!any) goto done;
+	if (copies.count == 0) goto done;
 	for (isize v = 1; v < vn; v++) {
 		i32 l = lea_local.data[v];
 		if (l < 0) continue;
@@ -1062,14 +1065,10 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 		}
 	}
 	// a copy out of a local reads it, a copy into one writes it
-	for (isize bi = 0; bi < p->order.count; bi++) {
-		tgBlock *b = p->order.data[bi];
-		for (isize ii = 0; ii < b->instrs.count; ii++) {
-			tgInstr const *in = &b->instrs.data[ii];
-			if (in->op != tgOp_MemCopy && in->op != tgOp_MemMove) continue;
-			if (lea_local.data[in->b] >= 0) reads.data[lea_local.data[in->b]]++;
-			if (lea_local.data[in->a] >= 0) writes.data[lea_local.data[in->a]]++;
-		}
+	for (isize i = 0; i < copies.count; i++) {
+		tgInstr const *in = copies.data[i];
+		if (lea_local.data[in->b] >= 0) reads.data[lea_local.data[in->b]]++;
+		if (lea_local.data[in->a] >= 0) writes.data[lea_local.data[in->a]]++;
 	}
 	tg__params_in_place(p, &lea_local, &lea_off, &escaped, &dbg, &reads, &writes);
 
@@ -1188,17 +1187,14 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 	}
 	if (!forwarded) goto done;
 	// the copies into temporaries that nothing reads now
-	for (isize bi = 0; bi < p->order.count; bi++) {
-		tgBlock *b = p->order.data[bi];
-		for (isize ii = 0; ii < b->instrs.count; ii++) {
-			tgInstr *in = &b->instrs.data[ii];
-			if (in->op != tgOp_MemCopy && in->op != tgOp_MemMove) continue;
-			i32 dl = lea_local.data[in->a];
-			if (dl < 0 || escaped.data[dl] || dbg.data[dl] || reads.data[dl] != 0) continue;
-			// a copy out of memory that nothing read anyway stays, it may fault
-			if (!fwd.data[dl] && lea_local.data[in->b] < 0) continue;
-			*in = tg_instr(tgOp_Nop);
-		}
+	for (isize i = 0; i < copies.count; i++) {
+		tgInstr *in = copies.data[i];
+		if (in->op != tgOp_MemCopy && in->op != tgOp_MemMove) continue;
+		i32 dl = lea_local.data[in->a];
+		if (dl < 0 || escaped.data[dl] || dbg.data[dl] || reads.data[dl] != 0) continue;
+		// a copy out of memory that nothing read anyway stays, it may fault
+		if (!fwd.data[dl] && lea_local.data[in->b] < 0) continue;
+		*in = tg_instr(tgOp_Nop);
 	}
 done:
 	tg_array_free(&copy_uses);
@@ -1210,6 +1206,7 @@ done:
 	tg_array_free(&writes);
 	tg_array_free(&lea_mem);
 	tg_array_free(&fwd);
+	tg_array_free(&copies);
 }
 
 // Replaces each vreg that `in` reads by map[vreg]; the vregs it writes stay.
