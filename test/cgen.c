@@ -62,6 +62,9 @@ static void build_data(void) {
 	check(tyg_data_reloc(m, bl, 16, 8, str, 3));
 	data("cd_zeros", TYG_SYM_GLOBAL, TYG_SECTION_BSS, NULL, 64, 16);
 	data("cd_tls", TYG_SYM_GLOBAL, TYG_SECTION_TBSS, NULL, 32, 8);
+	// static thread locals: C has no declaration of one apart from its definition
+	data("cd_tls_own", 0, TYG_SECTION_TBSS, NULL, 16, 8);
+	data("cd_tls_own_init", 0, TYG_SECTION_TDATA, &local, sizeof(local), 4);
 	data("cd_weak", TYG_SYM_GLOBAL | TYG_SYM_WEAK, TYG_SECTION_DATA, &weak, sizeof(weak), 8);
 	tyg_sym pt = data("cd_ptrs", TYG_SYM_GLOBAL, TYG_SECTION_RODATA, ptrs, sizeof(ptrs), 8);
 	check(tyg_data_reloc(m, pt, 0, 8, data("cd_local", 0, TYG_SECTION_DATA, &local, sizeof(local), 4), 0));

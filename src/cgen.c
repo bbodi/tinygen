@@ -3161,9 +3161,13 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 		tgSymbol const *s = &m->symbols.data[i];
 		i32 data = s->alias_of != 0 ? (i32)(tg_alias_target(m, i) - m->symbols.data) : i;
 		if (s->flags & tgSymbolFlag_Declared) continue; // the header declares it
+		// C23 has no tentative definition of a thread local: a static one is only defined,
+		// which is before the procedures, and no data's initializer can name it
+		bool own_tls = (s->flags & tgSymbolFlag_TLS) && !(s->flags & tgSymbolFlag_Global) && s->alias_of == 0 &&
+			s->common_align == 0 && s->section != tgSection_Undef && !tg_c_is_func(m, i);
 		if (tg_c_is_func(m, data)) {
 			tg_c_proto(m, &decls, i, NULL);
-		} else {
+		} else if (!own_tls) {
 			tg_c_data_decl(m, &decls, i, data, false);
 		}
 		if (s->alias_of != 0) {
@@ -3171,7 +3175,7 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 			tg_c_string(&decls, tg_c_sym_name(m, data));
 			tg_c_puts(&decls, ")");
 		}
-		tg_c_puts(&decls, ";\n");
+		if (!own_tls) tg_c_puts(&decls, ";\n");
 		if (s->section == tgSection_Undef && s->common_align == 0 && s->alias_of == 0 && tg_c_sym_name(m, i).text != s->name.text) {
 			// MSVC has no asm labels
 			tg_c_printf(&decls, "TYG_ALTERNATE_NAME(%s, ", tg_c_sym_name(m, i).text);

@@ -229,6 +229,15 @@ check_c_names() {
 		cat "$out/cgen-c-g.log"
 		fail "compile cgen C with -g -O2"
 	fi
+	# C23 is the default of newer compilers, and has no tentative thread locals
+	if echo 'int x;' | $cc -std=c23 -x c -c - -o "$out/c23-probe.o" 2> /dev/null; then
+		if $cc -std=c23 -c "$1" -o "$out/cgen-c23.o" > "$out/cgen-c23.log" 2>&1; then
+			echo "cgen C23: compiles"
+		else
+			cat "$out/cgen-c23.log"
+			fail "compile cgen C as C23"
+		fi
+	fi
 }
 c_start=$(date +%s)
 if [ -f "$out/obj/cgen-c.c" ]; then
