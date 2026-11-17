@@ -254,6 +254,10 @@ if [ -f "$out/obj/cgen-c.c" ]; then
 		skipped="$skipped cgen-ubsan"
 	fi
 	[ ! -f "$out/obj/cgen-$host.o" ] || run_cgen "$host-O0" -O0 "$out/obj/cgen-$host.o"
+	# cd_ptrs is read-only data that holds addresses: a text relocation in the image fails the link
+	case "$host" in linux-*)
+		[ ! -f "$out/obj/cgen-$host.o" ] || run_cgen "$host-pie" "-O0 -pie -Wl,-z,text" "$out/obj/cgen-$host.o" ;;
+	esac
 	check_c_names "$out/obj/cgen-c.c"
 	if [ -f "$out/obj/cgen-c-macos-x64.c" ]; then
 		run_cgen c-macos-x64-O0 "-arch x86_64 -O0" "$out/obj/cgen-c-macos-x64.c"

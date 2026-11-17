@@ -618,13 +618,18 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		".note.GNU-stack", ".rela.text", ".rela.data", ".rela.rodata", ".rela.tdata", ".rela.eh_frame",
 		".rela.debug_info", ".rela.debug_line", ".rela.debug_ranges", ".symtab", ".strtab", ".shstrtab",
 	};
+	// Read-only data that holds addresses is .data.rel.ro: the loader writes the addresses,
+	// then protects it. In .rodata a position-independent image would need text relocations.
+	bool relro = sec[tgOut_RelaRodata].count > 0;
 	u32 name_off[tgOut_COUNT];
 	memset(name_off, 0, sizeof(name_off));
 	tgBytes *shstr = &sec[tgOut_Shstrtab];
 	for (tgOutSection i = 0; i < tgOut_COUNT; i++) {
 		if (!present[i]) continue;
 		name_off[i] = (u32)shstr->count;
-		tgb_cstr(shstr, names[i]);
+		if (relro && i == tgOut_Rodata) tgb_cstr(shstr, ".data.rel.ro");
+		else if (relro && i == tgOut_RelaRodata) tgb_cstr(shstr, ".rela.data.rel.ro");
+		else tgb_cstr(shstr, names[i]);
 	}
 	tgElfShdr *nsh = (tgElfShdr *)calloc((usize)tg_max(2*named_count, (isize)1), sizeof(tgElfShdr));
 	TG_ASSERT(nsh != NULL);
@@ -660,7 +665,7 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	u32 const SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_RELA = 4, SHT_NOBITS = 8;
 	u32 const symtab = shndx[tgOut_Symtab];
 	tg_elf_set(sh, name_off, tgOut_Text,        SHT_PROGBITS, SHF_ALLOC|SHF_EXEC, tg_elf_align_of(m, tgSection_Text), 0, 0, 0);
-	tg_elf_set(sh, name_off, tgOut_Rodata,      SHT_PROGBITS, SHF_ALLOC, tg_elf_align_of(m, tgSection_Rodata), 0, 0, 0);
+	tg_elf_set(sh, name_off, tgOut_Rodata,      SHT_PROGBITS, relro ? SHF_ALLOC|SHF_WRITE : SHF_ALLOC, tg_elf_align_of(m, tgSection_Rodata), 0, 0, 0);
 	tg_elf_set(sh, name_off, tgOut_Data,        SHT_PROGBITS, SHF_ALLOC|SHF_WRITE, tg_elf_align_of(m, tgSection_Data), 0, 0, 0);
 	tg_elf_set(sh, name_off, tgOut_Bss,         SHT_NOBITS,   SHF_ALLOC|SHF_WRITE, tg_elf_align_of(m, tgSection_Bss), 0, 0, 0);
 	tg_elf_set(sh, name_off, tgOut_TData,       SHT_PROGBITS, SHF_ALLOC|SHF_WRITE|SHF_TLS, tg_elf_align_of(m, tgSection_TData), 0, 0, 0);
