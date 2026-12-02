@@ -2040,7 +2040,8 @@ TG_INTERNAL void tg_c_instr(tgProc *p, tgBytes *b, tgInstr const *in, i32 *line,
 	}
 	case tgOp_IConst: {
 		unsigned long long k = (u64)in->imm & tg_width_mask(t);
-		tg_c_printf(b, size == 8 ? "v%u = UINT64_C(0x%llx);" : "v%u = 0x%llxu;", d, k);
+		if (p->c_ptr[d]) tg_c_printf(b, k == 0 ? "v%u = NULL;" : "v%u = (char *)(uintptr_t)UINT64_C(0x%llx);", d, k);
+		else tg_c_printf(b, size == 8 ? "v%u = UINT64_C(0x%llx);" : "v%u = 0x%llxu;", d, k);
 		break;
 	}
 	case tgOp_FConst: {
@@ -2146,7 +2147,7 @@ TG_INTERNAL void tg_c_instr(tgProc *p, tgBytes *b, tgInstr const *in, i32 *line,
 		}
 		break;
 	case tgOp_Copy:
-		if (p->c_ptr[d]) tg_c_printf(b, "v%u = v%u;", d, a); // a pointer from a pointer
+		if (p->c_ptr[d]) tg_c_printf(b, p->c_ptr[a] ? "v%u = v%u;" : "v%u = (char *)(uintptr_t)v%u;", d, a);
 		else tg_c_printf(b, "v%u = %s;", d, A);
 		break;
 	case tgOp_Add: op = "+"; goto wrap;
@@ -2203,6 +2204,8 @@ TG_INTERNAL void tg_c_instr(tgProc *p, tgBytes *b, tgInstr const *in, i32 *line,
 		else tg_c_printf(b, "v%u = (%s)(int64_t)v%u;", d, T, a);
 		break;
 	case tgOp_Zext:
+		if (p->c_ptr[d]) { tg_c_printf(b, "v%u = (char *)(uintptr_t)%s;", d, A); break; }
+		/* fall through */
 	case tgOp_Trunc:
 	case tgOp_UIToF:
 	case tgOp_FExt:

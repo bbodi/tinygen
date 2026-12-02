@@ -1,131 +1,87 @@
 # tinygen
 
-A tiny, fast code generator for debug builds, as a C99 library.
+**A tiny, fast C99 compiler backend: native objects for instant debug builds, readable C99 for `-O2` release builds — from one single-file library.**
 
-A front end builds procedures in a small IR through `include/tinygen.h`.
-tinygen lowers them to machine code and writes an object file with debug
-info. The object follows the platform's C ABI, so it links with objects from
-any C compiler. tinygen exists to make debug builds fast. It only optimizes
-where that is cheap and local: it folds constants, reuses repeated loads,
-forwards copies, pairs loads and removes dead values.
+`tinygen` is a standalone, zero-dependency C99 library (`src/tinygen.c` + `include/tinygen.h`). Your compiler frontend builds procedures through a small, ergonomic IR, and tinygen emits either:
 
-tinygen started as a fast debug backend for a compiler, and is now a
-standalone C99 library. Any host writes objects for every target.
+- **Native object files** (ELF, Mach-O, COFF) for x86-64 and arm64 with **DWARF or CodeView** debug info — in milliseconds, for fast debug iteration.
+- **Idiomatic, optimizable C99** — from the exact same IR — to hand to GCC, Clang, MSVC, or TinyCC for `-O2`/`-O3` release builds or portable targets.
 
-## Platforms
+---
 
-|         | x86-64 | arm64 |
-|---------|:------:|:-----:|
-| Linux   |   ✅   |  ✅   |
-| macOS   |   ✅   |  ✅   |
-| Windows |   ✅   |  ❌   |
+## Why tinygen?
 
-- 🔀 Any host writes objects for every target
-- 🐞 Debuggers: gdb, lldb, Visual Studio, WinDbg, RAD
+- **One file, zero dependencies**: Drop `src/tinygen.c` and `include/tinygen.h` into your project and compile as C99 (or MSVC C11).
+- **Dual-backend workflow**: Millisecond native debug builds during development; full optimizing C compiler performance for releases — no second backend to maintain.
+- **No SSA/phi boilerplate**: Address-not-taken scalar locals are automatically promoted to registers, so AST-walking frontends can emit straightforward code without building SSA.
+- **Full C ABI & varargs**: Classifies structs, unions, HFAs, `sret`, and `va_list` for System V x86-64, Win64, AAPCS64, and Apple arm64 — links seamlessly with any C compiler.
+- **Unified type system**: One `tyg_type` graph drives ABI classification, C codegen, and DWARF/CodeView debug info (structs, unions, enums, bitfields, typedefs, qualifiers).
+- **First-class pointers (`TYG_PTR`)**: Explicit pointer scalar type (`tyg_null`, `tyg_ptr_add`, `tyg_ptr_diff`, `TYG_PTRTOINT`/`TYG_INTTOPTR`) gives type safety in the builder and exact pointer provenance for C alias analysis.
+- **Deterministic & reentrant**: Byte-identical object output across runs; zero global or thread-local mutable state, so independent modules can be built concurrently on separate threads.
+- **Permissive license**: zlib — use freely in open-source or commercial compilers.
 
-### Debug info formats
+---
 
-`tyg_target.debug_info` picks the format. The default is DWARF, and CodeView
-on Windows for the Microsoft debuggers. `TYG_DEBUG_DWARF` writes DWARF on
-Windows too, in the COFF object, for gdb, lldb and the MinGW toolchain. Link
-such an object with GNU ld, or with `lld-link /debug:dwarf`, which keep the
-DWARF in the executable.
+## Platforms & Outputs
 
-The two formats differ in what the debuggers show:
+| Platform | x86-64 Native | arm64 Native | C99 Output (`TYG_OUTPUT_C`) | Object / Debug Format |
+|----------|:-------------:|:------------:|:---------------------------:|-----------------------|
+| **Linux** | ✅ | ✅ | ✅ | ELF / DWARF |
+| **macOS** | ✅ | ✅ | ✅ | Mach-O / DWARF |
+| **Windows** | ✅ | ❌ | ✅ | COFF / CodeView or DWARF |
+| **Portable (`TYG_ARCH_ANY` / `TYG_OS_ANY`)** | — | — | ✅ | Target-agnostic C99 |
 
-- lldb reads CodeView, but on Windows it shows variables in xmm registers and
-  in the low part of a register wrongly. It does the same with clang's objects.
-- A CodeView variable has the type that a typedef names, not the typedef. So
-  every debugger shows `Link *` where DWARF shows the typedef `Link`.
+- **Any host cross-compiles** objects for every supported target.
+- **Debuggers**: `gdb`, `lldb`, Visual Studio, WinDbg, RAD Debugger.
+
+---
 
 ## Build
 
-tinygen is one translation unit:
+tinygen is a single translation unit:
 
-    cc -std=c99 -c src/tinygen.c -o tinygen.o
+```sh
+# GCC / Clang
+cc -std=c99 -O2 -Iinclude -c src/tinygen.c -o tinygen.o
+```
 
-With MSVC, which takes C99 code in its C11 mode (Visual Studio 2019 16.8 or later):
+```bat
+:: MSVC (Visual Studio 2019 16.8+)
+cl /std:c11 /O2 /W3 /Iinclude /c src\tinygen.c
+```
 
-    cl /std:c11 /W3 /c src\tinygen.c
+---
 
-## Hello world
+## Quick Start
 
-tinygen is not a C compiler: it takes procedures described through its API
-and writes an object file. So a hello world is a C program that asks tinygen
-to generate `main`, and the object it writes is linked into the executable.
-Save this as `hello.c`:
+`tinygen` is a library, not a standalone CLI compiler. Here is a complete program (`hello.c`) that generates `main` calling libc's `puts("hello, world")`:
+
 ```c
 #include "tinygen.h"
 #include <stdio.h>
 
 int main(void) {
-    tyg_module *module = tyg_module_new(tyg_host_target(), "hello.c");
+    tyg_module *m = tyg_module_new(tyg_host_target(), "hello.c");
 
+    /* static const char msg[] = "hello, world"; */
     static const char msg[] = "hello, world";
-    tyg_sym msg_sym = tyg_symbol(module, "msg", 0);
-    tyg_data(module, msg_sym, TYG_SECTION_RODATA, msg, sizeof(msg), 1);
+    tyg_sym msg_sym = tyg_symbol_local(m, "msg", 0);
+    tyg_data(m, msg_sym, TYG_SECTION_RODATA, msg, sizeof(msg), 1);
 
-    /* int puts(const char *); defined in libc */
-    const tyg_type *i32 = tyg_type_scalar(module, TYG_I32);
-    const tyg_type *ptr = tyg_type_ptr(module);
-    tyg_sig *puts_sig = tyg_sig_new(module, i32, &ptr, 1, 0);
-    tyg_sym puts_sym = tyg_symbol(module, "puts", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+    /* extern int puts(const char *); */
+    const tyg_type *i32 = tyg_type_scalar(m, TYG_I32);
+    const tyg_type *ptr = tyg_type_ptr(m);
+    tyg_sig *puts_sig = tyg_sig_new(m, i32, &ptr, 1, 0);
+    tyg_sym puts_sym = tyg_symbol(m, "puts", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
 
     /* int main(void) { puts(msg); return 0; } */
-    tyg_sig *main_sig = tyg_sig_new(module, i32, NULL, 0, 0);
-    tyg_proc *proc = tyg_proc_begin(module, tyg_symbol(module, "main", TYG_SYM_FUNC | TYG_SYM_GLOBAL), main_sig);
-    tyg_arg arg = tyg_arg_val(tyg_addr_of(proc, tyg_at_sym(msg_sym, 0)));
-    tyg_call(proc, puts_sig, tyg_direct(puts_sym), &arg, 1, NULL, NULL);
-    tyg_ret(proc, tyg_iconst(proc, TYG_I32, 0));
+    tyg_sig *main_sig = tyg_sig_new(m, i32, NULL, 0, 0);
+    tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "main", TYG_SYM_FUNC | TYG_SYM_GLOBAL), main_sig);
+    tyg_arg arg = tyg_arg_val(tyg_addr_of(p, tyg_at_sym(msg_sym, 0)));
+    tyg_call(p, puts_sig, tyg_direct(puts_sym), &arg, 1, NULL, NULL);
+    tyg_ret(p, tyg_iconst(p, TYG_I32, 0));
 
-    if (tyg_proc_end(proc) != 0 || tyg_module_write(module, "hello.o") != 0) {
-        fprintf(stderr, "%s\n", tyg_error(module));
-        return 1;
-    }
-    tyg_module_free(module);
-    return 0;
-}
-```
-Build it together with tinygen, run it to get `hello.o`, then link that with
-the C compiler, which brings in libc for `puts`:
-
-    cc -std=c99 -Iinclude hello.c src/tinygen.c -o hello_gen
-    ./hello_gen
-    cc hello.o -o hello
-    ./hello
-
-It prints `hello, world`. The pieces, in order:
-
-- `tyg_module_new` starts an object for the host; `"hello.c"` is the source
-  name the debug info records.
-- `tyg_symbol` plus `tyg_data` define the string in the read-only data
-  section. The flags are 0, so `msg` stays local to the object.
-- `puts` is only declared: `TYG_SYM_FOREIGN` marks it as defined elsewhere,
-  and `tyg_sig_new` gives its C signature so the call follows the ABI.
-- `tyg_proc_begin` opens `main` with its entry block current. `tyg_addr_of`
-  takes the string's address, `tyg_call` calls `puts` with it, and `tyg_ret`
-  returns the constant 0.
-- `tyg_proc_end` finishes the procedure and `tyg_module_write` writes the
-  object. Both report failures through `tyg_error`.
-
-## Use
-
-A front end describes each procedure and writes the object; `include/tinygen.h`
-documents every call. This one writes `long long add(long long a, long long b)`
-for the host:
-```c
-#include "tinygen.h"
-#include <stdio.h>
-
-int main(void) {
-    tyg_module *m = tyg_module_new(tyg_host_target(), "add.c");
-    const tyg_type *i64 = tyg_type_scalar(m, TYG_I64);
-    const tyg_type *params[2] = {i64, i64};
-    tyg_sig *sig = tyg_sig_new(m, i64, params, 2, 0);
-
-    tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "add", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-    tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_param(p, 0), tyg_param(p, 1)));
-    if (tyg_proc_end(p) != 0 || tyg_module_write(m, "add.o") != 0) {
+    if (tyg_proc_end(p) != 0 || tyg_module_write(m, "hello.o") != 0) {
         fprintf(stderr, "%s\n", tyg_error(m));
         return 1;
     }
@@ -133,183 +89,115 @@ int main(void) {
     return 0;
 }
 ```
-`add.o` links into a C program that declares `long long add(long long, long long);`.
-For another target, fill a `tyg_target` instead of calling `tyg_host_target`.
-`test/smoke.c` shows the rest: control flow, memory, calls, varargs, thread
-locals and debug info.
 
-## C output
+Build, emit `hello.o`, link with your C compiler, and run:
 
-tinygen can write C source instead of an object. Set `output` in the target:
+```sh
+cc -std=c99 -Iinclude hello.c src/tinygen.c -o hello_gen
+./hello_gen
+cc hello.o -o hello
+./hello
+# hello, world
+```
+
+### Switching to C99 Release Output
+
+Change one line to emit a self-contained `.c` file instead of an object:
+
 ```c
 tyg_target t = tyg_host_target();
-t.output = TYG_OUTPUT_C;
-tyg_module *m = tyg_module_new(t, "add.c");
-/* the same calls as above */
-tyg_module_write(m, "add.tg.c");
+t.output = TYG_OUTPUT_C;          /* or use tyg_c_target() for portable C99 */
+tyg_module *m = tyg_module_new(t, "hello.c");
+/* ... exact same frontend code ... */
+tyg_module_write(m, "hello.tg.c");
 ```
-The same front end then has both: a debug build straight from tinygen in
-milliseconds, and an optimized build by handing the C to any C compiler with
-`-O2`. The C is one self-contained C99 translation unit for the target's arch
-and os: a prelude of macros with gcc/clang and MSVC branches, every data symbol,
-and one C function per procedure, with `tyg_loc` as `#line`, so compiler
-messages and the debugger point at the front end's source. Locals and parameters
-that the debug info names are declared with their names and C types built from
-the debug types, so an optimized build shows the source variables in a debugger.
 
-The C reads like hand-written C rather than a dump of the IR:
-- An IR value used once in its block is printed inline in that use, and
-  constants everywhere, so statements are expressions. A load does not move
-  past a store, a call or an assignment. Values that nothing reads are dropped,
-  along with their declarations.
-- After `name = v;`, the rest of the block reads `v` as `name`, so the C reads
-  the variable the way the source does (`v = v ^ (v << 13)`). This applies to a
-  local whose address is never taken and that has the value's size. A local
-  with no source name that is assigned once and read once in the same block is
-  replaced by its expression, so a value passed through temporaries reads as
-  one expression. Casts that change no bit (`(uint64_t)((int64_t)v)` of an
-  integer, a cast repeated) and doubled parentheses are dropped.
-- `tyg_local_typed(p, type, align)` declares a local with its C type. A load or
-  store of the whole local is a plain assignment, and a field of a record local
-  prints as `lN.field`, or as `name.field` when a debug variable names the
-  local. `align` raises the alignment of the local, for a packed record; 0
-  keeps the type's.
-- The structured builders `tyg_if`/`tyg_if_not`/`tyg_else`/`tyg_endif`,
-  `tyg_loop`/`tyg_break`/`tyg_continue`/`tyg_endloop` and
-  `tyg_switch`/`tyg_case`/`tyg_default`/`tyg_endswitch` build the same
-  blocks and branches as hand-built ones, and the C prints them as `if`/`else`,
-  `for (;;)`, `break`, `continue` and a `switch` with its cases inside. An `if`
-  on a condition known at build time prints only the part that runs. A
-  construct that does not nest, or a break out of an outer loop, falls back to
-  labels and `goto`. A goto to the label right after it is dropped, and so is a
-  label nothing names. An entry block that is filled last is still printed
-  first.
-- `tyg_type_name(m, record, name, field_names)` gives a record a C name and
-  field names (`struct Point`, `->x`). A name already taken gets a suffix
-  (`Point_2`).
+Then compile `hello.tg.c` with `cc -O2 hello.tg.c -o hello`.
 
-These are hints only. The IR's meaning never depends on them, and the native
-backends ignore them.
+---
 
-The C keeps the IR's meaning under an optimizing compiler: integer arithmetic is
-done in unsigned types so it wraps, shift counts are masked as the lowerings mask
-them, scalar loads and stores go through `memcpy` unless volatile (the
-`TYG_LD`/`TYG_ST` macros; TinyCC gets a direct access instead, it has no
-aliasing rules and calls memcpy), aggregates move through `memcpy` helpers, and a procedure that calls a `TYG_SIG_RETURNS_TWICE`
-function makes its accesses volatile. The IR has no pointer type, but the C
-declares the values that hold pointers as `char *`, inferred per procedure: a
-Lea, a pointer parameter or call result, and the values used as an address that
-come from a load, a copy, `p + i`, `p - i` or a select of two pointers. Pointer
-arithmetic and loads keep the provenance an optimizing compiler's alias analysis
-needs (an integer cast back to a pointer loses it, and with it the hoisting and
-vectorizing of loops); where a pointer meets an integer it is cast. The memcpy is
-`__builtin_memcpy` on gcc and clang, which `_FORTIFY_SOURCE` does not turn into a
-`__memcpy_chk` call. What the IR leaves undefined stays
-undefined in C too: division by zero, `INT_MIN / -1`, and a float to integer
-conversion out of range.
+## API Overview
 
-A byte copy may alias every other access, which costs an optimizing compiler
-the hoisting of loads out of loops. A front end that knows the type of the
-memory tags the address with it: `tyg_at_type(a, t)` for a scalar, a pointer or
-a whole record (a `tyg_copy` between two places of that type becomes a struct
-assignment), `tyg_at_field(a, record, k)` for one field and
-`tyg_at_elem(a, array, i)` for one element, which also add the offset. Applied
-to an address already typed as that record or array they extend the path, so
-the C accesses `((struct tyg_r3 *)p)->f1.f0` (or the names `tyg_type_name` gave), and the C compiler may assume, as
-C's rules let it, that accesses of different types do not alias: two paths
-alias only where one's outermost type contains the other's. So a global reached
-through a record of its own stays apart from the same type inside an array,
-which lets a loop over the array keep the global in a register, while a write
-through a pointer to the inner type still aliases it. The front end tags memory
-it always accesses as that type; memory it reinterprets stays untagged, or is
-tagged through one record whose fields overlap, which the C prints as a union.
-The native backends ignore the tags.
+Everything lives in [`include/tinygen.h`](include/tinygen.h).
 
-Not in the C output: `TYG_STACK_POINTER` and `TYG_STACK_RESTORE` (C cannot move
-the stack pointer; the procedure fails), 4 byte data relocations (C has no
-constant expression for a truncated address), and `tyg_data_reloc` into
-nothing but 8 byte slots. Named sections, aliases, common symbols, weak and the
-visibilities become attributes the C compiler decides on. A symbol whose name
-is not a C identifier gets an `asm` label on gcc and clang and a linker
-alternatename pragma on MSVC.
-A host that wants its own headers in the same translation unit calls
-`tyg_c_header(m, text)`: the text is printed verbatim after the prelude and before
-everything tinygen declares, several calls in order (typically
-`#include "runtime.h"`). The symbols that text declares get `TYG_SYM_DECLARED`:
-the C then has no prototype, extern declaration or asm label for them and uses
-their names as they are, so a name that is not a C identifier, or that tinygen
-reserves (keywords, libc and math names, `tyg_*`), makes `tyg_symbol` fail, and
-defining such a symbol in the module fails too. A call passes the arguments
-converted to the types of its `tyg_sig` (a pointer as `void *`, which C converts to
-the header's typed parameters) and casts the result; that the header and the
-`tyg_sig` agree is the host's job. Object output ignores both.
+| Area | Key APIs |
+|------|----------|
+| **Modules & Targets** | `tyg_host_target`, `tyg_c_target`, `tyg_module_new`, `tyg_module_language`, `tyg_module_write`, `tyg_module_emit`, `tyg_module_trace`, `tyg_module_free` |
+| **Errors & Diagnostics** | `tyg_error`, `tyg_error_clear`, `tyg_proc_dump` (human-readable IR dump), `tyg_target.verify_ir` (runtime IR verification) |
+| **Symbols & Data** | `tyg_symbol`, `tyg_symbol_local` (unique private symbols), `tyg_data` + `tyg_data_reloc`, structured `tyg_data_begin` / `tyg_data_bytes` / `tyg_data_zero` / `tyg_data_ptr` / `tyg_data_end`, `tyg_data_named`, `tyg_alias`, `tyg_common` |
+| **Unified Types** | `tyg_type_scalar`, `tyg_type_int`, `tyg_type_ptr`, `tyg_type_ptr_to`, `tyg_type_array`, `tyg_type_record`, `tyg_type_record_begin`/`member`/`bitfield`/`record_complete`, `tyg_type_enum`/`enumerator`, `tyg_type_typedef`, `tyg_type_const`/`volatile`, `tyg_type_func`, `tyg_sig_new` |
+| **Values & Memory** | `tyg_iconst`, `tyg_fconst`, `tyg_null`, `tyg_addr_of`, `tyg_ptr_add`, `tyg_ptr_diff`, `tyg_load`/`tyg_load_volatile`, `tyg_store`/`tyg_store_volatile`, `tyg_copy`/`move`/`zero`, `tyg_alloca`, typed paths `tyg_at_type`/`field`/`elem`/`index` |
+| **Ops & Control Flow** | `tyg_bin`, `tyg_bin_ovf` (overflow-checked arithmetic), `tyg_un`, `tyg_cmp`, `tyg_convert`, `tyg_select`, `tyg_jump`/`branch`/`branch_table`, structured `tyg_if`/`else`/`endif`, `tyg_loop`/`break`/`continue`/`endloop`, `tyg_switch`/`case`/`default`/`endswitch`, `tyg_ret`/`ret_void`/`ret_mem` |
+| **Calls, Atomics, Intrinsics** | `tyg_call` (`tyg_direct`/`tyg_indirect`, `tyg_arg_val`/`tyg_arg_mem`), `tyg_va_start`/`va_arg`/`va_copy`, `tyg_fence`, `tyg_atomic_load`/`store`/`rmw`/`cas`, `tyg_intrin` (`TYG_SQRT`, `BSWAP`, `POPCOUNT`, `CTZ`, `CLZ`, etc.), `long double` (`tyg_ld_*`) |
+| **Debug Info** | `tyg_debug_file`, `tyg_loc`, `tyg_debug_proc`, `tyg_scope_begin`/`end`, `tyg_debug_var`, `tyg_debug_param`, `tyg_debug_var_ref`, `tyg_debug_global` |
 
-TinyCC takes the gcc branch of the prelude, with fallbacks for what it lacks:
-`abort()` for the traps, byte swaps in C, `<stdatomic.h>` for the atomics, and
-the `asm` label prefixed from `__leading_underscore`. Thread-local data still
-needs a TinyCC target that supports it (not its in-memory `-run`).
+See [`test/smoke.c`](test/smoke.c) and [`test/cgen.c`](test/cgen.c) for end-to-end examples of every feature.
 
-On this Mac the bench module of 2000 procedures takes 43 ms to write as C
-against 40 ms as a native object; clang then needs 1.3 s at `-O0` and 2.7 s at
-`-O2` for the 300k lines, which is the trade the two outputs are for.
+---
 
-`sh test/run.sh` writes `test/cgen.c`, smoke, abi and bench as C, compiles them
-with the system compiler at `-O0` and `-O2` and under UBSan, and runs the same
-mains against the C and the native object. The generated files are left in
-`build/test/obj/*-c.c`.
+## C99 Release Output
 
-## Tests
+The C backend is designed so that `-O2` produces fast machine code *and* the generated `.c` file is readable and debuggable:
 
-One command builds the generators, emits the objects of every target, and runs
-the tests the host can run. It lists the targets it skips:
+- **Expression & local folding**: Single-use IR values and unnamed single-use temporaries are inlined into expressions; named variables read naturally (`v = v ^ (v << 13)`).
+- **Structured control flow**: `tyg_if`/`tyg_else`/`tyg_loop`/`tyg_switch` emit native C `if`/`else`, `for (;;)`, `break`, `continue`, and `switch` statements (falling back to labels/`goto` only when non-nested).
+- **Strict-aliasing-friendly typed memory**: Tagging addresses with `tyg_at_type`, `tyg_at_field`, `tyg_at_elem`, and `tyg_at_index` emits typed struct/array paths (`((struct Point *)p)->x`), enabling C compilers to hoist loads and auto-vectorize loops. Untagged accesses use `__builtin_memcpy` so arbitrary type punning stays UB-free.
+- **Exact pointer provenance**: `TYG_PTR` values are declared as `char *`, preserving provenance for alias analysis without integer-to-pointer round-trips.
+- **Source-level debugging**: `tyg_loc` emits `#line` directives; named locals/parameters use their source names and C types so optimized builds remain debuggable.
+- **Host headers**: `tyg_c_header(m, "#include \"runtime.h\"")` + `TYG_SYM_DECLARED` lets generated C call directly into your runtime headers (including `static inline` helpers).
+- **Compiler support**: GCC, Clang, MSVC, and TinyCC.
 
-    test/run.sh
+### Performance
 
-On Windows, `test\run.bat` does the same with MSVC, from a VS prompt or not.
-The generators are built with `TG_CHECK_IR`, which checks the IR after each
-pass in `tyg_proc_end`. `--docker` also runs the Linux targets in Docker. The objects are deterministic,
-so `--save DIR` before a change and `--compare DIR` after it check that the
-change leaves every object byte-identical.
+On Apple Silicon, a benchmark module of 2,000 procedures (~300k lines of C):
+- **Native object emission**: ~40 ms
+- **C99 source emission**: ~43 ms (followed by ~1.3 s at `clang -O0` or ~2.7 s at `clang -O2`)
 
-To run one test by hand: `test/smoke.c` and `test/abi.c` build objects through the public API for a target:
-`linux-x64` (the default), `linux-arm64`, `macos-arm64`, `macos-x64` or `windows`.
-`test/smoke.c` also takes `windows-dwarf` (DWARF instead of CodeView, for gdb),
-and `test/abi.c` takes `nopic` after the target. Their `_main.c` halves call the
-functions and check the results; link them on a machine of the target.
+---
 
-    mkdir -p build
-    cc -std=c99 -Iinclude test/smoke.c src/tinygen.c -o build/smoke
-    build/smoke build/smoke.o macos-arm64
-    cc test/smoke_main.c build/smoke.o -o build/smoke_run && build/smoke_run
+## Debug Info Formats
 
-    cc -std=c99 -Iinclude test/abi.c src/tinygen.c -o build/abi
-    build/abi build/abi.o linux-arm64
-    cc test/abi_main.c build/abi.o -o build/abi_run -lpthread -lm && build/abi_run   # on arm64 Linux
+`tyg_target.debug_info` selects the debug format:
 
-Each prints `all passed`. On macOS, `cc -arch x86_64` links a `macos-x64`
-object and runs it under Rosetta. On Windows, `test/WINDOWS.md` has the
-commands for MSVC, clang-cl and MinGW, and the debugger checks.
+- `TYG_DEBUG_NONE`: No debug info.
+- `TYG_DEBUG_DEFAULT`: DWARF on Linux/macOS; CodeView on Windows (for Visual Studio, WinDbg, RAD).
+- `TYG_DEBUG_DWARF`: DWARF on all platforms, including COFF on Windows (for `gdb`, `lldb`, and MinGW; link with GNU `ld` or `lld-link /debug:dwarf`).
 
-## Benchmark
+Notes on debugger behavior:
+- On Windows, `lldb` displays variables in XMM registers and low sub-registers incorrectly for CodeView (the same happens with clang's COFF output); use `TYG_DEBUG_DWARF` for `lldb` on Windows.
+- CodeView resolves typedefs to their underlying types on variables, whereas DWARF preserves the typedef name.
 
-`test/bench.c` builds many small procedures with loops, calls, float math,
-aggregate copies, scopes and debug info, and times each phase. It takes the
-output path, the target, the number of procedures and the number of data symbols.
+---
 
-    cc -std=c99 -O2 -Iinclude test/bench.c src/tinygen.c -o build/bench
-    build/bench build/bench.o macos-arm64 40000 50000
+## Tests & Benchmarks
 
-or on Windows:
+Run the full test suite (builds generators with `TG_CHECK_IR`, emits objects for all targets, compiles & runs native and C output at `-O0`, `-O2`, UBSan, and C23):
 
-    cl /std:c11 /O2 /Iinclude test\bench.c src\tinygen.c /Fobuild\ /Fe:build\bench.exe
-    build\bench.exe build\bench.obj windows 40000 50000
+```sh
+test/run.sh
+```
 
-Its object is deterministic: a change that should not alter the output can be
-checked by comparing the objects before and after it. Write both to the same
-path, since the object records the path it was written to.
+Useful flags:
+- `test/run.sh --docker` — also runs Linux targets inside Docker.
+- `test/run.sh --save DIR` / `--compare DIR` — verifies byte-identical deterministic output across changes.
+
+On Windows (MSVC, clang-cl, MinGW):
+
+```bat
+test\run.bat
+```
+
+See [`test/WINDOWS.md`](test/WINDOWS.md) for Windows toolchain and debugger verification commands.
+
+### Benchmark
+
+```sh
+cc -std=c99 -O2 -Iinclude test/bench.c src/tinygen.c -o build/bench
+./build/bench build/bench.o linux-x64 40000 50000
+```
+
+---
 
 ## License
 
-tinygen is under the zlib license; see `LICENSE`. You may use it for any
-purpose, including in closed-source and commercial products, and you need not
-mention it in binaries you ship.
+`tinygen` is licensed under the **zlib license** — see [`LICENSE`](LICENSE). You may use it for any purpose, including in closed-source and commercial products, without attribution in shipped binaries.
