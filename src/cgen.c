@@ -1346,12 +1346,15 @@ TG_INTERNAL bool tg_c_mark(u8 *set, u32 v) {
 // Sets p->c_ptr, see above.
 TG_INTERNAL void tg_c_pointers(tgProc *p) {
 	isize nv = p->vregs.count + 1, nl = p->locals.count + 1, n = 0;
-	u8 *ptr = tg_alloc_items(u8, nv), *want = tg_alloc_items(u8, nv), *intish = tg_alloc_items(u8, nv);
-	u8 *local_int = tg_alloc_items(u8, nl);
+	u8 *ptr = tg_alloc_items(tg_proc_arena(p), u8, nv), *want = tg_alloc_items(tg_proc_arena(p), u8, nv), *intish = tg_alloc_items(tg_proc_arena(p), u8, nv);
+	u8 *local_int = tg_alloc_items(tg_proc_arena(p), u8, nl);
 	memset(local_int, 1, (usize)nl);
 	p->c_ptr = ptr;
+	for (isize v = 1; v < p->vinfo.count; v++) {
+		if (p->vinfo.data[v].is_ptr) ptr[v] = 1;
+	}
 	for (isize bi = 0; bi < p->order.count; bi++) n += p->order.data[bi]->instrs.count;
-	tgInstr const **all = tg_alloc_items(tgInstr const *, n + 1);
+	tgInstr const **all = tg_alloc_items(tg_proc_arena(p), tgInstr const *, n + 1);
 	n = 0;
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock const *blk = p->order.data[bi];
@@ -1657,7 +1660,7 @@ TG_INTERNAL tyg_dtype const *tg_c_whole_named(tgProc *p, tgMem m, i32 size, tgTy
 TG_INTERNAL void tg_c_unsupported(tgProc *p, tgOp op) {
 	char const *name = op < tgOp_COUNT ? tg_op_names[op] : "?";
 	usize n = strlen(name) + 40;
-	char *msg = tg_alloc_items(char, n); // in the procedure's arena, which lives until the error is set
+	char *msg = tg_alloc_items(tg_proc_arena(p), char, n); // in the procedure's arena, which lives until the error is set
 	snprintf(msg, n, "C output: %s is not supported yet", name);
 	tg_fail(p, msg);
 }
@@ -1928,10 +1931,10 @@ TG_INTERNAL int tg_c_span_cmp(void const *x, void const *y) {
 TG_INTERNAL void tg_c_structs(tgProc *p) {
 	isize nb = p->blocks.count, ns = p->structs.count;
 	if (ns == 0) return;
-	i32 *pos = tg_alloc_items(i32, nb + 1);
+	i32 *pos = tg_alloc_items(tg_proc_arena(p), i32, nb + 1);
 	for (isize i = 0; i < nb; i++) pos[i] = -1;
 	for (isize i = 0; i < p->order.count; i++) pos[p->order.data[i]->index] = (i32)i;
-	tgCSpan *sp = tg_alloc_items(tgCSpan, 2 * ns + 1);
+	tgCSpan *sp = tg_alloc_items(tg_proc_arena(p), tgCSpan, 2 * ns + 1);
 	isize n = 0;
 	for (isize s = 0; s < ns; s++) {
 		tgStruct *st = &p->structs.data[s];
@@ -1957,7 +1960,7 @@ TG_INTERNAL void tg_c_structs(tgProc *p) {
 		if (el >= 0) { sp[n].lo = start; sp[n].hi = el; sp[n].s = (i32)s; n++; }
 	}
 	qsort(sp, (size_t)n, sizeof(tgCSpan), tg_c_span_cmp);
-	tgCSpan *stack = tg_alloc_items(tgCSpan, n + 1);
+	tgCSpan *stack = tg_alloc_items(tg_proc_arena(p), tgCSpan, n + 1);
 	isize top = 0;
 	for (isize i = 0; i < n; i++) {
 		while (top > 0 && stack[top - 1].hi <= sp[i].lo) top--;
@@ -2317,7 +2320,8 @@ TG_INTERNAL void tg_c_instr(tgProc *p, tgBytes *b, tgInstr const *in, i32 *line,
 	case tgOp_ReturnAddress: op = "RETURN_ADDRESS"; goto addr;
 	addr:
 		p->c_uses |= tgCUse_Intrin;
-		tg_c_printf(b, "v%u = (uint64_t)(uintptr_t)TYG_%s();", d, op);
+		if (p->c_ptr[d]) tg_c_printf(b, "v%u = (char *)TYG_%s();", d, op);
+		else tg_c_printf(b, "v%u = (uint64_t)(uintptr_t)TYG_%s();", d, op);
 		break;
 	case tgOp_CpuRelax:
 		p->c_uses |= tgCUse_Intrin;
@@ -2391,7 +2395,7 @@ TG_INTERNAL i32 tg_c_param_stored(tgProc *p, i32 local) {
 TG_INTERNAL void tg_c_debug_names(tgProc *p) {
 	tgModule *m = p->m;
 	isize locals = p->locals.count;
-	p->c_names = tg_alloc_items(tgString, locals + p->sig->count + 1);
+	p->c_names = tg_alloc_items(tg_proc_arena(p), tgString, locals + p->sig->count + 1);
 	if (p->debug_vars.count == 0) return;
 	if (m->c_dts.count < m->dtypes.count) tg_array_resize(&m->c_dts, m->dtypes.count);
 	for (isize i = 0; i < p->debug_vars.count; i++) {
@@ -3168,7 +3172,7 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	isize decl = b.count;
 	// what changes between a setjmp and its longjmp is lost unless volatile
 	char const *vol = p->c_returns_twice ? "volatile " : "";
-	u8 *local_read = tg_alloc_items(u8, p->locals.count + 1);
+	u8 *local_read = tg_alloc_items(tg_proc_arena(p), u8, p->locals.count + 1);
 	tg_c_mark_local_reads(p, local_read);
 	for (isize i = 0; i < p->locals.count; i++) {
 		tgLocal const *l = &p->locals.data[i];
@@ -3227,7 +3231,7 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	tg_c_structs(p);
 	// a label for each block a jump reaches, -Wall warns of the others; tg_end_proc made sure
 	// that those are placed. The blocks that are not hold dead code.
-	bool *target = tg_alloc_items(bool, p->blocks.count + 1);
+	bool *target = tg_alloc_items(tg_proc_arena(p), bool, p->blocks.count + 1);
 	memset(target, 0, sizeof(bool) * (usize)(p->blocks.count + 1));
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock const *blk = p->order.data[bi];
@@ -3354,10 +3358,15 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 	}
 	free(sorted_relocs);
 	if (ok) {
-		static char const *const archs[] = {"X64", "ARM64"};
-		static char const *const oses[] = {"LINUX", "DARWIN", "WINDOWS"};
+		static char const *const archs[] = {"X64", "ARM64", NULL};
+		static char const *const oses[] = {"LINUX", "DARWIN", "WINDOWS", NULL};
 		tg_c_puts(out, "/* Generated by tinygen. */\n");
-		tg_c_printf(out, "#define TYG_TARGET_%s 1\n#define TYG_TARGET_%s 1\n", archs[m->target.arch], oses[m->target.os]);
+		if (m->target.arch < TYG_ARCH_ANY && archs[m->target.arch] != NULL) {
+			tg_c_printf(out, "#define TYG_TARGET_%s 1\n", archs[m->target.arch]);
+		}
+		if (m->target.os < TYG_OS_ANY && oses[m->target.os] != NULL) {
+			tg_c_printf(out, "#define TYG_TARGET_%s 1\n", oses[m->target.os]);
+		}
 		tg_c_puts(out, tg_c_prelude_1);
 		tg_c_puts(out, tg_c_prelude_2);
 		if (m->c_uses & tgCUse_Atomics) tg_c_atomics_prelude(out);

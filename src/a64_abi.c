@@ -19,8 +19,8 @@
 //     like a fixed argument on Linux
 
 // Apple's arm64 calling convention, rather than AAPCS64
-TG_INTERNAL bool a64_is_apple(void) {
-	return tg_is_darwin();
+TG_INTERNAL bool a64_is_apple(tgModule const *m) {
+	return tg_is_darwin(m);
 }
 
 enum {
@@ -137,7 +137,7 @@ TG_INTERNAL void a64_add_piece(a64Class *c, tgType type, i32 size, i32 offset, t
 }
 
 // A scalar, which takes one register. Apple extends an integer narrower than 32 bits.
-TG_INTERNAL void a64_register_pieces(a64Class *c, tyg_type const *t) {
+TG_INTERNAL void a64_register_pieces(tgModule const *m, a64Class *c, tyg_type const *t) {
 	switch (t->kind) {
 	case tgT_Ptr: a64_add_piece(c, tgType_I64, 8, 0, tgLoc_Gpr, tgExt_None); break;
 	case tgT_F32: a64_add_piece(c, tgType_F32, 4, 0, tgLoc_Xmm, tgExt_None); break;
@@ -145,7 +145,7 @@ TG_INTERNAL void a64_register_pieces(a64Class *c, tyg_type const *t) {
 	case tgT_Int: {
 		tgExtKind ext = tgExt_None;
 		i32 size = (i32)t->size;
-		if (size < 4 && a64_is_apple()) {
+		if (size < 4 && a64_is_apple(m)) {
 			ext = t->is_signed ? tgExt_Sign : tgExt_Zero;
 		}
 		a64_add_piece(c, a64_int_piece_type(size), size, 0, tgLoc_Gpr, ext);
@@ -194,14 +194,14 @@ TG_INTERNAL void a64_int_coerced_pieces(a64Class *c, tyg_type const *t) {
 }
 
 // clang's classifyArgumentType
-TG_INTERNAL a64Class a64_classify_arg(tyg_type const *t) {
+TG_INTERNAL a64Class a64_classify_arg(tgModule const *m, tyg_type const *t) {
 	a64Class c;
 	tgType base = tgType_None;
 	i64 count = 0;
 	memset(&c, 0, sizeof(c));
 	c.kind = tgArg_Direct;
 	if (tg_t_is_scalar(t)) {
-		a64_register_pieces(&c, t);
+		a64_register_pieces(m, &c, t);
 	} else if (a64_hfa(t, &base, &count)) {
 		a64_hfa_pieces(&c, base, count, t->align);
 	} else if (t->size <= 16) {
@@ -213,7 +213,7 @@ TG_INTERNAL a64Class a64_classify_arg(tyg_type const *t) {
 }
 
 // clang's classifyReturnType
-TG_INTERNAL a64Class a64_classify_ret(tyg_type const *t) {
+TG_INTERNAL a64Class a64_classify_ret(tgModule const *m, tyg_type const *t) {
 	a64Class c;
 	tgType base = tgType_None;
 	i64 count = 0;
@@ -223,7 +223,7 @@ TG_INTERNAL a64Class a64_classify_ret(tyg_type const *t) {
 		c.kind = tgArg_Ignore;
 	} else if (tg_t_is_scalar(t)) {
 		// Apple extends a short result too, in the callee
-		a64_register_pieces(&c, t);
+		a64_register_pieces(m, &c, t);
 	} else if (a64_hfa(t, &base, &count)) {
 		a64_hfa_pieces(&c, base, count, t->align);
 	} else if (t->size > 16) {
@@ -245,21 +245,21 @@ typedef struct a64Assigner {
 } a64Assigner;
 
 // The stack slot of a scalar of `size` bytes, which is also its alignment
-TG_INTERNAL i32 a64_slot_size(i32 size) {
-	if (!a64_is_apple()) return size <= 8 ? 8 : 16;
+TG_INTERNAL i32 a64_slot_size(tgModule const *m, i32 size) {
+	if (!a64_is_apple(m)) return size <= 8 ? 8 : 16;
 	return size <= 1 ? 1 : size <= 2 ? 2 : size <= 4 ? 4 : size <= 8 ? 8 : 16;
 }
 
 // `bytes`: the stack the piece takes, 0 for its slot; a member of a block after its first
 // follows the previous member directly. (`packed` was a default argument.)
-TG_INTERNAL void a64_assign_stack(a64Assigner *s, tgAbiPiece *p, i32 align, i32 bytes) {
+TG_INTERNAL void a64_assign_stack(tgModule const *m, a64Assigner *s, tgAbiPiece *p, i32 align, i32 bytes) {
 	p->loc = tgLoc_Stack;
 	s->nsaa = (i32)tg_align_up(s->nsaa, align);
 	p->stack_offset = s->nsaa;
-	s->nsaa += bytes > 0 ? bytes : a64_slot_size(p->size);
+	s->nsaa += bytes > 0 ? bytes : a64_slot_size(m, p->size);
 }
 
-TG_INTERNAL void a64_assign_pieces(tgAbiFunc *f, a64Assigner *s, a64Class const *c) {
+TG_INTERNAL void a64_assign_pieces(tgModule const *m, tgAbiFunc *f, a64Assigner *s, a64Class const *c) {
 	isize first = f->pieces.count;
 	tgAbiPiece *ps;
 	isize n = c->count;
@@ -268,14 +268,14 @@ TG_INTERNAL void a64_assign_pieces(tgAbiFunc *f, a64Assigner *s, a64Class const 
 	ps = f->pieces.data + first;
 
 	if (c->i128_pair) {
-		if (!a64_is_apple()) s->ngrn += s->ngrn & 1;
+		if (!a64_is_apple(m)) s->ngrn += s->ngrn & 1;
 		if (s->ngrn + 2 <= 8) {
 			ps[0].reg = (u8)s->ngrn++;
 			ps[1].reg = (u8)s->ngrn++;
 		} else {
 			s->ngrn = 8;
-			a64_assign_stack(s, &ps[0], 16, 8);
-			a64_assign_stack(s, &ps[1], 8, 8);
+			a64_assign_stack(m, s, &ps[0], 16, 8);
+			a64_assign_stack(m, s, &ps[1], 8, 8);
 		}
 		return;
 	}
@@ -286,10 +286,10 @@ TG_INTERNAL void a64_assign_pieces(tgAbiFunc *f, a64Assigner *s, a64Class const 
 			for (i = 0; i < n; i++) ps[i].reg = (u8)(*next)++;
 		} else {
 			// the members are packed after the first, which Linux aligns to at least 8
-			i32 align = a64_is_apple() ? (i32)c->block_align : tg_max((i32)c->block_align, 8);
+			i32 align = a64_is_apple(m) ? (i32)c->block_align : tg_max((i32)c->block_align, 8);
 			*next = 8;
 			for (i = 0; i < n; i++) {
-				a64_assign_stack(s, &ps[i], i == 0 ? align : 1, c->stack_size > 0 ? c->stack_size : ps[i].size);
+				a64_assign_stack(m, s, &ps[i], i == 0 ? align : 1, c->stack_size > 0 ? c->stack_size : ps[i].size);
 			}
 		}
 		return;
@@ -300,18 +300,18 @@ TG_INTERNAL void a64_assign_pieces(tgAbiFunc *f, a64Assigner *s, a64Class const 
 		if (*next < 8) {
 			p->reg = (u8)(*next)++;
 		} else {
-			a64_assign_stack(s, p, a64_slot_size(p->size), 0);
+			a64_assign_stack(m, s, p, a64_slot_size(m, p->size), 0);
 		}
 	}
 }
 
-TG_INTERNAL void a64_add_pointer_arg(tgAbiFunc *f, a64Assigner *s, tgAbiArg *arg) {
+TG_INTERNAL void a64_add_pointer_arg(tgModule const *m, tgAbiFunc *f, a64Assigner *s, tgAbiArg *arg) {
 	a64Class c;
 	memset(&c, 0, sizeof(c));
 	a64_add_piece(&c, tgType_I64, 8, 0, tgLoc_Gpr, tgExt_None);
 	arg->piece_index = (i32)f->pieces.count;
 	arg->piece_count = 1;
-	a64_assign_pieces(f, s, &c);
+	a64_assign_pieces(m, f, s, &c);
 }
 
 // The arm64 description of a call with the fixed parameters of sig followed by `extra`,
@@ -333,7 +333,7 @@ TG_INTERNAL tgAbiFunc *a64_abi_compute(tyg_sig const *sig, tyg_type const *const
 
 	// results first: a result returned through x8 takes no argument register
 	f->ret_type = sig->ret->kind == tgT_Void ? NULL : sig->ret;
-	ret = a64_classify_ret(sig->ret);
+	ret = a64_classify_ret(sig->m, sig->ret);
 	if (ret.kind == tgArg_Indirect) {
 		tgAbiPiece p;
 		f->has_sret = true;
@@ -367,7 +367,7 @@ TG_INTERNAL tgAbiFunc *a64_abi_compute(tyg_sig const *sig, tyg_type const *const
 			*reason = "abi param";
 			return NULL;
 		}
-		c = a64_classify_arg(t);
+		c = a64_classify_arg(sig->m, t);
 		arg.type = t;
 		arg.kind = c.kind;
 		if (c.kind == tgArg_Direct && c.count == 0) arg.kind = tgArg_Ignore;
@@ -375,12 +375,12 @@ TG_INTERNAL tgAbiFunc *a64_abi_compute(tyg_sig const *sig, tyg_type const *const
 		case tgArg_Ignore:
 			break;
 		case tgArg_Indirect:
-			a64_add_pointer_arg(f, &s, &arg);
+			a64_add_pointer_arg(sig->m, f, &s, &arg);
 			break;
 		case tgArg_Direct:
 			arg.piece_index = (i32)f->pieces.count;
 			arg.piece_count = c.count;
-			a64_assign_pieces(f, &s, &c);
+			a64_assign_pieces(sig->m, f, &s, &c);
 			break;
 		default:
 			*reason = "abi param";

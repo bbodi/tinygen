@@ -88,38 +88,38 @@ static void build_sum(void) {
 	tyg_sig *sig = tyg_sig_new(m, i64t(), params, 1, 0);
 	tyg_sym sym = tyg_symbol(m, "tg_sum", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
 	tyg_proc *p = tyg_proc_begin(m, sym, sig);
-	const tyg_dtype *ll_dt = tyg_dt_base(m, "long long", 8, TYG_DT_SIGNED);
-	const tyg_dtype *pt[1] = {ll_dt};
-	tyg_debug_proc(p, "tg_sum", tyg_dt_func(m, ll_dt, pt, 1, 0), file, 5);
+	const tyg_type *ll_dt = tyg_type_base(m, "long long", 8, TYG_DT_SIGNED);
+	const tyg_type *pt[1] = {ll_dt};
+	tyg_debug_proc(p, "tg_sum", tyg_type_func(m, ll_dt, pt, 1, 0), file, 5);
 	tyg_loc(p, file, 5, 1);
 	tyg_local nl = tyg_local_new(p, 8, 8);
-	tyg_store(p, TYG_I64, tyg_at_local(nl, 0), tyg_param(p, 0), 0);
+	tyg_store(p, tyg_at_local(nl, 0), tyg_param(p, 0));
 	tyg_debug_param(p, "n", ll_dt, tyg_at_local(nl, 0), file, 5);
 	// n_ref reaches n through a pointer, as a captured variable would
 	tyg_local nref = tyg_local_new(p, 8, 8);
-	tyg_store(p, TYG_I64, tyg_at_local(nref, 0), tyg_addr_of(p, tyg_at_local(nl, 0)), 0);
+	tyg_store(p, tyg_at_local(nref, 0), tyg_addr_of(p, tyg_at_local(nl, 0)));
 	tyg_debug_var_ref(p, "n_ref", ll_dt, tyg_at_local(nref, 0), file, 5);
 	tyg_local s = tyg_local_new(p, 8, 8), i = tyg_local_new(p, 8, 8);
 	tyg_debug_var(p, "s", ll_dt, tyg_at_local(s, 0), file, 5);
 	tyg_debug_var(p, "i", ll_dt, tyg_at_local(i, 0), file, 5);
-	tyg_store(p, TYG_I64, tyg_at_local(s, 0), tyg_iconst(p, TYG_I64, 0), 0);
-	tyg_store(p, TYG_I64, tyg_at_local(i, 0), tyg_iconst(p, TYG_I64, 0), 0);
+	tyg_store(p, tyg_at_local(s, 0), tyg_iconst(p, TYG_I64, 0));
+	tyg_store(p, tyg_at_local(i, 0), tyg_iconst(p, TYG_I64, 0));
 	tyg_block head = tyg_block_new(p), body = tyg_block_new(p), done = tyg_block_new(p);
 	tyg_jump(p, head);
 	tyg_block_set(p, head);
 	tyg_loc(p, file, 6, 1);
-	tyg_val iv = tyg_load(p, TYG_I64, tyg_at_local(i, 0), 0);
-	tyg_branch(p, tyg_cmp(p, TYG_SLT, iv, tyg_load(p, TYG_I64, tyg_at_local(nl, 0), 0)), body, done);
+	tyg_val iv = tyg_load(p, TYG_I64, tyg_at_local(i, 0));
+	tyg_branch(p, tyg_cmp(p, TYG_SLT, iv, tyg_load(p, TYG_I64, tyg_at_local(nl, 0))), body, done);
 	tyg_block_set(p, body);
 	tyg_loc(p, file, 7, 1);
-	tyg_val sv = tyg_load(p, TYG_I64, tyg_at_local(s, 0), 0);
-	tyg_val iv2 = tyg_load(p, TYG_I64, tyg_at_local(i, 0), 0);
-	tyg_store(p, TYG_I64, tyg_at_local(s, 0), tyg_bin(p, TYG_ADD, sv, iv2), 0);
-	tyg_store(p, TYG_I64, tyg_at_local(i, 0), tyg_bin(p, TYG_ADD, iv2, tyg_iconst(p, TYG_I64, 1)), 0);
+	tyg_val sv = tyg_load(p, TYG_I64, tyg_at_local(s, 0));
+	tyg_val iv2 = tyg_load(p, TYG_I64, tyg_at_local(i, 0));
+	tyg_store(p, tyg_at_local(s, 0), tyg_bin(p, TYG_ADD, sv, iv2));
+	tyg_store(p, tyg_at_local(i, 0), tyg_bin(p, TYG_ADD, iv2, tyg_iconst(p, TYG_I64, 1)));
 	tyg_jump(p, head);
 	tyg_block_set(p, done);
 	tyg_loc(p, file, 8, 1);
-	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(s, 0), 0));
+	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(s, 0)));
 	check(tyg_proc_end(p));
 }
 
@@ -135,10 +135,10 @@ static void build_vscale(void) {
 	tyg_loc(p, file, 10, 1);
 	tyg_val vp = tyg_param(p, 0), k = tyg_param(p, 1);
 	tyg_local out = tyg_local_new(p, 16, 8);
-	tyg_val x = tyg_load(p, TYG_F64, tyg_at_val(vp, 0), 0);
-	tyg_val y = tyg_load(p, TYG_F64, tyg_at_val(vp, 8), 0);
-	tyg_store(p, TYG_F64, tyg_at_local(out, 0), tyg_bin(p, TYG_FMUL, x, k), 0);
-	tyg_store(p, TYG_F64, tyg_at_local(out, 8), tyg_bin(p, TYG_FMUL, y, k), 0);
+	tyg_val x = tyg_load(p, TYG_F64, tyg_at_val(vp, 0));
+	tyg_val y = tyg_load(p, TYG_F64, tyg_at_val(vp, 8));
+	tyg_store(p, tyg_at_local(out, 0), tyg_bin(p, TYG_FMUL, x, k));
+	tyg_store(p, tyg_at_local(out, 8), tyg_bin(p, TYG_FMUL, y, k));
 	tyg_ret_mem(p, tyg_at_local(out, 0));
 	check(tyg_proc_end(p));
 }
@@ -153,19 +153,19 @@ static void build_big(void) {
 		tyg_sig *sig = tyg_sig_new(m, i64t(), params, 1, 0);
 		tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_big_sum", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 		// b as a debug parameter: in the frame, or on Win64 and arm64 through the pointer to the copy
-		const tyg_dtype *ll_dt = tyg_dt_base(m, "long long", 8, TYG_DT_SIGNED);
-		tyg_dtype *big_dt = tyg_dt_record(m, TYG_DT_STRUCT, "Big", file, 13);
-		tyg_dt_member(m, big_dt, "a", ll_dt, 0);
-		tyg_dt_member(m, big_dt, "b", ll_dt, 8);
-		tyg_dt_member(m, big_dt, "c", ll_dt, 16);
-		tyg_dt_record_complete(m, big_dt, 24, 8);
-		const tyg_dtype *pt[1] = {big_dt};
-		tyg_debug_proc(p, "tg_big_sum", tyg_dt_func(m, ll_dt, pt, 1, 0), file, 14);
+		const tyg_type *ll_dt = tyg_type_base(m, "long long", 8, TYG_DT_SIGNED);
+		tyg_type *big_dt = tyg_type_record_begin(m, TYG_DT_STRUCT, "Big", file, 13);
+		tyg_type_member(m, big_dt, "a", ll_dt, 0);
+		tyg_type_member(m, big_dt, "b", ll_dt, 8);
+		tyg_type_member(m, big_dt, "c", ll_dt, 16);
+		tyg_type_record_complete(m, big_dt, 24, 8);
+		const tyg_type *pt[1] = {big_dt};
+		tyg_debug_proc(p, "tg_big_sum", tyg_type_func(m, ll_dt, pt, 1, 0), file, 14);
 		tyg_loc(p, file, 14, 1);
 		tyg_val b = tyg_param(p, 0);
 		tyg_debug_param(p, "b", big_dt, tyg_at_val(b, 0), file, 14);
-		tyg_val s = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_val(b, 0), 0), tyg_load(p, TYG_I64, tyg_at_val(b, 8), 0));
-		tyg_ret(p, tyg_bin(p, TYG_ADD, s, tyg_load(p, TYG_I64, tyg_at_val(b, 16), 0)));
+		tyg_val s = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_val(b, 0)), tyg_load(p, TYG_I64, tyg_at_val(b, 8)));
+		tyg_ret(p, tyg_bin(p, TYG_ADD, s, tyg_load(p, TYG_I64, tyg_at_val(b, 16))));
 		check(tyg_proc_end(p));
 	}
 	{
@@ -174,9 +174,9 @@ static void build_big(void) {
 		tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_make_big", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 		tyg_val x = tyg_param(p, 0);
 		tyg_local out = tyg_local_new(p, 24, 8);
-		tyg_store(p, TYG_I64, tyg_at_local(out, 0), x, 0);
-		tyg_store(p, TYG_I64, tyg_at_local(out, 8), tyg_bin(p, TYG_MUL, x, tyg_iconst(p, TYG_I64, 2)), 0);
-		tyg_store(p, TYG_I64, tyg_at_local(out, 16), tyg_bin(p, TYG_MUL, x, tyg_iconst(p, TYG_I64, 3)), 0);
+		tyg_store(p, tyg_at_local(out, 0), x);
+		tyg_store(p, tyg_at_local(out, 8), tyg_bin(p, TYG_MUL, x, tyg_iconst(p, TYG_I64, 2)));
+		tyg_store(p, tyg_at_local(out, 16), tyg_bin(p, TYG_MUL, x, tyg_iconst(p, TYG_I64, 3)));
 		tyg_ret_mem(p, tyg_at_local(out, 0));
 		check(tyg_proc_end(p));
 	}
@@ -206,7 +206,7 @@ static void build_greet(void) {
 	tyg_loc(p, file, 20, 1);
 	tyg_arg args[4];
 	args[0] = val_arg(tyg_addr_of(p, tyg_at_sym(fmt_sym, 0)));
-	args[1] = val_arg(tyg_load(p, TYG_I64, tyg_at_sym(msg_sym, 0), 0));
+	args[1] = val_arg(tyg_load(p, TYG_I64, tyg_at_sym(msg_sym, 0)));
 	args[2] = val_arg(tyg_param(p, 0));
 	args[3] = val_arg(tyg_fconst(p, TYG_F64, 1.5));
 	const tyg_type *vtypes[3] = {tyg_type_ptr(m), i32t(), f64t()};
@@ -224,21 +224,21 @@ static void build_vsum(void) {
 	tyg_local s = tyg_local_new(p, 4, 4), i = tyg_local_new(p, 4, 4);
 	tyg_val apv = tyg_addr_of(p, tyg_at_local(ap, 0));
 	tyg_va_start(p, apv);
-	tyg_store(p, TYG_I32, tyg_at_local(s, 0), tyg_iconst(p, TYG_I32, 0), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(i, 0), tyg_iconst(p, TYG_I32, 0), 0);
+	tyg_store(p, tyg_at_local(s, 0), tyg_iconst(p, TYG_I32, 0));
+	tyg_store(p, tyg_at_local(i, 0), tyg_iconst(p, TYG_I32, 0));
 	tyg_block head = tyg_block_new(p), body = tyg_block_new(p), done = tyg_block_new(p);
 	tyg_jump(p, head);
 	tyg_block_set(p, head);
-	tyg_val iv = tyg_load(p, TYG_I32, tyg_at_local(i, 0), 0);
+	tyg_val iv = tyg_load(p, TYG_I32, tyg_at_local(i, 0));
 	tyg_branch(p, tyg_cmp(p, TYG_SLT, iv, tyg_param(p, 0)), body, done);
 	tyg_block_set(p, body);
 	tyg_val at = tyg_va_arg(p, tyg_addr_of(p, tyg_at_local(ap, 0)), i32t());
-	tyg_val x = tyg_load(p, TYG_I32, tyg_at_val(at, 0), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(s, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(s, 0), 0), x), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(i, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(i, 0), 0), tyg_iconst(p, TYG_I32, 1)), 0);
+	tyg_val x = tyg_load(p, TYG_I32, tyg_at_val(at, 0));
+	tyg_store(p, tyg_at_local(s, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(s, 0)), x));
+	tyg_store(p, tyg_at_local(i, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(i, 0)), tyg_iconst(p, TYG_I32, 1)));
 	tyg_jump(p, head);
 	tyg_block_set(p, done);
-	tyg_ret(p, tyg_load(p, TYG_I32, tyg_at_local(s, 0), 0));
+	tyg_ret(p, tyg_load(p, TYG_I32, tyg_at_local(s, 0)));
 	check(tyg_proc_end(p));
 }
 
@@ -257,26 +257,26 @@ static void build_vmix(void) {
 	tyg_local ap = tyg_local_new(p, tyg_va_list_size(m), tyg_va_list_align(m));
 	tyg_local s = tyg_local_new(p, 8, 8), i = tyg_local_new(p, 4, 4);
 	tyg_va_start(p, tyg_addr_of(p, tyg_at_local(ap, 0)));
-	tyg_store(p, TYG_F64, tyg_at_local(s, 0), tyg_fconst(p, TYG_F64, 0), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(i, 0), tyg_iconst(p, TYG_I32, 0), 0);
+	tyg_store(p, tyg_at_local(s, 0), tyg_fconst(p, TYG_F64, 0));
+	tyg_store(p, tyg_at_local(i, 0), tyg_iconst(p, TYG_I32, 0));
 	tyg_block head = tyg_block_new(p), body = tyg_block_new(p), done = tyg_block_new(p);
 	tyg_jump(p, head);
 	tyg_block_set(p, head);
-	tyg_branch(p, tyg_cmp(p, TYG_SLT, tyg_load(p, TYG_I32, tyg_at_local(i, 0), 0), tyg_param(p, 0)), body, done);
+	tyg_branch(p, tyg_cmp(p, TYG_SLT, tyg_load(p, TYG_I32, tyg_at_local(i, 0)), tyg_param(p, 0)), body, done);
 	tyg_block_set(p, body);
-	tyg_val d = tyg_load(p, TYG_F64, tyg_at_val(tyg_va_arg(p, tyg_addr_of(p, tyg_at_local(ap, 0)), f64t()), 0), 0);
+	tyg_val d = tyg_load(p, TYG_F64, tyg_at_val(tyg_va_arg(p, tyg_addr_of(p, tyg_at_local(ap, 0)), f64t()), 0));
 	tyg_val pp = tyg_va_arg(p, tyg_addr_of(p, tyg_at_local(ap, 0)), pt);
-	tyg_val xy = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_val(pp, 0), 0), tyg_load(p, TYG_I32, tyg_at_val(pp, 4), 0));
-	tyg_val acc = tyg_bin(p, TYG_FADD, tyg_load(p, TYG_F64, tyg_at_local(s, 0), 0), d);
+	tyg_val xy = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_val(pp, 0)), tyg_load(p, TYG_I32, tyg_at_val(pp, 4)));
+	tyg_val acc = tyg_bin(p, TYG_FADD, tyg_load(p, TYG_F64, tyg_at_local(s, 0)), d);
 	acc = tyg_bin(p, TYG_FADD, acc, tyg_convert(p, TYG_SITOF, TYG_F64, xy));
-	tyg_store(p, TYG_F64, tyg_at_local(s, 0), acc, 0);
-	tyg_store(p, TYG_I32, tyg_at_local(i, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(i, 0), 0), tyg_iconst(p, TYG_I32, 1)), 0);
+	tyg_store(p, tyg_at_local(s, 0), acc);
+	tyg_store(p, tyg_at_local(i, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(i, 0)), tyg_iconst(p, TYG_I32, 1)));
 	tyg_jump(p, head);
 	tyg_block_set(p, done);
 	tyg_val bp = tyg_va_arg(p, tyg_addr_of(p, tyg_at_local(ap, 0)), big);
-	tyg_val bs = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_val(bp, 0), 0), tyg_load(p, TYG_I64, tyg_at_val(bp, 8), 0));
-	bs = tyg_bin(p, TYG_ADD, bs, tyg_load(p, TYG_I64, tyg_at_val(bp, 16), 0));
-	tyg_ret(p, tyg_bin(p, TYG_FADD, tyg_load(p, TYG_F64, tyg_at_local(s, 0), 0), tyg_convert(p, TYG_SITOF, TYG_F64, bs)));
+	tyg_val bs = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_val(bp, 0)), tyg_load(p, TYG_I64, tyg_at_val(bp, 8)));
+	bs = tyg_bin(p, TYG_ADD, bs, tyg_load(p, TYG_I64, tyg_at_val(bp, 16)));
+	tyg_ret(p, tyg_bin(p, TYG_FADD, tyg_load(p, TYG_F64, tyg_at_local(s, 0)), tyg_convert(p, TYG_SITOF, TYG_F64, bs)));
 	check(tyg_proc_end(p));
 }
 
@@ -292,11 +292,11 @@ static void build_call_vmix(void) {
 	tyg_sig *sig = tyg_sig_new(m, f64t(), NULL, 0, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_call_vmix", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	tyg_local p1 = tyg_local_new(p, 8, 4), p2 = tyg_local_new(p, 8, 4), b = tyg_local_new(p, 24, 8);
-	tyg_store(p, TYG_I32, tyg_at_local(p1, 0), tyg_iconst(p, TYG_I32, 1), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(p1, 4), tyg_iconst(p, TYG_I32, 2), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(p2, 0), tyg_iconst(p, TYG_I32, 3), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(p2, 4), tyg_iconst(p, TYG_I32, 4), 0);
-	for (int k = 0; k < 3; k++) tyg_store(p, TYG_I64, tyg_at_local(b, 8*k), tyg_iconst(p, TYG_I64, 5+k), 0);
+	tyg_store(p, tyg_at_local(p1, 0), tyg_iconst(p, TYG_I32, 1));
+	tyg_store(p, tyg_at_local(p1, 4), tyg_iconst(p, TYG_I32, 2));
+	tyg_store(p, tyg_at_local(p2, 0), tyg_iconst(p, TYG_I32, 3));
+	tyg_store(p, tyg_at_local(p2, 4), tyg_iconst(p, TYG_I32, 4));
+	for (int k = 0; k < 3; k++) tyg_store(p, tyg_at_local(b, 8*k), tyg_iconst(p, TYG_I64, 5+k));
 	tyg_arg args[6];
 	args[0] = val_arg(tyg_iconst(p, TYG_I32, 2));
 	args[1] = val_arg(tyg_fconst(p, TYG_F64, 0.5));
@@ -325,7 +325,7 @@ static void build_mix(void) {
 	acc = tyg_bin(p, TYG_FADD, acc, tyg_convert(p, TYG_SITOF, TYG_F64, tyg_param(p, 4)));
 	acc = tyg_bin(p, TYG_FADD, acc, tyg_param(p, 5));
 	tyg_val g = tyg_param(p, 6);
-	tyg_val xy = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_val(g, 0), 0), tyg_load(p, TYG_I32, tyg_at_val(g, 4), 0));
+	tyg_val xy = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_val(g, 0)), tyg_load(p, TYG_I32, tyg_at_val(g, 4)));
 	acc = tyg_bin(p, TYG_FADD, acc, tyg_convert(p, TYG_SITOF, TYG_F64, xy));
 	tyg_ret(p, acc);
 	check(tyg_proc_end(p));
@@ -342,8 +342,8 @@ static void build_small_structs(void) {
 		tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_pswap", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 		tyg_val in = tyg_param(p, 0);
 		tyg_local out = tyg_local_new(p, 8, 4);
-		tyg_store(p, TYG_I32, tyg_at_local(out, 0), tyg_load(p, TYG_I32, tyg_at_val(in, 4), 0), 0);
-		tyg_store(p, TYG_I32, tyg_at_local(out, 4), tyg_load(p, TYG_I32, tyg_at_val(in, 0), 0), 0);
+		tyg_store(p, tyg_at_local(out, 0), tyg_load(p, TYG_I32, tyg_at_val(in, 4)));
+		tyg_store(p, tyg_at_local(out, 4), tyg_load(p, TYG_I32, tyg_at_val(in, 0)));
 		tyg_ret_mem(p, tyg_at_local(out, 0));
 		check(tyg_proc_end(p));
 	}
@@ -357,7 +357,7 @@ static void build_small_structs(void) {
 		tyg_val c = tyg_param(p, 0);
 		tyg_val s = tyg_iconst(p, TYG_I32, 0);
 		for (int k = 0; k < 3; k++) {
-			s = tyg_bin(p, TYG_ADD, s, tyg_convert(p, TYG_SEXT, TYG_I32, tyg_load(p, TYG_I8, tyg_at_val(c, k), 0)));
+			s = tyg_bin(p, TYG_ADD, s, tyg_convert(p, TYG_SEXT, TYG_I32, tyg_load(p, TYG_I8, tyg_at_val(c, k))));
 		}
 		tyg_ret(p, s);
 		check(tyg_proc_end(p));
@@ -405,9 +405,9 @@ static void build_bigframe(void) {
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_bigframe", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	tyg_local a = tyg_local_new(p, 8*2500, 8);
 	tyg_val n = tyg_param(p, 0);
-	tyg_store(p, TYG_I64, tyg_at_local(a, 0), n, TYG_MEM_VOLATILE);
-	tyg_store(p, TYG_I64, tyg_at_local(a, 8*2499), tyg_bin(p, TYG_MUL, n, tyg_iconst(p, TYG_I64, 2)), TYG_MEM_VOLATILE);
-	tyg_val r = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_local(a, 0), TYG_MEM_VOLATILE), tyg_load(p, TYG_I64, tyg_at_local(a, 8*2499), TYG_MEM_VOLATILE));
+	tyg_store_volatile(p, tyg_at_local(a, 0), n);
+	tyg_store_volatile(p, tyg_at_local(a, 8*2499), tyg_bin(p, TYG_MUL, n, tyg_iconst(p, TYG_I64, 2)));
+	tyg_val r = tyg_bin(p, TYG_ADD, tyg_load_volatile(p, TYG_I64, tyg_at_local(a, 0)), tyg_load_volatile(p, TYG_I64, tyg_at_local(a, 8*2499)));
 	tyg_ret(p, r);
 	check(tyg_proc_end(p));
 }
@@ -420,11 +420,11 @@ static void build_bigalloca(void) {
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_bigalloca", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	tyg_val n = tyg_param(p, 0);
 	tyg_val b = tyg_alloca(p, n, 16);
-	tyg_val last = tyg_bin(p, TYG_ADD, b, tyg_bin(p, TYG_SUB, n, tyg_iconst(p, TYG_I64, 1)));
-	tyg_store(p, TYG_I8, tyg_at_val(b, 0), tyg_iconst(p, TYG_I8, 1), TYG_MEM_VOLATILE);
-	tyg_store(p, TYG_I8, tyg_at_val(last, 0), tyg_iconst(p, TYG_I8, 2), TYG_MEM_VOLATILE);
-	tyg_val lo = tyg_convert(p, TYG_ZEXT, TYG_I64, tyg_load(p, TYG_I8, tyg_at_val(b, 0), TYG_MEM_VOLATILE));
-	tyg_val hi = tyg_convert(p, TYG_ZEXT, TYG_I64, tyg_load(p, TYG_I8, tyg_at_val(last, 0), TYG_MEM_VOLATILE));
+	tyg_val last = tyg_ptr_add(p, b, tyg_bin(p, TYG_SUB, n, tyg_iconst(p, TYG_I64, 1)));
+	tyg_store_volatile(p, tyg_at_val(b, 0), tyg_iconst(p, TYG_I8, 1));
+	tyg_store_volatile(p, tyg_at_val(last, 0), tyg_iconst(p, TYG_I8, 2));
+	tyg_val lo = tyg_convert(p, TYG_ZEXT, TYG_I64, tyg_load_volatile(p, TYG_I8, tyg_at_val(b, 0)));
+	tyg_val hi = tyg_convert(p, TYG_ZEXT, TYG_I64, tyg_load_volatile(p, TYG_I8, tyg_at_val(last, 0)));
 	tyg_ret(p, tyg_bin(p, TYG_ADD, lo, hi));
 	check(tyg_proc_end(p));
 }
@@ -439,10 +439,10 @@ static void build_tls(void) {
 	check(tyg_data(m, b, TYG_SECTION_TBSS, NULL, 4, 4));
 	tyg_sig *sig = tyg_sig_new(m, i32t(), NULL, 0, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_tls_bump", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-	tyg_val bv = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(b, 0), 0), tyg_iconst(p, TYG_I32, 1));
-	tyg_store(p, TYG_I32, tyg_at_sym(b, 0), bv, 0);
-	tyg_val av = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(a, 0), 0), tyg_iconst(p, TYG_I32, 1));
-	tyg_store(p, TYG_I32, tyg_at_sym(a, 0), av, 0);
+	tyg_val bv = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(b, 0)), tyg_iconst(p, TYG_I32, 1));
+	tyg_store(p, tyg_at_sym(b, 0), bv);
+	tyg_val av = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(a, 0)), tyg_iconst(p, TYG_I32, 1));
+	tyg_store(p, tyg_at_sym(a, 0), av);
 	tyg_ret(p, tyg_bin(p, TYG_ADD, av, bv));
 	check(tyg_proc_end(p));
 }
@@ -458,8 +458,8 @@ static void build_tls_alias(void) {
 	check(tyg_data(m, c, TYG_SECTION_TDATA, &init, 4, 4));
 	tyg_sig *sig = tyg_sig_new(m, i32t(), NULL, 0, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_tls_alias_bump", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-	tyg_val v = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(ca, 0), 0), tyg_iconst(p, TYG_I32, 1));
-	tyg_store(p, TYG_I32, tyg_at_sym(ca, 0), v, 0);
+	tyg_val v = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(ca, 0)), tyg_iconst(p, TYG_I32, 1));
+	tyg_store(p, tyg_at_sym(ca, 0), v);
 	tyg_ret(p, v);
 	check(tyg_proc_end(p));
 }
@@ -474,12 +474,12 @@ static void build_ext_weak(void) {
 	tyg_sym ext = tyg_symbol(m, "tg_ext_value", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN | TYG_SYM_DLLIMPORT);
 	tyg_sig *sig = tyg_sig_new(m, i64t(), NULL, 0, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_read_ext", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_sym(ext, 0), 0));
+	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_sym(ext, 0)));
 	check(tyg_proc_end(p));
 
 	tyg_sym plain = tyg_symbol(m, "tg_ext_plain", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
 	p = tyg_proc_begin(m, tyg_symbol(m, "tg_read_ext_plain", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_sym(plain, 0), 0));
+	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_sym(plain, 0)));
 	check(tyg_proc_end(p));
 
 	tyg_sig *wsig = tyg_sig_new(m, i32t(), NULL, 0, 0);
@@ -502,7 +502,7 @@ static void build_protected(void) {
 	check(tyg_data(m, var, TYG_SECTION_DATA, &v, 4, 4));
 	tyg_sig *sig = tyg_sig_new(m, i32t(), NULL, 0, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_prot_get", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_PROTECTED), sig);
-	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(var, 0), 0), tyg_iconst(p, TYG_I32, 1)));
+	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(var, 0)), tyg_iconst(p, TYG_I32, 1)));
 	check(tyg_proc_end(p));
 }
 
@@ -518,9 +518,9 @@ static void build_protected(void) {
 //       return y;                                             // 68
 //   }
 static void build_in_section(void) {
-	const tyg_dtype *int_dt = tyg_dt_base(m, "int", 4, TYG_DT_SIGNED);
-	const tyg_dtype *pt[1] = {int_dt};
-	const tyg_dtype *fn_dt = tyg_dt_func(m, int_dt, pt, 1, 0);
+	const tyg_type *int_dt = tyg_type_base(m, "int", 4, TYG_DT_SIGNED);
+	const tyg_type *pt[1] = {int_dt};
+	const tyg_type *fn_dt = tyg_type_func(m, int_dt, pt, 1, 0);
 	const tyg_type *params[1] = {i32t()};
 	tyg_sig *sig = tyg_sig_new(m, i32t(), params, 1, 0);
 
@@ -546,36 +546,36 @@ static void build_in_section(void) {
 	tyg_debug_proc(p, "tg_sec_fn", fn_dt, file, 62);
 	tyg_loc(p, file, 62, 1);
 	tyg_local xl = tyg_local_new(p, 4, 4);
-	tyg_store(p, TYG_I32, tyg_at_local(xl, 0), tyg_param(p, 0), 0);
+	tyg_store(p, tyg_at_local(xl, 0), tyg_param(p, 0));
 	tyg_debug_param(p, "x", int_dt, tyg_at_local(xl, 0), file, 62);
 	tyg_loc(p, file, 63, 5);
 	tyg_local y = tyg_local_new(p, 4, 4);
 	tyg_debug_var(p, "y", int_dt, tyg_at_local(y, 0), file, 63);
-	tyg_store(p, TYG_I32, tyg_at_local(y, 0), tyg_iconst(p, TYG_I32, 0), 0);
+	tyg_store(p, tyg_at_local(y, 0), tyg_iconst(p, TYG_I32, 0));
 	tyg_loc(p, file, 64, 5);
 	tyg_block then1 = tyg_block_new(p), other = tyg_block_new(p), then2 = tyg_block_new(p), done = tyg_block_new(p);
-	tyg_val x = tyg_load(p, TYG_I32, tyg_at_local(xl, 0), 0);
+	tyg_val x = tyg_load(p, TYG_I32, tyg_at_local(xl, 0));
 	tyg_branch(p, tyg_cmp(p, TYG_SGT, x, tyg_iconst(p, TYG_I32, 0)), then1, other);
 	tyg_scope_begin(p);
 	tyg_block_set(p, then1);
 	tyg_loc(p, file, 65, 9);
 	tyg_local z = tyg_local_new(p, 4, 4);
 	tyg_debug_var(p, "z", int_dt, tyg_at_local(z, 0), file, 65);
-	tyg_arg a = val_arg(tyg_load(p, TYG_I32, tyg_at_local(xl, 0), 0));
-	tyg_store(p, TYG_I32, tyg_at_local(z, 0), tyg_call(p, sig, tyg_direct(twice), &a, 1, NULL, NULL), 0);
+	tyg_arg a = val_arg(tyg_load(p, TYG_I32, tyg_at_local(xl, 0)));
+	tyg_store(p, tyg_at_local(z, 0), tyg_call(p, sig, tyg_direct(twice), &a, 1, NULL, NULL));
 	tyg_jump(p, then2);
 	tyg_block_set(p, then2);
 	tyg_loc(p, file, 66, 9);
-	tyg_store(p, TYG_I32, tyg_at_local(y, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(z, 0), 0), tyg_iconst(p, TYG_I32, 1)), 0);
+	tyg_store(p, tyg_at_local(y, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(z, 0)), tyg_iconst(p, TYG_I32, 1)));
 	tyg_jump(p, done);
 	tyg_scope_end(p);
 	tyg_block_set(p, other);
 	tyg_loc(p, file, 67, 12);
-	tyg_store(p, TYG_I32, tyg_at_local(y, 0), tyg_iconst(p, TYG_I32, -1), 0);
+	tyg_store(p, tyg_at_local(y, 0), tyg_iconst(p, TYG_I32, -1));
 	tyg_jump(p, done);
 	tyg_block_set(p, done);
 	tyg_loc(p, file, 68, 5);
-	tyg_ret(p, tyg_load(p, TYG_I32, tyg_at_local(y, 0), 0));
+	tyg_ret(p, tyg_load(p, TYG_I32, tyg_at_local(y, 0)));
 	check(tyg_proc_end(p));
 }
 
@@ -610,44 +610,44 @@ static void check_abs32(void) {
 //       return t;                                      // 56
 //   }
 static void build_node_sum(void) {
-	const tyg_dtype *int_dt = tyg_dt_base(m, "int", 4, TYG_DT_SIGNED);
-	const tyg_dtype *uint_dt = tyg_dt_base(m, "unsigned int", 4, TYG_DT_UNSIGNED);
-	const tyg_dtype *ll_dt = tyg_dt_base(m, "long long", 8, TYG_DT_SIGNED);
-	const tyg_dtype *char_dt = tyg_dt_base(m, "char", 1, TYG_DT_SIGNED_CHAR);
-	const tyg_dtype *dbl_dt = tyg_dt_base(m, "double", 8, TYG_DT_FLOAT);
-	const tyg_dtype *flt_dt = tyg_dt_base(m, "float", 4, TYG_DT_FLOAT);
+	const tyg_type *int_dt = tyg_type_base(m, "int", 4, TYG_DT_SIGNED);
+	const tyg_type *uint_dt = tyg_type_base(m, "unsigned int", 4, TYG_DT_UNSIGNED);
+	const tyg_type *ll_dt = tyg_type_base(m, "long long", 8, TYG_DT_SIGNED);
+	const tyg_type *char_dt = tyg_type_base(m, "char", 1, TYG_DT_SIGNED_CHAR);
+	const tyg_type *dbl_dt = tyg_type_base(m, "double", 8, TYG_DT_FLOAT);
+	const tyg_type *flt_dt = tyg_type_base(m, "float", 4, TYG_DT_FLOAT);
 
-	tyg_dtype *point = tyg_dt_record(m, TYG_DT_STRUCT, "Point", file, 44);
-	tyg_dt_member(m, point, "x", int_dt, 0);
-	tyg_dt_member(m, point, "y", int_dt, 4);
-	tyg_dt_record_complete(m, point, 8, 4);
-	const tyg_dtype *point_td = tyg_dt_typedef(m, "Point", point, file, 44);
+	tyg_type *point = tyg_type_record_begin(m, TYG_DT_STRUCT, "Point", file, 44);
+	tyg_type_member(m, point, "x", int_dt, 0);
+	tyg_type_member(m, point, "y", int_dt, 4);
+	tyg_type_record_complete(m, point, 8, 4);
+	const tyg_type *point_td = tyg_type_typedef(m, "Point", point, file, 44);
 
-	tyg_dtype *color = tyg_dt_enum(m, "Color", uint_dt, file, 45);
-	tyg_dt_enumerator(m, color, "RED", 0);
-	tyg_dt_enumerator(m, color, "GREEN", 5);
-	tyg_dt_enumerator(m, color, "BLUE", 6);
+	tyg_type *color = tyg_type_enum(m, "Color", uint_dt, file, 45);
+	tyg_type_enumerator(m, color, "RED", 0);
+	tyg_type_enumerator(m, color, "GREEN", 5);
+	tyg_type_enumerator(m, color, "BLUE", 6);
 
-	tyg_dtype *flags = tyg_dt_record(m, TYG_DT_STRUCT, "Flags", file, 46);
-	tyg_dt_bitfield(m, flags, "a", uint_dt, 0, 3);
-	tyg_dt_bitfield(m, flags, "b", uint_dt, 3, 5);
-	tyg_dt_member(m, flags, "c", int_dt, 4);
-	tyg_dt_record_complete(m, flags, 8, 4);
+	tyg_type *flags = tyg_type_record_begin(m, TYG_DT_STRUCT, "Flags", file, 46);
+	tyg_type_bitfield(m, flags, "a", uint_dt, 0, 3);
+	tyg_type_bitfield(m, flags, "b", uint_dt, 3, 5);
+	tyg_type_member(m, flags, "c", int_dt, 4);
+	tyg_type_record_complete(m, flags, 8, 4);
 
-	tyg_dtype *u = tyg_dt_record(m, TYG_DT_UNION, NULL, file, 47);
-	tyg_dt_member(m, u, "i", int_dt, 0);
-	tyg_dt_member(m, u, "f", flt_dt, 0);
-	tyg_dt_record_complete(m, u, 4, 4);
+	tyg_type *u = tyg_type_record_begin(m, TYG_DT_UNION, NULL, file, 47);
+	tyg_type_member(m, u, "i", int_dt, 0);
+	tyg_type_member(m, u, "f", flt_dt, 0);
+	tyg_type_record_complete(m, u, 4, 4);
 
-	tyg_dtype *node = tyg_dt_record(m, TYG_DT_STRUCT, "Node", file, 47);
-	const tyg_dtype *node_ptr = tyg_dt_pointer(m, node);
-	tyg_dt_member(m, node, "next", node_ptr, 0);
-	tyg_dt_member(m, node, "name", tyg_dt_pointer(m, tyg_dt_const(m, char_dt)), 8);
-	tyg_dt_member(m, node, "vals", tyg_dt_array(m, dbl_dt, 3), 16);
-	tyg_dt_member(m, node, "color", color, 40);
-	tyg_dt_member(m, node, "flags", flags, 44);
-	tyg_dt_member(m, node, NULL, u, 52);
-	tyg_dt_record_complete(m, node, 56, 8);
+	tyg_type *node = tyg_type_record_begin(m, TYG_DT_STRUCT, "Node", file, 47);
+	const tyg_type *node_ptr = tyg_type_ptr_to(m, node);
+	tyg_type_member(m, node, "next", node_ptr, 0);
+	tyg_type_member(m, node, "name", tyg_type_ptr_to(m, tyg_type_const(m, char_dt)), 8);
+	tyg_type_member(m, node, "vals", tyg_type_array(m, dbl_dt, 3), 16);
+	tyg_type_member(m, node, "color", color, 40);
+	tyg_type_member(m, node, "flags", flags, 44);
+	tyg_type_member(m, node, NULL, u, 52);
+	tyg_type_record_complete(m, node, 56, 8);
 
 	// the global
 	static const int origin[2] = {10, 20};
@@ -660,10 +660,10 @@ static void build_node_sum(void) {
 	const tyg_type *params[2] = {tyg_type_ptr(m), pt};
 	tyg_sig *sig = tyg_sig_new(m, i64t(), params, 2, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_node_sum", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-	const tyg_dtype *fparams[2] = {node_ptr, point_td};
-	tyg_debug_proc(p, "tg_node_sum", tyg_dt_func(m, ll_dt, fparams, 2, 0), file, 50);
+	const tyg_type *fparams[2] = {node_ptr, point_td};
+	tyg_debug_proc(p, "tg_node_sum", tyg_type_func(m, ll_dt, fparams, 2, 0), file, 50);
 	tyg_local nl = tyg_local_new(p, 8, 8);
-	tyg_store(p, TYG_I64, tyg_at_local(nl, 0), tyg_param(p, 0), 0);
+	tyg_store(p, tyg_at_local(nl, 0), tyg_param(p, 0));
 	tyg_debug_param(p, "n", node_ptr, tyg_at_local(nl, 0), file, 50);
 	tyg_val pp = tyg_param(p, 1);
 	tyg_debug_param(p, "p", point_td, tyg_at_val(pp, 0), file, 50);
@@ -671,22 +671,22 @@ static void build_node_sum(void) {
 	tyg_loc(p, file, 51, 5);
 	tyg_local t = tyg_local_new(p, 8, 8);
 	tyg_debug_var(p, "t", ll_dt, tyg_at_local(t, 0), file, 51);
-	tyg_val xy = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_val(pp, 0), 0), tyg_load(p, TYG_I32, tyg_at_val(pp, 4), 0));
-	tyg_store(p, TYG_I64, tyg_at_local(t, 0), tyg_convert(p, TYG_SEXT, TYG_I64, xy), 0);
+	tyg_val xy = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_val(pp, 0)), tyg_load(p, TYG_I32, tyg_at_val(pp, 4)));
+	tyg_store(p, tyg_at_local(t, 0), tyg_convert(p, TYG_SEXT, TYG_I64, xy));
 
 	tyg_scope_begin(p);
 	tyg_loc(p, file, 53, 9);
 	tyg_local inner = tyg_local_new(p, 4, 4);
 	tyg_debug_var(p, "inner", int_dt, tyg_at_local(inner, 0), file, 53);
-	tyg_val np = tyg_load(p, TYG_I64, tyg_at_local(nl, 0), 0);
-	tyg_store(p, TYG_I32, tyg_at_local(inner, 0), tyg_load(p, TYG_I32, tyg_at_val(np, 48), 0), 0);
+	tyg_val np = tyg_load(p, TYG_I64, tyg_at_local(nl, 0));
+	tyg_store(p, tyg_at_local(inner, 0), tyg_load(p, TYG_I32, tyg_at_val(np, 48)));
 	tyg_loc(p, file, 54, 9);
-	tyg_val add = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(inner, 0), 0), tyg_load(p, TYG_I32, tyg_at_val(np, 40), 0));
-	tyg_store(p, TYG_I64, tyg_at_local(t, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_local(t, 0), 0), tyg_convert(p, TYG_SEXT, TYG_I64, add)), 0);
+	tyg_val add = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_local(inner, 0)), tyg_load(p, TYG_I32, tyg_at_val(np, 40)));
+	tyg_store(p, tyg_at_local(t, 0), tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_local(t, 0)), tyg_convert(p, TYG_SEXT, TYG_I64, add)));
 	tyg_scope_end(p);
 
 	tyg_loc(p, file, 56, 5);
-	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(t, 0), 0));
+	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(t, 0)));
 	check(tyg_proc_end(p));
 }
 
@@ -711,21 +711,21 @@ static void build_copy_fwd(void) {
 	tyg_loc(p, file, 60, 1);
 	tyg_local t = tyg_local_new(p, 16, 8);
 	tyg_copy(p, tyg_at_local(t, 0), tyg_at_val(q, 0), 16);
-	tyg_val r = tyg_load(p, TYG_I64, tyg_at_local(t, 0), 0);
-	tyg_store(p, TYG_I64, tyg_at_val(q, 0), tyg_iconst(p, TYG_I64, 100), 0);
-	r = tyg_bin(p, TYG_ADD, r, tyg_bin(p, TYG_MUL, tyg_load(p, TYG_I64, tyg_at_local(t, 0), 0), tyg_iconst(p, TYG_I64, 10)));
+	tyg_val r = tyg_load(p, TYG_I64, tyg_at_local(t, 0));
+	tyg_store(p, tyg_at_val(q, 0), tyg_iconst(p, TYG_I64, 100));
+	r = tyg_bin(p, TYG_ADD, r, tyg_bin(p, TYG_MUL, tyg_load(p, TYG_I64, tyg_at_local(t, 0)), tyg_iconst(p, TYG_I64, 10)));
 	tyg_loc(p, file, 61, 1);
 	tyg_local u = tyg_local_new(p, 16, 8), w = tyg_local_new(p, 16, 8);
 	tyg_copy(p, tyg_at_local(u, 0), tyg_at_local(sl, 0), 16);
 	tyg_copy(p, tyg_at_local(w, 0), tyg_at_local(u, 0), 16);
-	tyg_store(p, TYG_I64, tyg_at_local(u, 8), tyg_iconst(p, TYG_I64, 5), 0);
-	tyg_val wb = tyg_bin(p, TYG_MUL, tyg_load(p, TYG_I64, tyg_at_local(w, 8), 0), tyg_iconst(p, TYG_I64, 1000));
-	tyg_val ub = tyg_bin(p, TYG_MUL, tyg_load(p, TYG_I64, tyg_at_local(u, 8), 0), tyg_iconst(p, TYG_I64, 100000));
+	tyg_store(p, tyg_at_local(u, 8), tyg_iconst(p, TYG_I64, 5));
+	tyg_val wb = tyg_bin(p, TYG_MUL, tyg_load(p, TYG_I64, tyg_at_local(w, 8)), tyg_iconst(p, TYG_I64, 1000));
+	tyg_val ub = tyg_bin(p, TYG_MUL, tyg_load(p, TYG_I64, tyg_at_local(u, 8)), tyg_iconst(p, TYG_I64, 100000));
 	r = tyg_bin(p, TYG_ADD, r, tyg_bin(p, TYG_ADD, wb, ub));
 	tyg_loc(p, file, 62, 1);
 	tyg_local t3 = tyg_local_new(p, 16, 8);
 	tyg_copy(p, tyg_at_local(t3, 0), tyg_at_val(q, 0), 16);
-	tyg_store(p, TYG_I64, tyg_at_val(q, 8), tyg_iconst(p, TYG_I64, 9), 0);
+	tyg_store(p, tyg_at_val(q, 8), tyg_iconst(p, TYG_I64, 9));
 	tyg_arg args[1];
 	args[0].val = 0;
 	args[0].mem = tyg_at_local(t3, 0);
@@ -743,12 +743,12 @@ static void build_pair(void) {
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_pair", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	tyg_val b = tyg_param(p, 0), h = tyg_param(p, 1), w = tyg_param(p, 2);
 	tyg_loc(p, file, 70, 1);
-	tyg_val b1 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I8, tyg_at_val(b, 1), 0));
-	tyg_val b0 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I8, tyg_at_val(b, 0), 0));
-	tyg_val h0 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I16, tyg_at_val(h, 0), 0));
-	tyg_val h1 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I16, tyg_at_val(h, 2), 0));
-	tyg_val w1 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I32, tyg_at_val(w, 4), 0));
-	tyg_val w0 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I32, tyg_at_val(w, 0), 0));
+	tyg_val b1 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I8, tyg_at_val(b, 1)));
+	tyg_val b0 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I8, tyg_at_val(b, 0)));
+	tyg_val h0 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I16, tyg_at_val(h, 0)));
+	tyg_val h1 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I16, tyg_at_val(h, 2)));
+	tyg_val w1 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I32, tyg_at_val(w, 4)));
+	tyg_val w0 = tyg_convert(p, TYG_SEXT, TYG_I64, tyg_load(p, TYG_I32, tyg_at_val(w, 0)));
 	tyg_val r = tyg_bin(p, TYG_SUB, b1, tyg_bin(p, TYG_MUL, b0, tyg_iconst(p, TYG_I64, 2)));
 	r = tyg_bin(p, TYG_ADD, r, tyg_bin(p, TYG_MUL, h0, tyg_iconst(p, TYG_I64, 7)));
 	r = tyg_bin(p, TYG_SUB, r, h1);
@@ -769,12 +769,12 @@ static void build_store_fwd(void) {
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_store_fwd", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	tyg_val a = tyg_param(p, 0), b = tyg_param(p, 1);
 	tyg_loc(p, file, 80, 1);
-	tyg_store(p, TYG_I64, tyg_at_val(a, 0), tyg_iconst(p, TYG_I64, 0x1111111111111111LL), 0);
-	tyg_store(p, TYG_I64, tyg_at_val(a, 8), tyg_iconst(p, TYG_I64, 6), 0);
-	tyg_val first = tyg_load(p, TYG_I64, tyg_at_val(a, 8), 0);
-	tyg_store(p, TYG_I32, tyg_at_val(a, 4), tyg_iconst(p, TYG_I32, 0x22222222), 0);
-	tyg_store(p, TYG_I64, tyg_at_val(b, 0), tyg_iconst(p, TYG_I64, 7), 0);
-	tyg_val r = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_val(a, 8), 0), tyg_load(p, TYG_I64, tyg_at_val(a, 0), 0));
+	tyg_store(p, tyg_at_val(a, 0), tyg_iconst(p, TYG_I64, 0x1111111111111111LL));
+	tyg_store(p, tyg_at_val(a, 8), tyg_iconst(p, TYG_I64, 6));
+	tyg_val first = tyg_load(p, TYG_I64, tyg_at_val(a, 8));
+	tyg_store(p, tyg_at_val(a, 4), tyg_iconst(p, TYG_I32, 0x22222222));
+	tyg_store(p, tyg_at_val(b, 0), tyg_iconst(p, TYG_I64, 7));
+	tyg_val r = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I64, tyg_at_val(a, 8)), tyg_load(p, TYG_I64, tyg_at_val(a, 0)));
 	tyg_ret(p, tyg_bin(p, TYG_ADD, r, tyg_bin(p, TYG_MUL, first, tyg_iconst(p, TYG_I64, 1000))));
 	check(tyg_proc_end(p));
 }
@@ -806,10 +806,10 @@ static void build_ovf(void) {
 					tyg_block_set(p, yes);
 					tyg_ret(p, tyg_iconst(p, TYG_I64, 1));
 					tyg_block_set(p, no);
-					tyg_store(p, st, tyg_at_val(tyg_param(p, 2), 0), r, 0);
+					tyg_store(p, tyg_at_val(tyg_param(p, 2), 0), r);
 					tyg_ret(p, tyg_iconst(p, TYG_I64, 0));
 				} else {
-					tyg_store(p, st, tyg_at_val(tyg_param(p, 2), 0), r, 0);
+					tyg_store(p, tyg_at_val(tyg_param(p, 2), 0), r);
 					tyg_ret(p, tyg_convert(p, TYG_ZEXT, TYG_I64, ovf));
 				}
 				check(tyg_proc_end(p));
@@ -845,8 +845,8 @@ static void build_ovf(void) {
 			int op = (int)cases[4*i], w = cases[4*i+1] == 8 ? 0 : cases[4*i+1] == 16 ? 1 : cases[4*i+1] == 32 ? 2 : 3;
 			tyg_val ovf, r = tyg_bin_ovf(p, (tyg_ovfop)op, tyg_iconst(p, types[w], cases[4*i+2]), tyg_iconst(p, types[w], cases[4*i+3]), &ovf);
 			if (w < 3) r = tyg_convert(p, op % 2 == 0 ? TYG_SEXT : TYG_ZEXT, TYG_I64, r);
-			tyg_store(p, TYG_I64, tyg_at_val(res, 16*i), r, 0);
-			tyg_store(p, TYG_I64, tyg_at_val(res, 16*i + 8), tyg_convert(p, TYG_ZEXT, TYG_I64, ovf), 0);
+			tyg_store(p, tyg_at_val(res, 16*i), r);
+			tyg_store(p, tyg_at_val(res, 16*i + 8), tyg_convert(p, TYG_ZEXT, TYG_I64, ovf));
 		}
 		tyg_ret(p, tyg_iconst(p, TYG_I64, NCASES));
 		check(tyg_proc_end(p));

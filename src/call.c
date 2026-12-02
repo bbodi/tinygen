@@ -10,8 +10,8 @@
 TG_INTERNAL u32 tg_c_emit_call(tgProc *p, tyg_sig const *sig, i32 direct_sym, u32 target_vreg,
                                tgArgValue const *values, int count, tgMem const *result) {
 	tgCall call;
-	tgCCall *c = tg_alloc_item(tgCCall);
-	tgCallArg *args = tg_alloc_items(tgCallArg, count > 0 ? count : 1);
+	tgCCall *c = tg_alloc_item(tg_proc_arena(p), tgCCall);
+	tgCallArg *args = tg_alloc_items(tg_proc_arena(p), tgCallArg, count > 0 ? count : 1);
 	tgType rs = sig->ret != NULL ? tg_t_scalar(sig->ret) : tgType_None;
 	tgInstr ci;
 	int i;
@@ -32,7 +32,7 @@ TG_INTERNAL u32 tg_c_emit_call(tgProc *p, tyg_sig const *sig, i32 direct_sym, u3
 	call.args.data = args;
 	call.args.count = count;
 	if (result != NULL) {
-		tgCallRet *r = tg_alloc_item(tgCallRet);
+		tgCallRet *r = tg_alloc_item(tg_proc_arena(p), tgCallRet);
 		r->dst = *result;
 		r->size = (i32)sig->ret->size;
 		call.rets.data = r;
@@ -97,7 +97,7 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 				if (in->dst == target_vreg && in->op == tgOp_Lea) {
 					if (in->mem.kind == tgMem_Sym && in->mem.offset == 0) {
 						u16 sf = p->m->symbols.data[in->mem.base].flags;
-						if (!(sf & tgSymbolFlag_TLS) && !(tg_is_c_output() && (sf & tgSymbolFlag_Declared))) {
+						if (!(sf & tgSymbolFlag_TLS) && !(tg_is_c_output(p->m) && (sf & tgSymbolFlag_Declared))) {
 							direct_sym = (i32)in->mem.base;
 						}
 					}
@@ -108,7 +108,7 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 	}
 
 	// the arguments, checked against their types
-	values = tg_alloc_items(tgArgValue, count > 0 ? count : 1);
+	values = tg_alloc_items(tg_proc_arena(p), tgArgValue, count > 0 ? count : 1);
 	for (i = 0; i < count; i++) {
 		tyg_type const *t = i < sig->count ? sig->params[i] : vararg_types[i - sig->count];
 		tgType st;
@@ -144,25 +144,29 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 		if (!tg_addr_to_mem(p, *result, &result_mem)) return 0;
 		has_result_mem = true;
 	}
-	if (tg_is_c_output()) return tg_c_emit_call(p, sig, direct_sym, target_vreg, values, count, has_result_mem ? &result_mem : NULL);
+	if (tg_is_c_output(p->m)) {
+		u32 r = tg_c_emit_call(p, sig, direct_sym, target_vreg, values, count, has_result_mem ? &result_mem : NULL);
+		if (ret != NULL && ret->kind == tgT_Ptr) tg_mark_ptr(p, r);
+		return r;
+	}
 
-	if (tg_is_arm64() && !tg_is_darwin() && count > sig->count) {
+	if (tg_is_arm64(p->m) && !tg_is_darwin(p->m) && count > sig->count) {
 		// AAPCS64 passes every vararg like a fixed parameter of its type, aggregates too
 		aggregate_vararg = true;
-	} else if (tg_is_arm64() && aggregate_vararg) {
+	} else if (tg_is_arm64(p->m) && aggregate_vararg) {
 		// macOS puts aggregate varargs on the stack, see tg_a64_varargs
 		aggregate_vararg = false;
 	}
 
-	if (aggregate_vararg && !tg_is_win64()) {
+	if (aggregate_vararg && !tg_is_win64(p->m)) {
 		// SysV passes a vararg like a fixed parameter of its type, so the call is made as
 		// one to a signature with every argument fixed, and the callee reads the registers
 		// it used from al and its va_list. AAPCS64 does the same, without al.
 		tyg_sig *all;
-		all = tg_alloc_item(tyg_sig);
+		all = tg_alloc_item(tg_proc_arena(p), tyg_sig);
 		all->m = p->m;
 		all->ret = ret;
-		all->params = tg_alloc_items(tyg_type const *, count);
+		all->params = tg_alloc_items(tg_proc_arena(p), tyg_type const *, count);
 		for (i = 0; i < count; i++) all->params[i] = values[i].type;
 		all->count = count;
 		all->flags = sig->flags & ~(u32)TYG_SIG_VARIADIC;
@@ -188,7 +192,12 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 	}
 	{
 		u32 r = tg_emit_call_internal(p, abi, ret, sig->flags, direct_sym, target_vreg, values, count, has_result_mem ? &result_mem : NULL);
-		if (p->fail_reason && rs != tgType_None) return tg_dummy(p, rs);
+		if (p->fail_reason && rs != tgType_None) {
+			u32 dv = tg_dummy(p, rs);
+			if (ret != NULL && ret->kind == tgT_Ptr) tg_mark_ptr(p, dv);
+			return dv;
+		}
+		if (ret != NULL && ret->kind == tgT_Ptr) tg_mark_ptr(p, r);
 		return r;
 	}
 }
@@ -258,7 +267,7 @@ TG_INTERNAL u32 tg_win64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
 TG_INTERNAL void tg_a64_va_start(tgProc *p, u32 ap) {
 	tgAbiFunc *abi = p->abi;
 	u32 stack = tg_lea_mem(p, tg_mem(tgMem_Incoming, 0, (i32)tg_align_up(abi->stack_size, 8)));
-	if (tg_is_darwin()) {
+	if (tg_is_darwin(p->m)) {
 		tg_store(p, tgType_I64, tg_mem(tgMem_Reg, ap, 0), stack);
 		return;
 	}
@@ -286,7 +295,7 @@ TG_INTERNAL u32 tg_a64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
 	bool fpr = hfa || t->kind == tgT_F32 || t->kind == tgT_F64;
 	tgMem stack_m = tg_mem(tgMem_Reg, ap, 0);
 
-	if (tg_is_darwin()) {
+	if (tg_is_darwin(p->m)) {
 		u32 at = tg_load(p, tgType_I64, stack_m);
 		if (!indirect && t->align > 8) {
 			i64 align = tg_min(t->align, (i64)16); // matches tg_a64_varargs stack alignment cap
@@ -361,7 +370,11 @@ TG_INTERNAL u32 tg_a64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
 		tg_jump(p, join);
 
 		tg_start_block(p, join, true);
-		return tg_load(p, tgType_I64, res);
+		{
+			u32 r = tg_load(p, tgType_I64, res);
+			tg_mark_ptr(p, r);
+			return r;
+		}
 	}
 }
 
@@ -382,17 +395,17 @@ void tyg_va_start(tyg_proc *p, tyg_val ap) {
 		tg_fail(p, "tyg_va_start: the procedure is not variadic");
 		return;
 	}
-	if (tg_is_c_output()) {
+	if (tg_is_c_output(p->m)) {
 		tgInstr in = tg_instr(tgOp_VaStart);
 		in.a = ap;
 		tg_emit(p, in);
 		return;
 	}
-	if (tg_is_win64()) {
+	if (tg_is_win64(p->m)) {
 		tg_win64_va_start(p, ap);
 		return;
 	}
-	if (tg_is_arm64()) {
+	if (tg_is_arm64(p->m)) {
 		tg_a64_va_start(p, ap);
 		return;
 	}
@@ -417,26 +430,27 @@ tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
 		tg_fail(p, "tyg_va_arg: no type or void type");
 		return tg_dummy(p, tgType_I64);
 	}
-	if (tg_is_c_output()) {
+	if (tg_is_c_output(p->m)) {
 		tgInstr in = tg_instr_t(tgOp_VaArg, tgType_I64);
 		in.dst = tg_new_vreg(p, tgType_I64);
 		in.a = ap;
 		in.imm = p->c_va_types.count;
 		tg_array_add(&p->c_va_types, t);
 		tg_emit(p, in);
+		tg_mark_ptr(p, in.dst);
 		return in.dst;
 	}
-	if (tg_t_unsupported_ld(t)) {
+	if (tg_t_unsupported_ld(p->m, t)) {
 		tg_fail(p, "long double is not supported on this target yet");
-		return tg_dummy(p, tgType_I64);
+		u32 dv = tg_dummy(p, tgType_I64); tg_mark_ptr(p, dv); return dv;
 	}
-	if (tg_is_arm64()) return tg_a64_va_arg(p, ap, t);
-	if (tg_is_win64()) return tg_win64_va_arg(p, ap, t);
+	if (tg_is_arm64(p->m)) { u32 r = tg_a64_va_arg(p, ap, t); tg_mark_ptr(p, r); return r; }
+	if (tg_is_win64(p->m)) { u32 r = tg_win64_va_arg(p, ap, t); tg_mark_ptr(p, r); return r; }
 
 	// classify the type as the only parameter of a signature
-	one = tg_alloc_item(tyg_sig);
+	one = tg_alloc_item(tg_proc_arena(p), tyg_sig);
 	one->m = p->m;
-	one->params = tg_alloc_items(tyg_type const *, 1);
+	one->params = tg_alloc_items(tg_proc_arena(p), tyg_type const *, 1);
 	one->params[0] = t;
 	one->count = 1;
 	one->ret = tyg_type_scalar(p->m, TYG_VOID);
@@ -453,7 +467,11 @@ tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
 	if (arg->kind != tgArg_Direct || arg->piece_count == 0) {
 		// in memory, or a zero sized type that takes no room
 		tg_va_arg_overflow(p, ap, t, res, arg->kind != tgArg_Ignore);
-		return tg_load(p, tgType_I64, res);
+		{
+			u32 r = tg_load(p, tgType_I64, res);
+			tg_mark_ptr(p, r);
+			return r;
+		}
 	}
 
 	for (i = 0; i < arg->piece_count; i++) {
@@ -525,7 +543,11 @@ tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
 		tg_jump(p, join);
 
 		tg_start_block(p, join, true);
-		return tg_load(p, tgType_I64, res);
+		{
+			u32 r = tg_load(p, tgType_I64, res);
+			tg_mark_ptr(p, r);
+			return r;
+		}
 	}
 }
 
@@ -533,14 +555,14 @@ void tyg_va_copy(tyg_proc *p, tyg_val dst, tyg_val src) {
 	i64 size = TG_VA_LIST_SIZE;
 	if (!tg_b_ok(p)) return;
 	if (!tg_va_check(p, dst) || !tg_va_check(p, src)) return;
-	if (tg_is_c_output()) {
+	if (tg_is_c_output(p->m)) {
 		tgInstr in = tg_instr(tgOp_VaCopy);
 		in.a = dst;
 		in.b = src;
 		tg_emit(p, in);
 		return;
 	}
-	if (tg_is_arm64()) size = tg_is_darwin() ? 8 : TG_A64_VA_LIST_SIZE;
-	if (tg_is_win64()) size = 8;
+	if (tg_is_arm64(p->m)) size = tg_is_darwin(p->m) ? 8 : TG_A64_VA_LIST_SIZE;
+	if (tg_is_win64(p->m)) size = 8;
 	tg_memcopy(p, tg_mem(tgMem_Reg, dst, 0), tg_mem(tgMem_Reg, src, 0), size);
 }

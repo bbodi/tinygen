@@ -74,8 +74,7 @@ int main(void) {
     /* int main(void) { puts(msg); return 0; } */
     tyg_sig *main_sig = tyg_sig_new(module, i32, NULL, 0, 0);
     tyg_proc *proc = tyg_proc_begin(module, tyg_symbol(module, "main", TYG_SYM_FUNC | TYG_SYM_GLOBAL), main_sig);
-    tyg_arg arg = {0};
-    arg.val = tyg_addr_of(proc, tyg_at_sym(msg_sym, 0));
+    tyg_arg arg = tyg_arg_val(tyg_addr_of(proc, tyg_at_sym(msg_sym, 0)));
     tyg_call(proc, puts_sig, tyg_direct(puts_sym), &arg, 1, NULL, NULL);
     tyg_ret(proc, tyg_iconst(proc, TYG_I32, 0));
 

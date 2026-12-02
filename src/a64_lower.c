@@ -91,16 +91,16 @@ typedef struct a64Addr {
 // the variable's GOT entry to the thread pointer (initial exec). tinygen does not know the
 // build mode, so it takes position independent code as the sign of a shared library, as
 // tg_tls_mem in ir.c does.
-TG_INTERNAL bool a64_tls_calls(void) {
-	return tg_is_darwin() || tg_is_pic();
+TG_INTERNAL bool a64_tls_calls(tgModule const *m) {
+	return tg_is_darwin(m) || tg_is_pic(m);
 }
 
 // Whether the lowering of `in` calls something or writes x0-x8, which a vreg in those
 // registers or in v0-v7/v20-v31 cannot live through.
-TG_INTERNAL bool a64_clobbers(tgInstr const *in) {
+TG_INTERNAL bool a64_clobbers(tgModule const *m, tgInstr const *in) {
 	switch (in->op) {
 	case tgOp_TlsAddr:
-		return a64_tls_calls();
+		return a64_tls_calls(m);
 	case tgOp_Call:
 	case tgOp_Ret:
 	case tgOp_Syscall:
@@ -162,7 +162,7 @@ TG_INTERNAL bool a64_target_clobbers(void *ctx, tgInstr const *in) {
 		}
 		return regs > 1;
 	}
-	return a64_clobbers(in);
+	return a64_clobbers(((tgProc *)ctx)->m, in);
 }
 
 TG_INTERNAL void a64_target_wants(void *ctx, tgProc *p, tgInstr const *in, tgNoteWantProc note, void *note_ctx) {
@@ -236,9 +236,9 @@ TG_INTERNAL void a64_lower_layout(a64Lower *L) {
 	target.clobbers = a64_target_clobbers;
 	target.wants = a64_target_wants;
 	target.reads_first = a64_target_reads_first;
-	TG_STAGE("tinygen: regalloc");
+	TG_STAGE(L->p->m, "tinygen: regalloc");
 	tg_alloc_regs(p, &R, pools, &target);
-	TG_STAGE_END();
+	TG_STAGE_END(L->p->m);
 	L->uses      = R.uses;
 	L->reg       = R.reg;
 	L->is_const  = R.is_const;
@@ -254,7 +254,7 @@ TG_INTERNAL void a64_lower_layout(a64Lower *L) {
 
 	// A narrow load fills its register zero extended, a zext leaves it zero above the source, and a
 	// copy of either is too. A copy comes after its source here, as tg_reuse_loads makes them.
-	tg_array_make(&L->zx, p->vregs.count);
+	tg_array_make(tg_proc_arena(L->p), &L->zx, p->vregs.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
@@ -487,7 +487,7 @@ TG_INTERNAL a64Addr a64_mem(a64Lower *L, tgMem m, u8 scratch) {
 		u16 flags = tg_lower_sym_flags(L->p->m, sym);
 		TG_ASSERT_MSG((flags & tgSymbolFlag_TLS) == 0, "a64: a thread local symbol is reached through tgOp_TlsAddr");
 		// like x64_lower.c: an exported symbol of a shared library may be preempted, its address is in the GOT
-		bool preemptible = (flags & tgSymbolFlag_Export) && tg_is_pic();
+		bool preemptible = (flags & tgSymbolFlag_Export) && tg_is_pic(L->p->m);
 		if (((flags & tgSymbolFlag_Foreign) && (flags & tgSymbolFlag_Undef)) || preemptible) {
 			// it may live in a dylib
 			a64_adrp(a, scratch, sym, tgReloc_A64_GotPage21);
@@ -596,7 +596,7 @@ TG_INTERNAL void a64_lower_call(a64Lower *L, tgCall const *c, bool is_ret) {
 				a64_str_fp(a, tg_type_size(t), r, A64_SP, arg->stack_offset);
 			} else {
 				u8 r = a64_src(L, arg->vreg, A64_T0, tg_type_size(t), arg->ext == tgExt_Sign ? tgExt_Sign : tgExt_Zero);
-				a64_str(a, a64_slot_size(arg->size), r, A64_SP, arg->stack_offset);
+				a64_str(a, a64_slot_size(L->p->m, arg->size), r, A64_SP, arg->stack_offset);
 			}
 			break;
 		}
@@ -608,7 +608,7 @@ TG_INTERNAL void a64_lower_call(a64Lower *L, tgCall const *c, bool is_ret) {
 			} else {
 				TG_ASSERT_MSG(arg->size <= 8, "a64: a stack argument of more than 8 bytes");
 				a64_load_bytes(L, A64_T0, src, arg->size, arg->ext);
-				a64_str(a, a64_slot_size(arg->size), A64_T0, A64_SP, arg->stack_offset);
+				a64_str(a, a64_slot_size(L->p->m, arg->size), A64_T0, A64_SP, arg->stack_offset);
 			}
 			break;
 		}
@@ -1390,14 +1390,14 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 	case tgOp_TlsAddr: {
 		i32 sym = (i32)in->imm;
 		u32 const mrs_tpidr_el0 = 0xD53BD040;
-		if (tg_is_darwin()) {
+		if (tg_is_darwin(L->p->m)) {
 			// the variable's descriptor holds a function that returns its address in x0
 			a64_adrp(a, X0, sym, tgReloc_A64_TlvPage21);
 			a64_ldr_pageoff(a, X0, X0, sym, tgReloc_A64_TlvPageOff12);
 			a64_ldr(a, 8, false, A64_TA, X0, 0);
 			a64_blr(a, A64_TA);
 			a64_put(L, in->dst, X0);
-		} else if (a64_tls_calls()) {
+		} else if (a64_tls_calls(L->p->m)) {
 			// the exact TLS descriptor sequence, which the linker may rewrite into a cheaper
 			// model; the resolver returns the offset from the thread pointer in x0
 			a64_adrp(a, X0, sym, tgReloc_A64_TlsDescPage21);
@@ -1457,17 +1457,17 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		a64Addr m = a64_mem(L, in->mem, A64_TA);
 		a64_add_imm(a, A64_TA, m.base, m.off);
 		switch (op) {
-		case tgRmw_Xchg: a64_lse(a, A64_SWP, size, rv, A64_T0, A64_TA); break;
-		case tgRmw_Add:  a64_lse(a, A64_LDADD, size, rv, A64_T0, A64_TA); break;
-		case tgRmw_Or:   a64_lse(a, A64_LDSET, size, rv, A64_T0, A64_TA); break;
-		case tgRmw_Xor:  a64_lse(a, A64_LDEOR, size, rv, A64_T0, A64_TA); break;
+		case tgRmw_Xchg: a64_lse(a, a64_has_lse(L->p->m), A64_SWP, size, rv, A64_T0, A64_TA); break;
+		case tgRmw_Add:  a64_lse(a, a64_has_lse(L->p->m), A64_LDADD, size, rv, A64_T0, A64_TA); break;
+		case tgRmw_Or:   a64_lse(a, a64_has_lse(L->p->m), A64_LDSET, size, rv, A64_T0, A64_TA); break;
+		case tgRmw_Xor:  a64_lse(a, a64_has_lse(L->p->m), A64_LDEOR, size, rv, A64_T0, A64_TA); break;
 		case tgRmw_Sub:
 			a64_alu(a, A64_SUB, A64_T1, XZR, rv, A64_LSL, 0);
-			a64_lse(a, A64_LDADD, size, A64_T1, A64_T0, A64_TA);
+			a64_lse(a, a64_has_lse(L->p->m), A64_LDADD, size, A64_T1, A64_T0, A64_TA);
 			break;
 		case tgRmw_And:
 			a64_alu(a, A64_ORN, A64_T1, XZR, rv, A64_LSL, 0);
-			a64_lse(a, A64_LDCLR, size, A64_T1, A64_T0, A64_TA);
+			a64_lse(a, a64_has_lse(L->p->m), A64_LDCLR, size, A64_T1, A64_T0, A64_TA);
 			break;
 		case tgRmw_Nand: {
 			// no instruction for it: a compare and swap loop
@@ -1476,7 +1476,7 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			a64_mov(a, A64_T2, A64_T0);
 			a64_alu(a, A64_AND, A64_T3, A64_T0, rv, A64_LSL, 0);
 			a64_alu(a, A64_ORN, A64_T3, XZR, A64_T3, A64_LSL, 0);
-			a64_casal(a, size, A64_T2, A64_T3, A64_TA);
+			a64_casal(a, a64_has_lse(L->p->m), size, A64_T2, A64_T3, A64_TA);
 			a64_cmp(a, A64_T2, A64_T0);
 			a64_mov(a, A64_T0, A64_T2);
 			a64_bcond_to(a, A64_NE, loop);
@@ -1492,7 +1492,7 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		a64Addr m = a64_mem(L, in->mem, A64_TA);
 		a64_add_imm(a, A64_TA, m.base, m.off);
 		a64_mov(a, A64_T2, expected);
-		a64_casal(a, size, A64_T2, desired, A64_TA);
+		a64_casal(a, a64_has_lse(L->p->m), size, A64_T2, desired, A64_TA);
 		a64_cmp(a, A64_T2, expected);
 		a64_cset(a, A64_T3, A64_EQ);
 		a64_put(L, in->dst, A64_T2);
@@ -1503,7 +1503,7 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		// the number in x16 on Darwin, in x8 on Linux, the arguments in x0-x5, the result in x0
 		tgCall const *c = &p->calls.data[(isize)in->imm];
 		a64_lower_call(L, c, true);
-		a64_emit(a, tg_is_darwin() ? 0xD4001001 : 0xD4000001); // svc #0x80 or svc #0
+		a64_emit(a, tg_is_darwin(L->p->m) ? 0xD4001001 : 0xD4000001); // svc #0x80 or svc #0
 		a64_put(L, c->result_vreg, X0);
 		break;
 	}
@@ -1665,9 +1665,9 @@ TG_INTERNAL void a64_lower_free(a64Lower *L) {
 TG_INTERNAL void a64_chain_blocks(tgProc *p, tgBlockPtrArray *order) {
 	isize n = order->count;
 	tgI32Array preds;
-	tg_array_make(&preds, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), &preds, p->blocks.count);
 	tgBoolArray done;
-	tg_array_make(&done, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), &done, p->blocks.count);
 	for (isize i = 0; i < n; i++) {
 		tgBlock *b = order->data[i];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
@@ -1678,7 +1678,7 @@ TG_INTERNAL void a64_chain_blocks(tgProc *p, tgBlockPtrArray *order) {
 	}
 	tgBlockPtrArray out;
 	memset(&out, 0, sizeof(out));
-	out.arena = tg_arena();
+	out.arena = tg_proc_arena(p);
 	tg_array_reserve(&out, n);
 	for (isize i = 0; i < n; i++) {
 		tgBlock *b = order->data[i];
@@ -1705,9 +1705,9 @@ TG_INTERNAL void a64_chain_blocks(tgProc *p, tgBlockPtrArray *order) {
 // cores fetch a loop much faster when its head does not sit late in a 32 byte chunk: graph's BFS
 // loop ran anywhere from 445 to 700 ms with the code above it, and 432 ms aligned.
 TG_INTERNAL void a64_loop_heads(tgProc *p, tgBlockPtrArray const *order, tgBoolArray *head) {
-	tg_array_make(head, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), head, p->blocks.count);
 	tgI32Array pos;
-	tg_array_make(&pos, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), &pos, p->blocks.count);
 	for (isize i = 0; i < order->count; i++) pos.data[order->data[i]->index] = (i32)i;
 	for (isize i = 0; i < order->count; i++) {
 		tgBlock *b = order->data[i];
@@ -1765,8 +1765,8 @@ TG_INTERNAL void a64_lower_at(a64Lower *L, tgBlock *b, isize i, i32 next_block) 
 // each block's place in the order.
 TG_INTERNAL void a64_dup_heads(a64Lower *L, tgBlockPtrArray const *order, tgBoolArray const *head, tgBoolArray *dup, tgI32Array *pos) {
 	tgProc *p = L->p;
-	tg_array_make(dup, p->blocks.count);
-	tg_array_make(pos, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), dup, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), pos, p->blocks.count);
 	for (isize i = 0; i < order->count; i++) pos->data[order->data[i]->index] = (i32)i;
 	for (isize i = 1; i < order->count; i++) {
 		tgBlock *b = order->data[i];
@@ -1832,7 +1832,7 @@ TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches
 	// keep scope_marks in the proc arena during emission so a far_branches retry does not leak
 	tgProcDebug dbg;
 	tg_proc_debug_init(&dbg, &p->m->arena);
-	dbg.scope_marks.arena = tg_arena();
+	dbg.scope_marks.arena = tg_proc_arena(p);
 	dbg.name = p->debug_name.len > 0 ? p->debug_name : p->name;
 	dbg.link_name = p->name;
 	dbg.sym = p->sym;
@@ -1915,7 +1915,7 @@ TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches
 	}
 	// like LLVM's prologue_end: a breakpoint on the procedure stops here, its parameters in place. That is
 	// after the prologue's moves, or with tyg_debug_param after the front end's stores, at its marker.
-	bool prologue_mark = tg_debug_info() && dbg.line > 0 && !p->naked;
+	bool prologue_mark = tg_debug_info(p->m) && dbg.line > 0 && !p->naked;
 	if (prologue_mark && p->params_ready == 0) {
 		dbg.prologue_end = (i32)(tg_pos(a) - L.proc_start);
 		a64_emit(a, 0xD503201F); // nop
@@ -1924,7 +1924,7 @@ TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches
 	// cold blocks go last, so the hot path falls through
 	tgBlockPtrArray order;
 	memset(&order, 0, sizeof(order));
-	order.arena = tg_arena();
+	order.arena = tg_proc_arena(p);
 	tg_array_reserve(&order, p->order.count);
 	for (isize i = 0; i < p->order.count; i++) if (!p->order.data[i]->cold) tg_array_add(&order, p->order.data[i]);
 	for (isize i = 0; i < p->order.count; i++) if (p->order.data[i]->cold)  tg_array_add(&order, p->order.data[i]);
@@ -1960,7 +1960,7 @@ TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches
 			// a jump to the next block is a fallthrough, but like LLVM's a block with no other code keeps it for
 			// its line, except the first, which LLVM fills with the parameters' stores
 			if (in->op == tgOp_Jump && i+1 == b->instrs.count && (i32)in->imm == next_block &&
-			    !(tg_debug_info() && bi > 0 && tg_pos(a) == b->code_offset)) {
+			    !(tg_debug_info(p->m) && bi > 0 && tg_pos(a) == b->code_offset)) {
 				continue;
 			}
 			if (in->op == tgOp_Nop && in->imm == 2) {
@@ -2078,7 +2078,7 @@ TG_INTERNAL void a64_lower_proc(tgProc *p, tgLowerOut *out) {
 	L.a.m = p->m;
 	L.a.code = &out->text;
 	L.a.relocs = &out->relocs;
-	tg_array_make_cap(&L.fixups, 0, 64);
+	tg_array_make_cap(tg_proc_arena(p), &L.fixups, 0, 64);
 
 	a64_lower_layout(&L);
 	if (!a64_lower_emit(&L, out, false)) {

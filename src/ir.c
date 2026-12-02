@@ -25,11 +25,11 @@ TG_INTERNAL u32 tg_new_vreg(tgProc *p, tgType t) {
 	// a rolled back inline body leaves stale entries
 	if (p->vinfo.count > (isize)r) p->vinfo.count = r;
 	while (p->vinfo.count < (isize)r) {
-		tgVregInfo none = {0, ~0ull, false, 0, 0, 0, 0};
+		tgVregInfo none = {0, ~0ull, false, false, 0, 0, 0, 0};
 		tg_array_add(&p->vinfo, none);
 	}
 	{
-		tgVregInfo info = {0, ~0ull, false, 0, 0, 0, 0};
+		tgVregInfo info = {0, ~0ull, false, false, 0, 0, 0, 0};
 		tg_array_add(&p->vinfo, info);
 	}
 	return r;
@@ -84,9 +84,9 @@ TG_INTERNAL bool tg_is_pow2_u64(u64 v, u32 *log2) {
 }
 
 TG_INTERNAL tgBlock *tg_new_block(tgProc *p) {
-	tgBlock *b = tg_alloc_item(tgBlock);
+	tgBlock *b = tg_alloc_item(tg_proc_arena(p), tgBlock);
 	b->index = (i32)p->blocks.count;
-	b->instrs.arena = tg_arena();
+	b->instrs.arena = tg_proc_arena(p);
 	tg_array_add(&p->blocks, b);
 	return b;
 }
@@ -510,7 +510,7 @@ TG_INTERNAL u32 tg_ovfop(tgProc *p, tgOp op, bool sgn, tgType t, u32 a, u32 b, u
 			return ux == 0 && op == tgOp_Mul ? a : b;
 		}
 	}
-	if (tg_type_size(t) < 4 && !tg_is_c_output()) {
+	if (tg_type_size(t) < 4 && !tg_is_c_output(p->m)) {
 		// the machine ops are 32 and 64 bit: compute exactly in 32 bits, and see that the result
 		// survives the trip to t and back
 		tgOp ext = sgn ? tgOp_Sext : tgOp_Zext;
@@ -643,7 +643,7 @@ TG_INTERNAL u32 tg_ptr_add_const(tgProc *p, u32 ptr, i64 offset) {
 // takes the general dynamic way, which also works in an executable.
 TG_INTERNAL tgMem tg_tls_mem(tgProc *p, i32 sym) {
 	tgInstr in;
-	if (tg_is_darwin() || tg_is_arm64()) {
+	if (tg_is_darwin(p->m) || tg_is_arm64(p->m)) {
 		u32 addr;
 		i64 align;
 		// macOS calls the variable's TLV descriptor in every build mode, arm64 Linux has no
@@ -661,7 +661,7 @@ TG_INTERNAL tgMem tg_tls_mem(tgProc *p, i32 sym) {
 		}
 		return tg_mem(tgMem_Reg, addr, 0);
 	}
-	if (!tg_is_pic() || tg_is_win64()) {
+	if (!tg_is_pic(p->m) || tg_is_win64(p->m)) {
 		// Windows goes through _tls_index in every build mode, see x64_win64_tls_opnd
 		return tg_mem(tgMem_Sym, (u32)sym, 0);
 	}
@@ -717,7 +717,6 @@ TG_INTERNAL void tg_close_scope(tgProc *p) {
 // leaves it out, since it walks the whole procedure after each pass.
 ////////////////////////////////////////////////////////////////
 
-#ifdef TG_CHECK_IR
 typedef struct tgCheckIr { tgI32Array defs; isize unread; } tgCheckIr;
 
 TG_INTERNAL void tg__check_ir_def(void *ctx, u32 v, bool is_def) {
@@ -733,7 +732,7 @@ TG_INTERNAL void tg__check_ir_use(void *ctx, u32 v, bool is_def) {
 TG_INTERNAL void tg_check_ir(tgProc *p, char const *after) {
 	tgCheckIr c;
 	memset(&c, 0, sizeof(c));
-	tg_array_make(&c.defs, p->vregs.count);
+	tg_array_make(tg_proc_arena(p), &c.defs, p->vregs.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		TG_ASSERT_MSG(tg_block_terminated(b), after);
@@ -747,7 +746,9 @@ TG_INTERNAL void tg_check_ir(tgProc *p, char const *after) {
 	TG_ASSERT_MSG(c.unread == 0, after);
 	tg_array_free(&c.defs);
 }
+
+#ifdef TG_CHECK_IR
 #define TG_CHECK_IR_AFTER(p, pass) tg_check_ir((p), "IR check after " pass)
 #else
-#define TG_CHECK_IR_AFTER(p, pass) ((void)0)
+#define TG_CHECK_IR_AFTER(p, pass) do { if ((p)->m->target.verify_ir) tg_check_ir((p), "IR check after " pass); } while (0)
 #endif

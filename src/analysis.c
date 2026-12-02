@@ -248,10 +248,10 @@ TG_FORCEINLINE void tg__count_vreg(void *ctx, u32 v, bool is_def) {
 
 TG_INTERNAL void tg_count_vregs(tgProc *p, tgVregCounts *counts) {
 	isize vn = p->vregs.count;
-	tg_array_make(&counts->defs, vn);
-	tg_array_make(&counts->uses, vn);
-	tg_array_make(&counts->def_block, vn);
-	tg_array_make(&counts->def_at, vn);
+	tg_array_make(tg_proc_arena(p), &counts->defs, vn);
+	tg_array_make(tg_proc_arena(p), &counts->uses, vn);
+	tg_array_make(tg_proc_arena(p), &counts->def_block, vn);
+	tg_array_make(tg_proc_arena(p), &counts->def_at, vn);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		counts->bi = (i32)bi;
@@ -299,9 +299,9 @@ TG_INTERNAL bool tg_call_mem_is_local(tgProc *p, tgMem const *m, i32 size) {
 TG_INTERNAL void tg_block_loop_depths(tgProc *p, tgI32Array *depth) {
 	isize bc = p->order.count;
 	tgIsizeArray pos;
-	tg_array_make(&pos, p->blocks.count);
+	tg_array_make(tg_proc_arena(p), &pos, p->blocks.count);
 	// the loops starting at each block minus those ending before it, summed up below
-	tg_array_make(depth, bc + 1);
+	tg_array_make(tg_proc_arena(p), depth, bc + 1);
 	for (isize i = 0; i < bc; i++) pos.data[p->order.data[i]->index] = i;
 	for (isize i = 0; i < bc; i++) {
 		tgBlock *b = p->order.data[i];
@@ -335,9 +335,9 @@ TG_INTERNAL void tg__rank_access(tgBoolArray *ok, tgBytes *kind, i32 l, bool fp)
 
 // call_mem and by_ref_reg were default arguments, false.
 TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_depth, i32 loop_weight, i32 other_weight, i32 min_weight, tgI32Array *ranked, tgBoolArray *is_float, bool call_mem, bool by_ref_reg) {
-	tg_array_make_cap(ranked, 0, 8);
+	tg_array_make_cap(tg_proc_arena(p), ranked, 0, 8);
 	isize n = p->locals.count;
-	tg_array_make(is_float, n);
+	tg_array_make(tg_proc_arena(p), is_float, n);
 	if (n == 0) return;
 	// after a second return from setjmp the locals must have the values they had at the
 	// longjmp, as they do in memory; a callee saved register would be rolled back
@@ -348,9 +348,9 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_dep
 	tgBoolArray ok;
 	tgI32Array weight;
 	tgBytes kind; // 1: read and written as an int, 2: as a float
-	tg_array_make(&ok, n);
-	tg_array_make(&weight, n);
-	tg_array_make(&kind, n);
+	tg_array_make(tg_proc_arena(p), &ok, n);
+	tg_array_make(tg_proc_arena(p), &weight, n);
+	tg_array_make(tg_proc_arena(p), &kind, n);
 	for (isize i = 0; i < n; i++) {
 		tgLocal const *l = &p->locals.data[i];
 		ok.data[i] = l->over_align <= 16 && (l->size == 1 || l->size == 2 || l->size == 4 || l->size == 8);
@@ -430,7 +430,7 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_dep
 	}
 
 	tgRankedLocalArray order;
-	tg_array_make_cap(&order, 0, n);
+	tg_array_make_cap(tg_proc_arena(p), &order, 0, n);
 	for (isize i = 0; i < n; i++) {
 		is_float->data[i] = kind.data[i] == 2;
 		if (!ok.data[i] || weight.data[i] <= min_weight) continue;
@@ -537,16 +537,16 @@ TG_INTERNAL void tg_cleanup_proc(tgProc *p) {
 	tgCleanup C;
 	memset(&C, 0, sizeof(C));
 	C.p = p;
-	tg_array_make(&C.uses, vn);
-	tg_array_make(&C.def_at, vn);
+	tg_array_make(tg_proc_arena(p), &C.uses, vn);
+	tg_array_make(tg_proc_arena(p), &C.def_at, vn);
 	tgBoolArray keep;  // a debug variable's local
-	tg_array_make(&keep, ln);
-	tg_array_make(&C.reads, ln);
+	tg_array_make(tg_proc_arena(p), &keep, ln);
+	tg_array_make(tg_proc_arena(p), &C.reads, ln);
 	tgCleanupAtArray stores; // stores to locals that may be dead
-	tg_array_make_cap(&stores, 0, 64);
+	tg_array_make_cap(tg_proc_arena(p), &stores, 0, 64);
 	tgBoolArray has_store;
-	tg_array_make(&has_store, bc);
-	tg_array_make_cap(&C.work, 0, 64);
+	tg_array_make(tg_proc_arena(p), &has_store, bc);
+	tg_array_make_cap(tg_proc_arena(p), &C.work, 0, 64);
 	for (isize i = 0; i < p->debug_vars.count; i++) {
 		tgDebugVar const *v = &p->debug_vars.data[i];
 		if (v->local >= 0) keep.data[v->local] = true;
@@ -610,7 +610,7 @@ TG_INTERNAL void tg_cleanup_proc(tgProc *p) {
 	// Stores that a later one in the block overwrites first. Going back, `covered` holds the
 	// bytes the stores after this point write, below offset 64, of the locals nothing read since.
 	tgCleanupCoverArray covered;
-	tg_array_make_cap(&covered, 0, 16);
+	tg_array_make_cap(tg_proc_arena(p), &covered, 0, 16);
 	for (isize bi = 0; bi < bc; bi++) {
 		if (!has_store.data[bi]) continue;
 		tgBlock *b = p->order.data[bi];
@@ -687,9 +687,9 @@ TG_INTERNAL void tg_fold_const_locals(tgProc *p) {
 	tgBoolArray bad;
 	tgI32Array stores;
 	tgU32Array value;
-	tg_array_make(&bad, n);
-	tg_array_make(&stores, n);
-	tg_array_make(&value, n);
+	tg_array_make(tg_proc_arena(p), &bad, n);
+	tg_array_make(tg_proc_arena(p), &stores, n);
+	tg_array_make(tg_proc_arena(p), &value, n);
 	for (isize i = 0; i < p->params_in.count; i++) {
 		tgParamIn const *in = &p->params_in.data[i];
 		if (in->dst.kind == tgMem_Local) bad.data[in->dst.base] = true;
@@ -769,7 +769,7 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts const *counts) {
 	isize vn = p->vregs.count;
 	tgI32Array defs = counts->defs;
 	tgBoolArray escaped; // a local whose address is taken: a pointer or a call may write it
-	tg_array_make(&escaped, p->locals.count);
+	tg_array_make(tg_proc_arena(p), &escaped, p->locals.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
@@ -778,10 +778,10 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts const *counts) {
 		}
 	}
 	tgU32Array same; // vreg -> the vreg it copies, from a load made a copy, else itself
-	tg_array_make(&same, vn);
+	tg_array_make(tg_proc_arena(p), &same, vn);
 	for (isize v = 0; v < vn; v++) same.data[v] = (u32)v;
 	tgSeenLoadArray seen;
-	tg_array_make_cap(&seen, 0, 16);
+	tg_array_make_cap(tg_proc_arena(p), &seen, 0, 16);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		seen.count = 0;
@@ -999,25 +999,25 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 	isize ln = p->locals.count;
 	if (ln == 0) return;
 	tgI32Array copy_uses; // a vreg's reads as a memcopy's pointer
-	tg_array_make(&copy_uses, vn);
+	tg_array_make(tg_proc_arena(p), &copy_uses, vn);
 	tgI32Array lea_local; // a vreg that one lea makes of a local: the local, else -1
-	tg_array_make(&lea_local, vn);
+	tg_array_make(tg_proc_arena(p), &lea_local, vn);
 	tgI32Array lea_off;
-	tg_array_make(&lea_off, vn);
+	tg_array_make(tg_proc_arena(p), &lea_off, vn);
 	tgBoolArray escaped;  // a local whose address something but a memcopy takes
-	tg_array_make(&escaped, ln);
+	tg_array_make(tg_proc_arena(p), &escaped, ln);
 	tgBoolArray dbg;
-	tg_array_make(&dbg, ln);
+	tg_array_make(tg_proc_arena(p), &dbg, ln);
 	tgI32Array reads;
-	tg_array_make(&reads, ln);
+	tg_array_make(tg_proc_arena(p), &reads, ln);
 	tgI32Array writes;    // besides the prologue's
-	tg_array_make(&writes, ln);
+	tg_array_make(tg_proc_arena(p), &writes, ln);
 	tgMemArray lea_mem;   // what a lea makes, kind None when it is no lea
-	tg_array_make(&lea_mem, vn);
+	tg_array_make(tg_proc_arena(p), &lea_mem, vn);
 	tgBoolArray fwd;      // a local some read of which now reads the copy's source
-	tg_array_make(&fwd, ln);
+	tg_array_make(tg_proc_arena(p), &fwd, ln);
 	tgInstrPtrArray copies; // the memcopies, in order
-	tg_array_make_cap(&copies, 0, 16);
+	tg_array_make_cap(tg_proc_arena(p), &copies, 0, 16);
 	for (isize v = 0; v < vn; v++) lea_local.data[v] = -1;
 	for (isize i = 0; i < ln; i++) {
 		if (p->locals.data[i].over_align > 16) escaped.data[i] = true;
@@ -1308,9 +1308,9 @@ TG_INTERNAL void tg_forward_copies(tgProc *p, tgVregCounts const *counts) {
 	F.defs = counts->defs;
 	F.def_block = counts->def_block;
 	F.def_at = counts->def_at;
-	tg_array_make(&F.early, vn);
+	tg_array_make(tg_proc_arena(p), &F.early, vn);
 	tgU32Array map;
-	tg_array_make(&map, vn);
+	tg_array_make(tg_proc_arena(p), &map, vn);
 	for (isize v = 0; v < vn; v++) map.data[v] = (u32)v;
 	bool renamed = false;
 	tgCseEntry cse[64];
@@ -1409,9 +1409,9 @@ TG_INTERNAL tgType tg__wider_int(tgType t) {
 }
 
 TG_INTERNAL void tg_pair_loads(tgProc *p) {
-	if (!tg_is_arm64()) return;
+	if (!tg_is_arm64(p->m)) return;
 	tgPairCount pc;
-	tg_array_make(&pc.defs, p->vregs.count);
+	tg_array_make(tg_proc_arena(p), &pc.defs, p->vregs.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
@@ -1421,11 +1421,11 @@ TG_INTERNAL void tg_pair_loads(tgProc *p) {
 	}
 	isize nv = p->vregs.count; // the vregs the facts know
 	tgI32Array seen;           // the loads since the last write or line, that may still pair
-	tg_array_make_cap(&seen, 0, 16);
+	tg_array_make_cap(tg_proc_arena(p), &seen, 0, 16);
 	tgI32Array partner;        // per instruction of the block: the later load joining it, or -1
-	tg_array_make_cap(&partner, 0, 64);
+	tg_array_make_cap(tg_proc_arena(p), &partner, 0, 64);
 	tgInstrArray out;
-	tg_array_make_cap(&out, 0, 64);
+	tg_array_make_cap(tg_proc_arena(p), &out, 0, 64);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		isize n = b->instrs.count;

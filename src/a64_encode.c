@@ -605,8 +605,8 @@ TG_INTERNAL void a64_brk(tgAsm *a, u16 imm) {
 ////////////////////////////////////////////////////////////////
 
 // Linux arm64 targets include ARMv8.0 cpus, such as the Cortex-A53 and A72, which lack LSE.
-TG_INTERNAL bool a64_has_lse(void) {
-	return tg_is_darwin();
+TG_INTERNAL bool a64_has_lse(tgModule const *m) {
+	return tg_is_darwin(m);
 }
 
 enum {
@@ -650,8 +650,8 @@ enum {
 
 // xt = old [xn]; [xn] = old op xs, with acquire and release. Without LSE, xt and xs must
 // differ from x15 and x17.
-TG_INTERNAL void a64_lse(tgAsm *a, a64LseOp op, i32 size, u8 rs, u8 rt, u8 rn) {
-	if (a64_has_lse()) {
+TG_INTERNAL void a64_lse(tgAsm *a, bool lse, a64LseOp op, i32 size, u8 rs, u8 rt, u8 rn) {
+	if (lse) {
 		a64_emit(a, 0x38E00000 | op | (a64_size_log2(size) << 30) | ((u32)rs << 16) | ((u32)rn << 5) | rt);
 		return;
 	}
@@ -671,8 +671,8 @@ TG_INTERNAL void a64_lse(tgAsm *a, a64LseOp op, i32 size, u8 rs, u8 rt, u8 rn) {
 
 // casal: if [xn] == xs { [xn] = xt }; xs = old [xn]. Without LSE, xs must be zero extended
 // from `size` bytes, and xt and xs must differ from x15 and x17.
-TG_INTERNAL void a64_casal(tgAsm *a, i32 size, u8 rs, u8 rt, u8 rn) {
-	if (a64_has_lse()) {
+TG_INTERNAL void a64_casal(tgAsm *a, bool lse, i32 size, u8 rs, u8 rt, u8 rn) {
+	if (lse) {
 		a64_emit(a, 0x08E0FC00 | (a64_size_log2(size) << 30) | ((u32)rs << 16) | ((u32)rn << 5) | rt);
 		return;
 	}

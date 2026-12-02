@@ -37,22 +37,22 @@ TG_INTERNAL tgString tg_module_str(tgModule *m, char const *s) {
 ////////////////////////////////////////////////////////////////
 
 // Scalars do not depend on the module, so they are shared.
-static tyg_type const tg_t_void = {tgT_Void, false, 0, 0, 1, NULL, 0, NULL, 0, NULL, NULL};
-static tyg_type const tg_t_f32  = {tgT_F32,  false, 0, 4, 4, NULL, 0, NULL, 0, NULL, NULL};
-static tyg_type const tg_t_f64  = {tgT_F64,  false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL};
-static tyg_type const tg_t_ptr  = {tgT_Ptr,  false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL};
+static tyg_type const tg_t_void = {tgT_Void, false, 0, 0, 1, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
+static tyg_type const tg_t_f32  = {tgT_F32,  false, 0, 4, 4, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
+static tyg_type const tg_t_f64  = {tgT_F64,  false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
+static tyg_type const tg_t_ptr  = {tgT_Ptr,  false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
 static tyg_type const tg_t_ints[2][4] = {
 	{
-		{tgT_Int, false,  8, 1, 1, NULL, 0, NULL, 0, NULL, NULL},
-		{tgT_Int, false, 16, 2, 2, NULL, 0, NULL, 0, NULL, NULL},
-		{tgT_Int, false, 32, 4, 4, NULL, 0, NULL, 0, NULL, NULL},
-		{tgT_Int, false, 64, 8, 8, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, false,  8, 1, 1, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
+		{tgT_Int, false, 16, 2, 2, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
+		{tgT_Int, false, 32, 4, 4, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
+		{tgT_Int, false, 64, 8, 8, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
 	},
 	{
-		{tgT_Int, true,  8, 1, 1, NULL, 0, NULL, 0, NULL, NULL},
-		{tgT_Int, true, 16, 2, 2, NULL, 0, NULL, 0, NULL, NULL},
-		{tgT_Int, true, 32, 4, 4, NULL, 0, NULL, 0, NULL, NULL},
-		{tgT_Int, true, 64, 8, 8, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, true,  8, 1, 1, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
+		{tgT_Int, true, 16, 2, 2, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
+		{tgT_Int, true, 32, 4, 4, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
+		{tgT_Int, true, 64, 8, 8, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}},
 	},
 };
 
@@ -62,27 +62,27 @@ static tyg_type const tg_t_ints[2][4] = {
 // it keeps its own kind, which the Win64 ABI passes like a double. arm64 Linux has IEEE
 // binary128, which the ABI code cannot express yet: its type is laid out right and fails
 // where it is used, see tg_ld_supported.
-static tyg_type const tg_t_f80     = {tgT_F80, false, 0, 16, 16, NULL, 0, NULL, 0, NULL, NULL};
-static tyg_type const tg_t_f80_win = {tgT_F80, false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL};
+static tyg_type const tg_t_f80     = {tgT_F80, false, 0, 16, 16, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
+static tyg_type const tg_t_f80_win = {tgT_F80, false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
 static tyg_field tg_t_f80_apple_fields[1] = {{&tg_t_f64, 0}};
-static tyg_type const tg_t_f80_apple = {tgT_Record, false, 0, 8, 8, NULL, 0, tg_t_f80_apple_fields, 1, NULL, NULL};
+static tyg_type const tg_t_f80_apple = {tgT_Record, false, 0, 8, 8, NULL, 0, tg_t_f80_apple_fields, 1, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
 
 // Whether long double works on the current target.
-TG_INTERNAL bool tg_ld_supported(void) {
-	if (tg_is_arm64()) return tg_is_darwin();
+TG_INTERNAL bool tg_ld_supported(tgModule const *m) {
+	if (tg_is_arm64(m)) return tg_is_darwin(m);
 	return true;
 }
 
 // Whether t is or holds a long double the current target does not support.
-TG_INTERNAL bool tg_t_unsupported_ld(tyg_type const *t) {
+TG_INTERNAL bool tg_t_unsupported_ld(tgModule const *m, tyg_type const *t) {
 	i32 i;
-	if (t == NULL || tg_ld_supported()) return false;
+	if (t == NULL || tg_ld_supported(m)) return false;
 	switch (t->kind) {
 	case tgT_F80:    return true;
-	case tgT_Array:  return tg_t_unsupported_ld(t->elem);
+	case tgT_Array:  return tg_t_unsupported_ld(m, t->elem);
 	case tgT_Record:
 		for (i = 0; i < t->field_count; i++) {
-			if (tg_t_unsupported_ld(t->fields[i].type)) return true;
+			if (tg_t_unsupported_ld(m, t->fields[i].type)) return true;
 		}
 		return false;
 	}
@@ -114,6 +114,7 @@ const tyg_type *tyg_type_scalar(tyg_module *m, tyg_scalar s) {
 	case TYG_I64:  return tyg_type_int(m, s, 1);
 	case TYG_F32:  return &tg_t_f32;
 	case TYG_F64:  return &tg_t_f64;
+	case TYG_PTR:  return &tg_t_ptr;
 	case TYG_F80:
 		if (m == NULL) return NULL;
 		if (m->target.arch == TYG_ARCH_ARM64 && m->target.os == TYG_OS_DARWIN) return &tg_t_f80_apple;
@@ -129,6 +130,9 @@ const tyg_type *tyg_type_ptr(tyg_module *m) {
 	return &tg_t_ptr;
 }
 
+TG_INTERNAL const tyg_dtype *tg_dt_array(tyg_module *m, const tyg_dtype *elem, int64_t count);
+TG_INTERNAL const tyg_dtype *tg_type_to_dtype(tgModule *m, const tyg_type *t);
+
 const tyg_type *tyg_type_array(tyg_module *m, const tyg_type *elem, int64_t count) {
 	tyg_type *t;
 	if (m == NULL) return NULL;
@@ -136,16 +140,19 @@ const tyg_type *tyg_type_array(tyg_module *m, const tyg_type *elem, int64_t coun
 		tg_set_error(m, "tyg_type_array: the element type is missing or void");
 		return NULL;
 	}
-	if (count < 0 || (elem->size > 0 && count > INT64_MAX / elem->size)) {
+	if (count > 0 && elem->size > 0 && count > INT64_MAX / elem->size) {
 		tg_set_error(m, "tyg_type_array: bad count %lld", (long long)count);
 		return NULL;
 	}
 	t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
 	t->kind  = tgT_Array;
 	t->elem  = elem;
-	t->count = count;
-	t->size  = elem->size * count;
+	t->count = count < 0 ? -1 : count;
+	t->size  = count < 0 ? 0 : elem->size * count;
 	t->align = elem->align;
+	if (elem->dt != NULL || count < 0) {
+		t->dt = tg_dt_array(m, tg_type_to_dtype(m, elem), count);
+	}
 	return t;
 }
 
@@ -324,12 +331,12 @@ TG_INTERNAL tyg_dtype *tg_dt_new(tgModule *m, tgDtKind kind) {
 	return d;
 }
 
-const tyg_dtype *tyg_dt_void(tyg_module *m) {
+TG_INTERNAL const tyg_dtype *tg_dt_void(tyg_module *m) {
 	if (m == NULL) return NULL;
 	return tg_dt_new(m, tgDt_Void);
 }
 
-const tyg_dtype *tyg_dt_base(tyg_module *m, const char *name, int64_t size, tyg_dt_encoding enc) {
+TG_INTERNAL const tyg_dtype *tg_dt_base(tyg_module *m, const char *name, int64_t size, tyg_dt_encoding enc) {
 	tyg_dtype *d;
 	if (m == NULL) return NULL;
 	if (size <= 0 || (u32)enc > (u32)TYG_DT_BOOL) {
@@ -344,7 +351,7 @@ const tyg_dtype *tyg_dt_base(tyg_module *m, const char *name, int64_t size, tyg_
 	return d;
 }
 
-const tyg_dtype *tyg_dt_pointer(tyg_module *m, const tyg_dtype *to) {
+TG_INTERNAL const tyg_dtype *tg_dt_pointer(tyg_module *m, const tyg_dtype *to) {
 	tyg_dtype *d;
 	if (m == NULL) return NULL;
 	if (to == NULL) {
@@ -373,17 +380,17 @@ TG_INTERNAL tyg_dtype *tg_dt_wrap(tgModule *m, tgDtKind kind, tyg_dtype const *t
 	return d;
 }
 
-const tyg_dtype *tyg_dt_const(tyg_module *m, const tyg_dtype *t) {
+TG_INTERNAL const tyg_dtype *tg_dt_const(tyg_module *m, const tyg_dtype *t) {
 	if (m == NULL) return NULL;
 	return tg_dt_wrap(m, tgDt_Const, t, "tyg_dt_const");
 }
 
-const tyg_dtype *tyg_dt_volatile(tyg_module *m, const tyg_dtype *t) {
+TG_INTERNAL const tyg_dtype *tg_dt_volatile(tyg_module *m, const tyg_dtype *t) {
 	if (m == NULL) return NULL;
 	return tg_dt_wrap(m, tgDt_Volatile, t, "tyg_dt_volatile");
 }
 
-const tyg_dtype *tyg_dt_typedef(tyg_module *m, const char *name, const tyg_dtype *t, tyg_file file, int line) {
+TG_INTERNAL const tyg_dtype *tg_dt_typedef(tyg_module *m, const char *name, const tyg_dtype *t, tyg_file file, int line) {
 	tyg_dtype *d;
 	if (m == NULL) return NULL;
 	if (name == NULL || name[0] == 0) {
@@ -398,7 +405,7 @@ const tyg_dtype *tyg_dt_typedef(tyg_module *m, const char *name, const tyg_dtype
 	return d;
 }
 
-const tyg_dtype *tyg_dt_array(tyg_module *m, const tyg_dtype *elem, int64_t count) {
+TG_INTERNAL const tyg_dtype *tg_dt_array(tyg_module *m, const tyg_dtype *elem, int64_t count) {
 	tyg_dtype *d;
 	if (m == NULL) return NULL;
 	if (elem == NULL) {
@@ -417,7 +424,7 @@ const tyg_dtype *tyg_dt_array(tyg_module *m, const tyg_dtype *elem, int64_t coun
 	return d;
 }
 
-const tyg_dtype *tyg_dt_func(tyg_module *m, const tyg_dtype *ret, const tyg_dtype *const *params, int count, int variadic) {
+TG_INTERNAL const tyg_dtype *tg_dt_func(tyg_module *m, const tyg_dtype *ret, const tyg_dtype *const *params, int count, int variadic) {
 	tyg_dtype *d;
 	int i;
 	if (m == NULL) return NULL;
@@ -442,7 +449,7 @@ const tyg_dtype *tyg_dt_func(tyg_module *m, const tyg_dtype *ret, const tyg_dtyp
 	return d;
 }
 
-tyg_dtype *tyg_dt_record(tyg_module *m, tyg_dt_record_kind kind, const char *name, tyg_file file, int line) {
+TG_INTERNAL tyg_dtype *tg_dt_record(tyg_module *m, tyg_dt_record_kind kind, const char *name, tyg_file file, int line) {
 	tyg_dtype *d;
 	if (m == NULL) return NULL;
 	if ((u32)kind > (u32)TYG_DT_CLASS) {
@@ -473,7 +480,7 @@ TG_INTERNAL bool tg_dt_check_member(tgModule *m, tyg_dtype *rec, tyg_dtype const
 	return true;
 }
 
-void tyg_dt_member(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dtype *t, int64_t offset) {
+TG_INTERNAL void tg_dt_member(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dtype *t, int64_t offset) {
 	tgDtMember mem;
 	if (m == NULL) return;
 	if (!tg_dt_check_member(m, rec, t, "tyg_dt_member")) return;
@@ -491,7 +498,7 @@ void tyg_dt_member(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dt
 
 // bit_offset counts from the start of the record. `offset` is the start of the
 // storage unit of t's size that holds the field, or its first byte when t has no size.
-void tyg_dt_bitfield(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dtype *t, int64_t bit_offset, int bit_size) {
+TG_INTERNAL void tg_dt_bitfield(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dtype *t, int64_t bit_offset, int bit_size) {
 	tgDtMember mem;
 	if (m == NULL) return;
 	if (!tg_dt_check_member(m, rec, t, "tyg_dt_bitfield")) return;
@@ -508,7 +515,7 @@ void tyg_dt_bitfield(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_
 	tg_array_add(&rec->members, mem);
 }
 
-void tyg_dt_record_complete(tyg_module *m, tyg_dtype *rec, int64_t size, int64_t align) {
+TG_INTERNAL void tg_dt_record_complete(tyg_module *m, tyg_dtype *rec, int64_t size, int64_t align) {
 	if (m == NULL) return;
 	if (rec == NULL || rec->kind != tgDt_Record) {
 		tg_set_error(m, "tyg_dt_record_complete: not a record");
@@ -523,7 +530,7 @@ void tyg_dt_record_complete(tyg_module *m, tyg_dtype *rec, int64_t size, int64_t
 	rec->complete = true;
 }
 
-tyg_dtype *tyg_dt_enum(tyg_module *m, const char *name, const tyg_dtype *underlying, tyg_file file, int line) {
+TG_INTERNAL tyg_dtype *tg_dt_enum(tyg_module *m, const char *name, const tyg_dtype *underlying, tyg_file file, int line) {
 	tyg_dtype *d;
 	if (m == NULL) return NULL;
 	if (underlying == NULL) {
@@ -540,7 +547,7 @@ tyg_dtype *tyg_dt_enum(tyg_module *m, const char *name, const tyg_dtype *underly
 	return d;
 }
 
-void tyg_dt_enumerator(tyg_module *m, tyg_dtype *e, const char *name, int64_t value) {
+TG_INTERNAL void tg_dt_enumerator(tyg_module *m, tyg_dtype *e, const char *name, int64_t value) {
 	tgDtEnumerator en;
 	if (m == NULL) return;
 	if (e == NULL || e->kind != tgDt_Enum) {
@@ -554,4 +561,191 @@ void tyg_dt_enumerator(tyg_module *m, tyg_dtype *e, const char *name, int64_t va
 	en.name  = tg_module_str(m, name);
 	en.value = value;
 	tg_array_add(&e->enumerators, en);
+}
+
+////////////////////////////////////////////////////////////////
+// Unified types (bridging tyg_type <-> internal tyg_dtype)
+////////////////////////////////////////////////////////////////
+
+TG_INTERNAL const tyg_dtype *tg_type_to_dtype(tgModule *m, const tyg_type *t) {
+	if (m == NULL || t == NULL) return NULL;
+	if (t->dt != NULL) return t->dt;
+	switch (t->kind) {
+	case tgT_Void: return tg_dt_void(m);
+	case tgT_Int: {
+		static char const *const snames[4] = {"int8_t", "int16_t", "int32_t", "int64_t"};
+		static char const *const unames[4] = {"uint8_t", "uint16_t", "uint32_t", "uint64_t"};
+		int idx = t->bits <= 8 ? 0 : t->bits <= 16 ? 1 : t->bits <= 32 ? 2 : 3;
+		return tg_dt_base(m, t->is_signed ? snames[idx] : unames[idx], t->size,
+		                  t->is_signed ? TYG_DT_SIGNED : TYG_DT_UNSIGNED);
+	}
+	case tgT_F32: return tg_dt_base(m, "float", 4, TYG_DT_FLOAT);
+	case tgT_F64: return tg_dt_base(m, "double", 8, TYG_DT_FLOAT);
+	case tgT_F80: return tg_dt_base(m, "long double", t->size, TYG_DT_FLOAT);
+	case tgT_Ptr: return tg_dt_pointer(m, tg_dt_void(m));
+	case tgT_Array: return tg_dt_array(m, tg_type_to_dtype(m, t->elem), t->count);
+	case tgT_Record: {
+		tyg_dtype *rec = tg_dt_record(m, TYG_DT_STRUCT, t->c_name, 0, 0);
+		for (i32 i = 0; i < t->field_count; i++) {
+			char fbuf[32];
+			char const *fn = (t->c_fields && t->c_fields[i]) ? t->c_fields[i] : NULL;
+			if (fn == NULL) { snprintf(fbuf, sizeof(fbuf), "f%d", i); fn = fbuf; }
+			tg_dt_member(m, rec, fn, tg_type_to_dtype(m, t->fields[i].type), t->fields[i].offset);
+		}
+		tg_dt_record_complete(m, rec, t->size, t->align);
+		return rec;
+	}
+	}
+	return tg_dt_void(m);
+}
+
+const tyg_type *tyg_type_void(tyg_module *m) {
+	return tyg_type_scalar(m, TYG_VOID);
+}
+
+const tyg_type *tyg_type_base(tyg_module *m, const char *name, int64_t size, tyg_dt_encoding enc) {
+	const tyg_dtype *d = tg_dt_base(m, name, size, enc);
+	if (d == NULL) return NULL;
+	tyg_type *t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
+	t->size = d->size;
+	t->align = d->align;
+	t->dt = d;
+	if (enc == TYG_DT_FLOAT) {
+		if (size == 4) t->kind = tgT_F32;
+		else if (size == 8) t->kind = tgT_F64;
+		else t->kind = tgT_F80;
+	} else {
+		t->kind = tgT_Int;
+		t->bits = (i32)(size * 8);
+		t->is_signed = (enc == TYG_DT_SIGNED || enc == TYG_DT_SIGNED_CHAR);
+	}
+	return t;
+}
+
+const tyg_type *tyg_type_ptr_to(tyg_module *m, const tyg_type *to) {
+	if (m == NULL) return NULL;
+	const tyg_dtype *to_dt = to ? tg_type_to_dtype(m, to) : tg_dt_void(m);
+	const tyg_dtype *d = tg_dt_pointer(m, to_dt);
+	if (d == NULL) return NULL;
+	tyg_type *t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
+	t->kind = tgT_Ptr;
+	t->size = 8;
+	t->align = 8;
+	t->dt = d;
+	return t;
+}
+
+TG_INTERNAL const tyg_type *tg_type_wrap(tgModule *m, const tyg_type *inner, const tyg_dtype *d) {
+	if (d == NULL) return NULL;
+	tyg_type *t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
+	*t = *inner;
+	memset(&t->rec_fields, 0, sizeof(t->rec_fields));
+	t->dt = d;
+	return t;
+}
+
+const tyg_type *tyg_type_const(tyg_module *m, const tyg_type *t) {
+	if (m == NULL || t == NULL) { if (m) tg_set_error(m, "tyg_type_const: no type"); return NULL; }
+	return tg_type_wrap(m, t, tg_dt_const(m, tg_type_to_dtype(m, t)));
+}
+
+const tyg_type *tyg_type_volatile(tyg_module *m, const tyg_type *t) {
+	if (m == NULL || t == NULL) { if (m) tg_set_error(m, "tyg_type_volatile: no type"); return NULL; }
+	return tg_type_wrap(m, t, tg_dt_volatile(m, tg_type_to_dtype(m, t)));
+}
+
+const tyg_type *tyg_type_typedef(tyg_module *m, const char *name, const tyg_type *t, tyg_file file, int line) {
+	if (m == NULL || t == NULL) { if (m) tg_set_error(m, "tyg_type_typedef: no type"); return NULL; }
+	return tg_type_wrap(m, t, tg_dt_typedef(m, name, tg_type_to_dtype(m, t), file, line));
+}
+
+const tyg_type *tyg_type_func(tyg_module *m, const tyg_type *ret, const tyg_type *const *params, int count, int variadic) {
+	if (m == NULL) return NULL;
+	if (count < 0 || (count > 0 && params == NULL)) {
+		tg_set_error(m, "tyg_type_func: bad parameter count %d", count);
+		return NULL;
+	}
+	const tyg_dtype **pdt = NULL;
+	if (count > 0) {
+		pdt = (const tyg_dtype **)tg_arena_alloc(&m->arena, (isize)sizeof(const tyg_dtype *) * count, 16);
+		for (int i = 0; i < count; i++) {
+			if (params[i] == NULL) { tg_set_error(m, "tyg_type_func: parameter %d has no type", i); return NULL; }
+			pdt[i] = tg_type_to_dtype(m, params[i]);
+		}
+	}
+	const tyg_dtype *d = tg_dt_func(m, ret ? tg_type_to_dtype(m, ret) : NULL, pdt, count, variadic);
+	if (d == NULL) return NULL;
+	tyg_type *t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
+	t->kind = tgT_Void;
+	t->align = 1;
+	t->dt = d;
+	return t;
+}
+
+tyg_type *tyg_type_record_begin(tyg_module *m, tyg_dt_record_kind kind, const char *name, tyg_file file, int line) {
+	tyg_dtype *d = tg_dt_record(m, kind, name, file, line);
+	if (d == NULL) return NULL;
+	tyg_type *t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
+	t->kind = tgT_Record;
+	t->align = 1;
+	t->dt = d;
+	t->rec_fields.arena = &m->arena;
+	return t;
+}
+
+void tyg_type_member(tyg_module *m, tyg_type *rec, const char *name, const tyg_type *t, int64_t offset) {
+	if (m == NULL || rec == NULL || rec->kind != tgT_Record || rec->dt == NULL) {
+		if (m) tg_set_error(m, "tyg_type_member: not a record");
+		return;
+	}
+	if (t == NULL) { tg_set_error(m, "tyg_type_member: no member type"); return; }
+	tg_dt_member(m, (tyg_dtype *)rec->dt, name, tg_type_to_dtype(m, t), offset);
+	if (!tg_t_is_void(t) && offset >= 0) {
+		tyg_field f = {t, offset};
+		tg_array_add(&rec->rec_fields, f);
+	}
+}
+
+void tyg_type_bitfield(tyg_module *m, tyg_type *rec, const char *name, const tyg_type *t, int64_t bit_offset, int bit_size) {
+	if (m == NULL || rec == NULL || rec->kind != tgT_Record || rec->dt == NULL) {
+		if (m) tg_set_error(m, "tyg_type_bitfield: not a record");
+		return;
+	}
+	if (t == NULL) { tg_set_error(m, "tyg_type_bitfield: no member type"); return; }
+	tg_dt_bitfield(m, (tyg_dtype *)rec->dt, name, tg_type_to_dtype(m, t), bit_offset, bit_size);
+}
+
+void tyg_type_record_complete(tyg_module *m, tyg_type *rec, int64_t size, int64_t align) {
+	if (m == NULL || rec == NULL || rec->kind != tgT_Record || rec->dt == NULL) {
+		if (m) tg_set_error(m, "tyg_type_record_complete: not a record");
+		return;
+	}
+	tg_dt_record_complete(m, (tyg_dtype *)rec->dt, size, align);
+	if (size < 0 || !tg_is_pow2(align)) return;
+	rec->size = size;
+	rec->align = align;
+	if (rec->rec_fields.count > 0) {
+		rec->field_count = (i32)rec->rec_fields.count;
+		rec->fields = rec->rec_fields.data;
+	}
+}
+
+tyg_type *tyg_type_enum(tyg_module *m, const char *name, const tyg_type *underlying, tyg_file file, int line) {
+	if (m == NULL) return NULL;
+	if (underlying == NULL) { tg_set_error(m, "tyg_type_enum: no underlying type"); return NULL; }
+	tyg_dtype *d = tg_dt_enum(m, name, tg_type_to_dtype(m, underlying), file, line);
+	if (d == NULL) return NULL;
+	tyg_type *t = (tyg_type *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_type), 16);
+	*t = *underlying;
+	memset(&t->rec_fields, 0, sizeof(t->rec_fields));
+	t->dt = d;
+	return t;
+}
+
+void tyg_type_enumerator(tyg_module *m, tyg_type *e, const char *name, int64_t value) {
+	if (m == NULL || e == NULL || e->dt == NULL) {
+		if (m) tg_set_error(m, "tyg_type_enumerator: not an enum");
+		return;
+	}
+	tg_dt_enumerator(m, (tyg_dtype *)e->dt, name, value);
 }

@@ -15,7 +15,7 @@
  * -----
  * Scalars (integers, floats, pointers) live in virtual registers, `tyg_val`.
  * Everything else lives in memory and is reached through a `tyg_addr`.
- * Pointers are TYG_I64 values.
+ * Pointers have scalar type TYG_PTR.
  *
  * Every handle is owned by its module and lives until tyg_module_free.
  * A module is not thread safe: build it from one thread.
@@ -31,17 +31,17 @@ extern "C" {
 #endif
 
 #define TYG_VERSION_MAJOR 0
-#define TYG_VERSION_MINOR 1
+#define TYG_VERSION_MINOR 2
 
 /* -------------------------------------------------------------------------
  * Targets and modules
  * ------------------------------------------------------------------------- */
 
-typedef enum tyg_arch { TYG_ARCH_X64, TYG_ARCH_ARM64 } tyg_arch;
-typedef enum tyg_os   { TYG_OS_LINUX, TYG_OS_DARWIN, TYG_OS_WINDOWS } tyg_os;
+typedef enum tyg_arch { TYG_ARCH_X64, TYG_ARCH_ARM64, TYG_ARCH_ANY } tyg_arch;
+typedef enum tyg_os   { TYG_OS_LINUX, TYG_OS_DARWIN, TYG_OS_WINDOWS, TYG_OS_ANY } tyg_os;
 
 /* What tyg_module_write writes: an object file, or with TYG_OUTPUT_C a C99 source file for
- * the target's arch and os, to be compiled by any C compiler for that platform. */
+ * the target's arch and os (or portable C when arch/os is TYG_*_ANY). */
 typedef enum tyg_output { TYG_OUTPUT_OBJECT = 0, TYG_OUTPUT_C } tyg_output;
 
 /* The debug info format. DEFAULT is the platform's: DWARF, CodeView on Windows for the
@@ -56,13 +56,16 @@ typedef enum tyg_debug_format {
 typedef struct tyg_target {
 	tyg_arch         arch;
 	tyg_os           os;
-	int              pic;  /* position independent code: data of foreign symbols through the GOT */
+	int              pic;       /* position independent code: data of foreign symbols through the GOT */
 	tyg_debug_format debug_info;
 	tyg_output       output;
+	int              verify_ir; /* run IR verification after each pass in tyg_proc_end */
 } tyg_target;
 
 /* The target this library was compiled for. */
 tyg_target tyg_host_target(void);
+/* A portable C99 output target (TYG_ARCH_ANY, TYG_OS_ANY, TYG_OUTPUT_C). */
+tyg_target tyg_c_target(void);
 
 typedef struct tyg_module tyg_module;
 
@@ -71,18 +74,24 @@ typedef struct tyg_module tyg_module;
 tyg_module *tyg_module_new(tyg_target target, const char *source_name);
 void        tyg_module_free(tyg_module *m);
 
-/* The source language for the debug info: a DWARF DW_LANG_* code. The default
- * is TYG_LANG_C99. A language without a code of its own may use the code of the
- * language whose rules for names and values it is closest to. */
+/* The source language for the debug info: any DWARF DW_LANG_* code. The default
+ * is TYG_LANG_C99. */
 typedef enum tyg_language {
 	TYG_LANG_C89         = 0x01,
 	TYG_LANG_C           = 0x02,
 	TYG_LANG_C_PLUS_PLUS = 0x04,
 	TYG_LANG_C99         = 0x0c,
+	TYG_LANG_D           = 0x13,
+	TYG_LANG_GO          = 0x16,
 	TYG_LANG_RUST        = 0x1c,
 	TYG_LANG_C11         = 0x1d,
+	TYG_LANG_SWIFT       = 0x1e,
+	TYG_LANG_ZIG         = 0x27,
+	TYG_LANG_C17         = 0x2c,
+	TYG_LANG_ODIN        = 0x36,
+	TYG_LANG_C23         = 0x3e,
 } tyg_language;
-void tyg_module_language(tyg_module *m, tyg_language language);
+int tyg_module_language(tyg_module *m, uint16_t language);
 
 /* Writes the object file, or the C source with TYG_OUTPUT_C. Returns 0 on success.
  * In the C output, TYG_STACK_POINTER and TYG_STACK_RESTORE are not supported: the
@@ -93,15 +102,15 @@ int tyg_module_write(tyg_module *m, const char *path);
 /* The object file (or C source) in memory, valid until tyg_module_free. */
 int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size);
 
-/* Timing hooks, for a host that measures where the time goes. tinygen calls `begin` with a
- * stage's name (a string literal) when the stage starts and `end` when it stops, on the
- * thread doing the work; stages nest. The stages are the passes, register allocation and
- * lowering of tyg_proc_end, and the parts of tyg_module_emit. The hooks are for the whole
- * process: set them before any module is built. NULL, NULL (the default) turns them off. */
-void tyg_trace_hooks(void (*begin)(const char *name), void (*end)(void));
+/* Per-module timing hooks, for a host that measures where the time goes. tinygen calls `begin`
+ * with a stage's name (a string literal) when the stage starts and `end` when it stops; stages
+ * nest. NULL, NULL (the default) turns them off. */
+void tyg_module_trace(tyg_module *m, void (*begin)(void *ctx, const char *name),
+                      void (*end)(void *ctx), void *ctx);
 
-/* The last error, or NULL. Every failing call sets it. */
+/* The last error, or NULL. Every failing call sets it; tyg_error_clear resets it. */
 const char *tyg_error(tyg_module *m);
+void        tyg_error_clear(tyg_module *m);
 
 /* C output: appends `text` to the C that is printed verbatim after tinygen's prelude and
  * before everything the module declares (types, symbols, data, procedures), for example
@@ -158,7 +167,10 @@ typedef enum tyg_section {
  * names: on macOS the Mach-O writer adds the leading underscore, so "printf" refers to
  * the symbol `_printf`. */
 tyg_sym tyg_symbol(tyg_module *m, const char *name, unsigned flags);
-void    tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags);
+/* Creates a fresh, unique module-private symbol (never merges with an existing symbol).
+ * `hint` may be NULL. Strips TYG_SYM_GLOBAL. */
+tyg_sym tyg_symbol_local(tyg_module *m, const char *hint, unsigned flags);
+int     tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags);
 
 /* Defines a data symbol. `bytes` is NULL for the zero-filled sections. */
 int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section,
@@ -167,6 +179,14 @@ int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section,
  * or 4 except on macOS. */
 int tyg_data_reloc(tyg_module *m, tyg_sym sym, int64_t offset, int size,
                    tyg_sym target, int64_t addend);
+
+/* Structured data builder: appends bytes, zero padding, and pointer relocations into a
+ * data symbol without manual offset tracking or pre-allocated zero buffers. */
+int  tyg_data_begin(tyg_module *m, tyg_sym sym, tyg_section section, int64_t align);
+void tyg_data_bytes(tyg_module *m, const void *bytes, int64_t size);
+void tyg_data_zero(tyg_module *m, int64_t size);
+void tyg_data_ptr(tyg_module *m, tyg_sym target, int64_t addend);
+int  tyg_data_end(tyg_module *m);
 
 /* Named sections, aliases and common symbols work on Linux (ELF) and with C output
  * only so far; on the other targets these calls fail.
@@ -215,6 +235,7 @@ typedef enum tyg_scalar {
 	TYG_F32,
 	TYG_F64,
 	TYG_F80, /* C's long double: only for tyg_type_scalar, see "long double" below */
+	TYG_PTR, /* pointer value (64-bit on x86-64/arm64, typed char* in C output) */
 } tyg_scalar;
 
 typedef struct tyg_field {
@@ -303,6 +324,9 @@ static inline tyg_addr tyg_at_sym(tyg_sym s, int64_t off)     { tyg_addr a = {TY
 tyg_addr tyg_at_type(tyg_addr a, const tyg_type *t);
 tyg_addr tyg_at_field(tyg_addr a, const tyg_type *record, int field);
 tyg_addr tyg_at_elem(tyg_addr a, const tyg_type *array, int64_t index);
+/* Runtime array element access: computes address of element `index` of `array` and tags it
+ * with the element type for C output. */
+tyg_addr tyg_at_index(tyg_proc *p, tyg_addr a, const tyg_type *array, tyg_val index);
 
 /* Starts the definition of the function `sym`. One procedure is built at a time. */
 tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig);
@@ -314,6 +338,8 @@ int tyg_proc_end(tyg_proc *p);
  * end that finds halfway through that it cannot compile a procedure calls this
  * and then generates the procedure some other way. */
 void tyg_proc_abort(tyg_proc *p);
+/* Returns a human-readable dump of the procedure's current IR, valid until tyg_proc_end/abort. */
+const char *tyg_proc_dump(tyg_proc *p);
 
 /* Puts the procedure's code in the section called `section` instead of .text, for
  * example a name from the source. The section is made on first use with
@@ -346,9 +372,10 @@ tyg_val tyg_fconst(tyg_proc *p, tyg_scalar type, double value);
 tyg_val tyg_addr_of(tyg_proc *p, tyg_addr a);
 
 /* Memory */
-enum { TYG_MEM_VOLATILE = 1 << 0 };
-tyg_val tyg_load(tyg_proc *p, tyg_scalar type, tyg_addr a, unsigned flags);
-void    tyg_store(tyg_proc *p, tyg_scalar type, tyg_addr a, tyg_val v, unsigned flags);
+tyg_val tyg_load(tyg_proc *p, tyg_scalar type, tyg_addr a);
+tyg_val tyg_load_volatile(tyg_proc *p, tyg_scalar type, tyg_addr a);
+void    tyg_store(tyg_proc *p, tyg_addr a, tyg_val v);
+void    tyg_store_volatile(tyg_proc *p, tyg_addr a, tyg_val v);
 void    tyg_copy(tyg_proc *p, tyg_addr dst, tyg_addr src, int64_t size);
 void    tyg_move(tyg_proc *p, tyg_addr dst, tyg_addr src, int64_t size);  /* may overlap */
 void    tyg_zero(tyg_proc *p, tyg_addr dst, int64_t size);
@@ -380,10 +407,16 @@ typedef enum tyg_conv {
 	TYG_ZEXT, TYG_SEXT, TYG_TRUNC,
 	TYG_SITOF, TYG_UITOF, TYG_FTOSI, TYG_FTOUI,
 	TYG_FEXT, TYG_FTRUNC,
-	TYG_BITCAST, /* between an int and a float of the same size */
+	TYG_BITCAST,  /* between an int and a float of the same size */
+	TYG_PTRTOINT, /* TYG_PTR to an integer type */
+	TYG_INTTOPTR, /* an integer type to TYG_PTR */
 } tyg_conv;
 
 tyg_scalar tyg_val_type(tyg_proc *p, tyg_val v);
+
+tyg_val tyg_null(tyg_proc *p); /* null pointer constant (TYG_PTR) */
+tyg_val tyg_ptr_add(tyg_proc *p, tyg_val ptr, tyg_val offset); /* ptr + byte offset -> TYG_PTR */
+tyg_val tyg_ptr_diff(tyg_proc *p, tyg_val a, tyg_val b);       /* a - b -> TYG_I64 */
 
 tyg_val tyg_bin(tyg_proc *p, tyg_binop op, tyg_val a, tyg_val b);
 tyg_val tyg_un(tyg_proc *p, tyg_unop op, tyg_val a);
@@ -435,7 +468,8 @@ void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int 
 void tyg_case(tyg_proc *p, int k);
 void tyg_default(tyg_proc *p);
 void tyg_endswitch(tyg_proc *p);
-void tyg_ret(tyg_proc *p, tyg_val v);         /* 0 for a void procedure */
+void tyg_ret_void(tyg_proc *p);               /* void procedure */
+void tyg_ret(tyg_proc *p, tyg_val v);         /* scalar result (v != 0) */
 void tyg_ret_mem(tyg_proc *p, tyg_addr a);    /* an aggregate result */
 void tyg_trap(tyg_proc *p);
 void tyg_debug_trap(tyg_proc *p);
@@ -448,6 +482,9 @@ typedef struct tyg_arg {
 	tyg_val  val;  /* a scalar */
 	tyg_addr mem;  /* an aggregate, when val is 0 */
 } tyg_arg;
+
+static inline tyg_arg tyg_arg_val(tyg_val v)  { tyg_arg a = {v, {TYG_ADDR_VAL, 0, 0, 0, NULL, NULL, 0}}; return a; }
+static inline tyg_arg tyg_arg_mem(tyg_addr m) { tyg_arg a = {0, m}; return a; }
 
 typedef struct tyg_callee {
 	tyg_sym sym;   /* a direct call, or TYG_NO_SYM */
@@ -501,7 +538,7 @@ tyg_val tyg_ld_to(tyg_proc *p, tyg_conv op, tyg_scalar to, tyg_addr a);
 typedef enum tyg_rmw { TYG_RMW_XCHG, TYG_RMW_ADD, TYG_RMW_SUB, TYG_RMW_AND, TYG_RMW_OR, TYG_RMW_XOR, TYG_RMW_NAND } tyg_rmw;
 void    tyg_fence(tyg_proc *p);
 tyg_val tyg_atomic_load(tyg_proc *p, tyg_scalar type, tyg_addr a);
-void    tyg_atomic_store(tyg_proc *p, tyg_scalar type, tyg_addr a, tyg_val v);
+void    tyg_atomic_store(tyg_proc *p, tyg_addr a, tyg_val v);
 tyg_val tyg_atomic_rmw(tyg_proc *p, tyg_rmw op, tyg_addr a, tyg_val v);  /* the old value */
 /* The old value; *ok is 1 when the exchange happened. */
 tyg_val tyg_atomic_cas(tyg_proc *p, tyg_addr a, tyg_val expected, tyg_val desired, tyg_val *ok);
@@ -525,12 +562,12 @@ tyg_val tyg_intrin(tyg_proc *p, tyg_intrinsic op, tyg_val a);
 /* -------------------------------------------------------------------------
  * Debug info
  *
- * Debug types describe the source language's types to the debugger. They are
- * separate from the ABI types and may be richer.
+ * Rich types (typedefs, enums, bitfields, named structs/unions/classes,
+ * cv-qualifiers, function types) are unified with tyg_type: every tyg_type
+ * works for both ABI/C codegen and DWARF/CodeView debug info.
  * ------------------------------------------------------------------------- */
 
 typedef int32_t tyg_file;
-typedef struct tyg_dtype tyg_dtype;
 
 tyg_file tyg_debug_file(tyg_module *m, const char *path);
 
@@ -544,44 +581,44 @@ typedef enum tyg_dt_encoding {
 
 typedef enum tyg_dt_record_kind { TYG_DT_STRUCT, TYG_DT_UNION, TYG_DT_CLASS } tyg_dt_record_kind;
 
-const tyg_dtype *tyg_dt_void(tyg_module *m);
-const tyg_dtype *tyg_dt_base(tyg_module *m, const char *name, int64_t size, tyg_dt_encoding enc);
-const tyg_dtype *tyg_dt_pointer(tyg_module *m, const tyg_dtype *to);
-const tyg_dtype *tyg_dt_const(tyg_module *m, const tyg_dtype *t);
-const tyg_dtype *tyg_dt_volatile(tyg_module *m, const tyg_dtype *t);
-const tyg_dtype *tyg_dt_typedef(tyg_module *m, const char *name, const tyg_dtype *t, tyg_file file, int line);
-/* count < 0: an array of unknown size */
-const tyg_dtype *tyg_dt_array(tyg_module *m, const tyg_dtype *elem, int64_t count);
-const tyg_dtype *tyg_dt_func(tyg_module *m, const tyg_dtype *ret, const tyg_dtype *const *params, int count, int variadic);
+const tyg_type *tyg_type_void(tyg_module *m);
+const tyg_type *tyg_type_base(tyg_module *m, const char *name, int64_t size, tyg_dt_encoding enc);
+const tyg_type *tyg_type_ptr_to(tyg_module *m, const tyg_type *to);
+const tyg_type *tyg_type_const(tyg_module *m, const tyg_type *t);
+const tyg_type *tyg_type_volatile(tyg_module *m, const tyg_type *t);
+const tyg_type *tyg_type_typedef(tyg_module *m, const char *name, const tyg_type *t, tyg_file file, int line);
+const tyg_type *tyg_type_func(tyg_module *m, const tyg_type *ret, const tyg_type *const *params, int count, int variadic);
 
 /* A record is created first and completed later, so it may refer to itself.
- * One that is never completed is a declaration. name may be NULL. */
-tyg_dtype *tyg_dt_record(tyg_module *m, tyg_dt_record_kind kind, const char *name, tyg_file file, int line);
-void tyg_dt_member(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dtype *t, int64_t offset);
-void tyg_dt_bitfield(tyg_module *m, tyg_dtype *rec, const char *name, const tyg_dtype *t, int64_t bit_offset, int bit_size);
-void tyg_dt_record_complete(tyg_module *m, tyg_dtype *rec, int64_t size, int64_t align);
+ * One that is never completed is a declaration. name may be NULL.
+ * Once completed, it works for ABI calls, typed memory, C output (using its name and
+ * member names automatically), and DWARF/CodeView debug info. */
+tyg_type *tyg_type_record_begin(tyg_module *m, tyg_dt_record_kind kind, const char *name, tyg_file file, int line);
+void tyg_type_member(tyg_module *m, tyg_type *rec, const char *name, const tyg_type *t, int64_t offset);
+void tyg_type_bitfield(tyg_module *m, tyg_type *rec, const char *name, const tyg_type *t, int64_t bit_offset, int bit_size);
+void tyg_type_record_complete(tyg_module *m, tyg_type *rec, int64_t size, int64_t align);
 
-tyg_dtype *tyg_dt_enum(tyg_module *m, const char *name, const tyg_dtype *underlying, tyg_file file, int line);
-void tyg_dt_enumerator(tyg_module *m, tyg_dtype *e, const char *name, int64_t value);
+tyg_type *tyg_type_enum(tyg_module *m, const char *name, const tyg_type *underlying, tyg_file file, int line);
+void tyg_type_enumerator(tyg_module *m, tyg_type *e, const char *name, int64_t value);
 
 /* The procedure's own debug entry: its source name, position and type. */
-void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_dtype *type, tyg_file file, int line);
+void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_type *type, tyg_file file, int line);
 /* Lexical scopes nest; scope 0 is the procedure's. */
 void tyg_scope_begin(tyg_proc *p);
 void tyg_scope_end(tyg_proc *p);
 /* A variable stored at `where` (a local or a symbol) for the rest of its scope. */
-void tyg_debug_var(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_addr where, tyg_file file, int line);
+void tyg_debug_var(tyg_proc *p, const char *name, const tyg_type *t, tyg_addr where, tyg_file file, int line);
 /* A parameter, after its value is stored at `where`. For an aggregate parameter, `where` can
  * also be tyg_at_val(tyg_param(p, i), 0), including one the ABI passes by pointer to a copy.
  * In the entry block, the prologue ends for the debugger after the last of these: a
  * breakpoint on the procedure stops there, with the parameters in place. */
-void tyg_debug_param(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_addr where, tyg_file file, int line);
+void tyg_debug_param(tyg_proc *p, const char *name, const tyg_type *t, tyg_addr where, tyg_file file, int line);
 /* A variable reached through a pointer: `where`, a local, holds the variable's address,
  * for example a closure's captured variable. The debugger shows the variable itself.
  * In the entry block it counts like a parameter: the prologue ends after it. */
-void tyg_debug_var_ref(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_addr where, tyg_file file, int line);
+void tyg_debug_var_ref(tyg_proc *p, const char *name, const tyg_type *t, tyg_addr where, tyg_file file, int line);
 
-void tyg_debug_global(tyg_module *m, const char *name, const tyg_dtype *t, tyg_sym sym, tyg_file file, int line);
+int  tyg_debug_global(tyg_module *m, const char *name, const tyg_type *t, tyg_sym sym, tyg_file file, int line);
 
 #ifdef __cplusplus
 }

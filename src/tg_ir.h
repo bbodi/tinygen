@@ -13,31 +13,9 @@
 // The internal names of the public tyg_module and tyg_proc.
 typedef struct tyg_module tgModule;
 typedef struct tyg_proc   tgProc;
+typedef struct tyg_dtype  tyg_dtype;
 
-////////////////////////////////////////////////////////////////
-// Target
-//
-// The target of the module being built or written on this thread. The ABI code, the
-// lowerings and the object writers ask these instead of taking the module.
-//
-// Each public entry point that reaches those sets tg_cur_target from its module first:
-// tyg_module_new, every builder call through tg_b_ok, tyg_proc_begin and tyg_module_emit.
-// Code that only has a module, such as the type constructors in types.c, reads m->target
-// instead, since the module may not be the last one an entry point set. Two modules may be
-// used in turn on one thread; two threads never share a module.
-////////////////////////////////////////////////////////////////
-
-static TG_THREAD_LOCAL tyg_target tg_cur_target;
-
-TG_INTERNAL bool tg_is_arm64(void)   { return tg_cur_target.arch == TYG_ARCH_ARM64; }
-TG_INTERNAL bool tg_is_darwin(void)  { return tg_cur_target.os == TYG_OS_DARWIN; }
-TG_INTERNAL bool tg_is_windows(void) { return tg_cur_target.os == TYG_OS_WINDOWS; }
-TG_INTERNAL bool tg_is_win64(void)   { return tg_cur_target.os == TYG_OS_WINDOWS && tg_cur_target.arch == TYG_ARCH_X64; }
-TG_INTERNAL bool tg_is_pic(void)     { return tg_cur_target.pic != 0; }
-TG_INTERNAL bool tg_debug_info(void) { return tg_cur_target.debug_info != 0; }
-TG_INTERNAL bool tg_is_c_output(void) { return tg_cur_target.output == TYG_OUTPUT_C; }
-// on Windows, CodeView unless DWARF was asked for
-TG_INTERNAL bool tg_debug_codeview(void) { return tg_is_windows() && tg_debug_info() && tg_cur_target.debug_info != TYG_DEBUG_DWARF; }
+// Target predicates (defined after struct tyg_module below).
 
 ////////////////////////////////////////////////////////////////
 // Scalar types
@@ -318,6 +296,8 @@ enum {
 	            // unsupported on arm64 Linux (see types.c)
 };
 
+TG_ARRAY(tgFieldArray, tyg_field);
+
 struct tyg_type {
 	tgTKind         kind;
 	bool             is_signed;
@@ -330,6 +310,8 @@ struct tyg_type {
 	i32              field_count;
 	char const *     c_name;   // Record: tyg_type_name's, for the C output, NULL: tyg_r<n>
 	char const **    c_fields; // its fields' names, an entry NULL: f<i>
+	tyg_dtype const *dt;       // rich debug descriptor (NULL for shared scalars -> synthesized on demand)
+	tgFieldArray     rec_fields; // temporary builder storage for tyg_type_record_begin..complete
 };
 
 TG_INTERNAL bool tg_t_is_scalar(tyg_type const *t) {
@@ -705,6 +687,7 @@ typedef struct tgVregInfo {
 	i64  k;     // the constant, sign extended from the type's width
 	u64  umax;  // the largest value the vreg can hold, zero extended
 	bool is_k;
+	bool is_ptr; // true when the public scalar type is TYG_PTR
 	u32  kbase; // when not 0: the vreg is kbase + kadd, kadd a constant
 	u32  suma, sumb; // when not 0: the i64 vreg is suma + sumb
 	i64  kadd;
@@ -1023,9 +1006,34 @@ struct tyg_module {
 	tgStrMap           c_dtags;    // and their struct, union and enum tags
 
 	tgBytes            output;    // the object, after tg_module_emit
+	void               (*trace_begin)(void *ctx, const char *name);
+	void               (*trace_end)(void *ctx);
+	void *             trace_ctx;
+	// structured data builder (tyg_data_begin .. tyg_data_end)
+	bool               data_building;
+	bool               data_error;
+	i32                data_sym;
+	tyg_section        data_section;
+	i64                data_align;
+	tgBytes            data_bytes;
+	tgRelocArray       data_relocs;
+	u32                local_sym_seq;
 	char                error[512];
 	bool                has_error;
 };
+
+TG_INTERNAL bool tg_is_arm64(tgModule const *m)        { return m->target.arch == TYG_ARCH_ARM64; }
+TG_INTERNAL bool tg_is_darwin(tgModule const *m)       { return m->target.os == TYG_OS_DARWIN; }
+TG_INTERNAL bool tg_is_windows(tgModule const *m)      { return m->target.os == TYG_OS_WINDOWS; }
+TG_INTERNAL bool tg_is_win64(tgModule const *m)        { return m->target.os == TYG_OS_WINDOWS && m->target.arch == TYG_ARCH_X64; }
+TG_INTERNAL bool tg_is_pic(tgModule const *m)          { return m->target.pic != 0; }
+TG_INTERNAL bool tg_debug_info(tgModule const *m)      { return m->target.debug_info != 0; }
+TG_INTERNAL bool tg_is_c_output(tgModule const *m)     { return m->target.output == TYG_OUTPUT_C; }
+TG_INTERNAL bool tg_debug_codeview(tgModule const *m)  { return tg_is_windows(m) && tg_debug_info(m) && m->target.debug_info != TYG_DEBUG_DWARF; }
+TG_INTERNAL tgArena *tg_proc_arena(tgProc *p)          { return &p->m->proc_arena; }
+
+#define TG_STAGE(m, name) do { if ((m)->trace_begin != NULL) (m)->trace_begin((m)->trace_ctx, (name)); } while (0)
+#define TG_STAGE_END(m)   do { if ((m)->trace_end != NULL) (m)->trace_end((m)->trace_ctx); } while (0)
 
 // A symbol's flags for lowering, with tgSymbolFlag_Undef while it has no section. Lowering
 // adds no symbols and changes none, so it sees them as they were when it started.

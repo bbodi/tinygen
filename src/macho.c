@@ -296,7 +296,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	memset(sec_relocs, 0, sizeof(sec_relocs));
 	for (isize i = 0; i < tgMachoOut_COUNT; i++) sec_align[i] = 1;
 
-	bool arm64 = tg_is_arm64();
+	bool arm64 = tg_is_arm64(m);
 	tgMachoWriter w;
 	memset(&w, 0, sizeof(w));
 	w.m = m;
@@ -496,11 +496,11 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	// Its addresses are object addresses with a relocation against their section, as clang writes them.
 	tgMachoDwarfAddrArray dwarf_addrs;
 	memset(&dwarf_addrs, 0, sizeof(dwarf_addrs));
-	if (tg_debug_info()) {
+	if (tg_debug_info(m)) {
 		tgDwarf d;
-		TG_STAGE("tinygen: dwarf");
+		TG_STAGE(m, "tinygen: dwarf");
 		tg_dwarf_build(m, &d);
-		TG_STAGE_END();
+		TG_STAGE_END(m);
 		sec[tgMachoOut_DebugAbbrev] = d.abbrev;
 		sec[tgMachoOut_DebugInfo] = d.info;
 		sec[tgMachoOut_DebugLine] = d.line;

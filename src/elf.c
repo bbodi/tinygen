@@ -292,7 +292,7 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	tgb_bytes(&sec[tgOut_Data], m->sections[tgSection_Data].data, m->sections[tgSection_Data].count);
 	tgb_bytes(&sec[tgOut_TData], m->sections[tgSection_TData].data, m->sections[tgSection_TData].count);
 
-	bool arm64 = tg_is_arm64();
+	bool arm64 = tg_is_arm64(m);
 	u32 const r_abs64 = arm64 ? TG_R_AARCH64_ABS64  : TG_R_X86_64_64;
 	u32 const r_abs32 = arm64 ? TG_R_AARCH64_ABS32  : TG_R_X86_64_32;
 	u32 const r_pc32  = arm64 ? TG_R_AARCH64_PREL32 : TG_R_X86_64_PC32;
@@ -367,12 +367,12 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		}
 	}
 
-	bool debug = tg_debug_info();
+	bool debug = tg_debug_info(m);
 	if (debug) {
 		tgDwarf d;
-		TG_STAGE("tinygen: dwarf");
+		TG_STAGE(m, "tinygen: dwarf");
 		tg_dwarf_build(m, &d);
-		TG_STAGE_END();
+		TG_STAGE_END(m);
 		sec[tgOut_DebugAbbrev] = d.abbrev;
 		sec[tgOut_DebugInfo] = d.info;
 		sec[tgOut_DebugLine] = d.line;

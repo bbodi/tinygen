@@ -14,10 +14,19 @@ TG_INTERNAL tgType tg_scalar_of(tyg_scalar s) {
 	case TYG_I64: return tgType_I64;
 	case TYG_F32: return tgType_F32;
 	case TYG_F64: return tgType_F64;
+	case TYG_PTR: return tgType_I64;
 	case TYG_VOID:
 	case TYG_F80: break;
 	}
 	return tgType_None;
+}
+
+TG_INTERNAL void tg_mark_ptr(tgProc *p, u32 v) {
+	if (p != NULL && v != 0 && (isize)v < p->vinfo.count) p->vinfo.data[v].is_ptr = true;
+}
+
+TG_INTERNAL bool tg_is_ptr_vreg(tgProc *p, u32 v) {
+	return p != NULL && v != 0 && (isize)v < p->vinfo.count && p->vinfo.data[v].is_ptr;
 }
 
 TG_INTERNAL tyg_scalar tg_public_scalar(tgType t) {
@@ -36,8 +45,6 @@ TG_INTERNAL tyg_scalar tg_public_scalar(tgType t) {
 // builder call starts here, which also makes the procedure's arena and target current.
 TG_INTERNAL bool tg_b_ok(tgProc *p) {
 	if (p == NULL) return false;
-	tg_arena_cur = &p->m->proc_arena;
-	tg_cur_target = p->m->target;
 	return p->fail_reason == NULL;
 }
 
@@ -59,8 +66,8 @@ TG_INTERNAL tgType tg_val_check(tgProc *p, tyg_val v) {
 TG_INTERNAL bool tg_ptr_check(tgProc *p, tyg_val v) {
 	tgType t = tg_val_check(p, v);
 	if (t == tgType_None) return false;
-	if (t != tgType_I64) {
-		tg_fail(p, "a pointer value is not TYG_I64");
+	if (t != tgType_I64 || !tg_is_ptr_vreg(p, v)) {
+		tg_fail(p, "a pointer value is not TYG_PTR");
 		return false;
 	}
 	return true;
@@ -147,6 +154,29 @@ tyg_addr tyg_at_elem(tyg_addr a, const tyg_type *array, int64_t index) {
 	return a;
 }
 
+tyg_addr tyg_at_index(tyg_proc *p, tyg_addr a, const tyg_type *array, tyg_val index) {
+	if (!tg_b_ok(p)) return tyg_at_val(tg_dummy(p, tgType_I64), 0);
+	if (array == NULL || array->kind != tgT_Array) {
+		tg_fail(p, "tyg_at_index: not an array type");
+		return tyg_at_val(tg_dummy(p, tgType_I64), 0);
+	}
+	tgType it = tg_val_check(p, index);
+	if (it == tgType_None || !tg_type_is_int(it)) {
+		if (it != tgType_None) tg_fail(p, "tyg_at_index: index is not an integer");
+		return tyg_at_val(tg_dummy(p, tgType_I64), 0);
+	}
+	if (it != tgType_I64) index = tg_convop(p, tgOp_Sext, tgType_I64, it, index);
+	u32 base = tyg_addr_of(p, a);
+	i64 esz = array->elem->size;
+	u32 ptr = base;
+	if (esz != 0) {
+		u32 off = esz == 1 ? index : tg_binop(p, tgOp_Mul, tgType_I64, index, tg_iconst(p, tgType_I64, esz));
+		ptr = tg_binop(p, tgOp_Add, tgType_I64, base, off);
+		tg_mark_ptr(p, ptr);
+	}
+	return tyg_at_type(tyg_at_val(ptr, 0), array->elem);
+}
+
 TG_INTERNAL bool tg_addr_to_mem(tgProc *p, tyg_addr a, tgMem *out) {
 	tgMem m;
 	if (a.offset < INT32_MIN || a.offset > INT32_MAX) {
@@ -176,7 +206,7 @@ TG_INTERNAL bool tg_addr_to_mem(tgProc *p, tyg_addr a, tgMem *out) {
 		}
 		tg_alias_take_tls(p->m, (i32)a.base);
 		// the C names a thread local like any variable
-		if ((p->m->symbols.data[a.base].flags & tgSymbolFlag_TLS) && !tg_is_c_output()) {
+		if ((p->m->symbols.data[a.base].flags & tgSymbolFlag_TLS) && !tg_is_c_output(p->m)) {
 			m = tg_tls_mem(p, a.base);
 			m = tg_mem_offset(m, a.offset);
 		} else {
@@ -195,7 +225,7 @@ TG_INTERNAL bool tg_addr_to_mem(tgProc *p, tyg_addr a, tgMem *out) {
 		// below 256 bytes the known alignment fits, above it any type is aligned
 		if (a.align < 256) m.align = (u8)a.align;
 	}
-	if (a.type != NULL && tg_is_c_output()) m.tag = tg_c_tag(p->m, a.outer, a.type, a.path_offset);
+	if (a.type != NULL && tg_is_c_output(p->m)) m.tag = tg_c_tag(p->m, a.outer, a.type, a.path_offset);
 	*out = m;
 	return true;
 }
@@ -278,37 +308,35 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 		return NULL;
 	}
 	if (!tg_c_check_not_declared(m, sym, "tyg_proc_begin")) return NULL;
-	tg_arena_cur = &m->proc_arena;
 	tg_arena_reset(&m->proc_arena);
-	tg_cur_target = m->target;
 
-	p = tg_alloc_item(tgProc);
+	p = tg_alloc_item(&m->proc_arena, tgProc);
 	p->m = m;
 	p->sig = sig;
 	p->sym = sym;
 	p->name = m->symbols.data[sym].name;
-	p->vregs.arena = tg_arena();
-	p->vinfo.arena = tg_arena();
-	p->blocks.arena = tg_arena();
-	p->order.arena = tg_arena();
-	p->switches.arena = tg_arena();
-	p->structs.arena = tg_arena();
-	p->s_open.arena = tg_arena();
-	p->sw_values.arena = tg_arena();
-	p->sw_targets.arena = tg_arena();
-	p->sw_bodies.arena = tg_arena();
-	p->locals.arena = tg_arena();
-	p->calls.arena = tg_arena();
-	p->params_in.arena = tg_arena();
-	p->param_vals.arena = tg_arena();
-	p->debug_vars.arena = tg_arena();
-	p->debug_scope_parent.arena = tg_arena();
-	p->inline_sites.arena = tg_arena();
-	p->c_va_types.arena = tg_arena();
+	p->vregs.arena = tg_proc_arena(p);
+	p->vinfo.arena = tg_proc_arena(p);
+	p->blocks.arena = tg_proc_arena(p);
+	p->order.arena = tg_proc_arena(p);
+	p->switches.arena = tg_proc_arena(p);
+	p->structs.arena = tg_proc_arena(p);
+	p->s_open.arena = tg_proc_arena(p);
+	p->sw_values.arena = tg_proc_arena(p);
+	p->sw_targets.arena = tg_proc_arena(p);
+	p->sw_bodies.arena = tg_proc_arena(p);
+	p->locals.arena = tg_proc_arena(p);
+	p->calls.arena = tg_proc_arena(p);
+	p->params_in.arena = tg_proc_arena(p);
+	p->param_vals.arena = tg_proc_arena(p);
+	p->debug_vars.arena = tg_proc_arena(p);
+	p->debug_scope_parent.arena = tg_proc_arena(p);
+	p->inline_sites.arena = tg_proc_arena(p);
+	p->c_va_types.arena = tg_proc_arena(p);
 	tg_array_reserve(&p->vregs, 256);
 	tg_array_add(&p->vregs, tgType_None); // vreg 0 is invalid
 	{
-		tgVregInfo none = {0, ~0ull, false, 0, 0, 0, 0};
+		tgVregInfo none = {0, ~0ull, false, false, 0, 0, 0, 0};
 		tg_array_add(&p->vinfo, none);
 	}
 	tg_array_add(&p->debug_scope_parent, -1);
@@ -334,6 +362,7 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 			in.dst = tg_new_vreg(p, in.type);
 			in.imm = i;
 			tg_emit(p, in);
+			if (st == tgType_None || sig->params[i]->kind == tgT_Ptr) tg_mark_ptr(p, in.dst);
 			tg_array_add(&p->param_vals, in.dst);
 		}
 		return p;
@@ -344,10 +373,17 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 	}
 	if (p->fail_reason == NULL) {
 		tg_begin_params(p);
+		for (i = 0; i < sig->count && i < p->param_vals.count; i++) {
+			if (tg_t_scalar(sig->params[i]) == tgType_None || sig->params[i]->kind == tgT_Ptr) {
+				tg_mark_ptr(p, p->param_vals.data[i]);
+			}
+		}
 	} else {
 		for (i = 0; i < sig->count; i++) {
 			tgType st = tg_t_scalar(sig->params[i]);
-			tg_array_add(&p->param_vals, tg_dummy(p, st));
+			u32 dv = tg_dummy(p, st);
+			if (st == tgType_None || sig->params[i]->kind == tgT_Ptr) tg_mark_ptr(p, dv);
+			tg_array_add(&p->param_vals, dv);
 		}
 	}
 	return p;
@@ -356,7 +392,6 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 // Discards the procedure being built.
 TG_INTERNAL void tg_proc_discard(tgModule *m) {
 	tg_arena_reset(&m->proc_arena);
-	tg_arena_cur = NULL;
 	m->proc = NULL;
 }
 
@@ -386,9 +421,9 @@ int tyg_proc_end(tyg_proc *p) {
 		TG_CHECK_IR_AFTER(p, "the builder");
 		s->section = p->code_section != 0 ? p->code_section : tgSection_Text;
 		s->flags |= tgSymbolFlag_Func;
-		TG_STAGE("tinygen: C procedure");
+		TG_STAGE(p->m, "tinygen: C procedure");
 		bool written = tg_c_proc(p);
-		TG_STAGE_END();
+		TG_STAGE_END(p->m);
 		if (!written) {
 			s->section = tgSection_Undef;
 			s->flags = flags;
@@ -406,10 +441,10 @@ int tyg_proc_end(tyg_proc *p) {
 
 	// the procedure's arena holds the code and its records until they are appended
 	memset(&out, 0, sizeof(out));
-	out.text.arena = tg_arena();
-	out.relocs.arena = tg_arena();
-	out.lines.arena = tg_arena();
-	out.pending.arena = tg_arena();
+	out.text.arena = tg_proc_arena(p);
+	out.relocs.arena = tg_proc_arena(p);
+	out.lines.arena = tg_proc_arena(p);
+	out.pending.arena = tg_proc_arena(p);
 
 	// The passes over the IR, in order. Each walks p->order and acts only on vregs with one
 	// definition. None adds a block or a local, and none gives a vreg a second definition, so
@@ -420,58 +455,58 @@ int tyg_proc_end(tyg_proc *p) {
 	// them moves or removes a definition before that pass, and only tg_forward_mem_copies
 	// reads the uses, which the pass before it leaves alone.
 	tgVregCounts counts;
-	TG_STAGE("tinygen: count_vregs");
+	TG_STAGE(p->m, "tinygen: count_vregs");
 	tg_count_vregs(p, &counts);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	// A load of a local that one store sets to a constant becomes that constant. The store
 	// stays for tg_cleanup_proc.
-	TG_STAGE("tinygen: fold_const_locals");
+	TG_STAGE(p->m, "tinygen: fold_const_locals");
 	tg_fold_const_locals(p);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	TG_CHECK_IR_AFTER(p, "tg_fold_const_locals");
 	// A read of a memcopy's destination reads its source, and a memcopy nothing reads goes.
 	// It also rewrites p->params_in and the memory operands of call arguments.
-	TG_STAGE("tinygen: forward_mem_copies");
+	TG_STAGE(p->m, "tinygen: forward_mem_copies");
 	tg_forward_mem_copies(p, &counts);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	TG_CHECK_IR_AFTER(p, "tg_forward_mem_copies");
 	// A load that repeats one in its block becomes a Copy of the earlier value, defined in the
 	// same block, so that the next pass can drop it.
-	TG_STAGE("tinygen: reuse_loads");
+	TG_STAGE(p->m, "tinygen: reuse_loads");
 	tg_reuse_loads(p, &counts);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	TG_CHECK_IR_AFTER(p, "tg_reuse_loads");
 	// Those copies and repeated pure operations go, and their readers read the value itself.
 	// Without this pass the copies stay, which the lowerings handle.
-	TG_STAGE("tinygen: forward_copies");
+	TG_STAGE(p->m, "tinygen: forward_copies");
 	tg_forward_copies(p, &counts);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	tg_vreg_counts_free(&counts);
 	TG_CHECK_IR_AFTER(p, "tg_forward_copies");
 	// arm64: two narrow loads next to each other become one wide load. The only pass that adds
 	// vregs, three per pair, each with one definition.
-	TG_STAGE("tinygen: pair_loads");
+	TG_STAGE(p->m, "tinygen: pair_loads");
 	tg_pair_loads(p);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	TG_CHECK_IR_AFTER(p, "tg_pair_loads");
 	// Last, since it removes what the passes before leave dead: unused values and loads, and
 	// stores to locals that nothing reads or that a later store overwrites.
-	TG_STAGE("tinygen: cleanup_proc");
+	TG_STAGE(p->m, "tinygen: cleanup_proc");
 	tg_cleanup_proc(p);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	TG_CHECK_IR_AFTER(p, "tg_cleanup_proc");
 	// tg_alloc_regs sizes its facts from the final p->vregs.count
-	TG_STAGE("tinygen: lower");
-	if (tg_is_arm64()) {
+	TG_STAGE(p->m, "tinygen: lower");
+	if (tg_is_arm64(p->m)) {
 		a64_lower_proc(p, &out);
 	} else {
 		x64_lower_proc(p, &out);
 	}
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	out.section = p->code_section != 0 ? p->code_section : tgSection_Text;
-	TG_STAGE("tinygen: append");
+	TG_STAGE(p->m, "tinygen: append");
 	tg_append_lowered(m, &out);
-	TG_STAGE_END();
+	TG_STAGE_END(p->m);
 	tg_proc_discard(m);
 	return 0;
 }
@@ -505,8 +540,8 @@ tyg_local tyg_local_new(tyg_proc *p, int64_t size, int64_t align) {
 tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t, int64_t align) {
 	i32 l;
 	if (!tg_b_ok(p)) return p ? (tyg_local)tg_add_local_raw(p, 1, 1) : 0;
-	if (t == NULL || t->kind == tgT_Void || t->size <= 0 || align < 0 || (align != 0 && !tg_is_pow2(align))) {
-		tg_fail(p, "tyg_local_typed: a type with a size, and an alignment of 0 or a power of two");
+	if (t == NULL || t->kind == tgT_Void || t->size < 0 || align < 0 || (align != 0 && !tg_is_pow2(align))) {
+		tg_fail(p, "tyg_local_typed: a non-void type, and an alignment of 0 or a power of two");
 		return (tyg_local)tg_add_local_raw(p, 1, 1);
 	}
 	l = tg_add_local_raw(p, t->size, tg_max(t->align, align));
@@ -584,56 +619,107 @@ tyg_val tyg_fconst(tyg_proc *p, tyg_scalar type, double value) {
 
 tyg_val tyg_addr_of(tyg_proc *p, tyg_addr a) {
 	tgMem m;
-	if (!tg_b_ok(p)) return tg_dummy(p, tgType_I64);
-	if (!tg_addr_to_mem(p, a, &m)) return tg_dummy(p, tgType_I64);
-	return tg_lea_mem(p, m);
+	u32 v;
+	if (!tg_b_ok(p)) { v = tg_dummy(p, tgType_I64); tg_mark_ptr(p, v); return v; }
+	if (!tg_addr_to_mem(p, a, &m)) { v = tg_dummy(p, tgType_I64); tg_mark_ptr(p, v); return v; }
+	v = tg_lea_mem(p, m);
+	tg_mark_ptr(p, v);
+	return v;
 }
 
 tyg_scalar tyg_val_type(tyg_proc *p, tyg_val v) {
 	if (p == NULL || v == 0 || (isize)v >= p->vregs.count) return TYG_VOID;
+	if (p->vregs.data[v] == tgType_I64 && tg_is_ptr_vreg(p, v)) return TYG_PTR;
 	return tg_public_scalar(p->vregs.data[v]);
+}
+
+tyg_val tyg_null(tyg_proc *p) {
+	u32 v;
+	if (!tg_b_ok(p)) { v = tg_dummy(p, tgType_I64); tg_mark_ptr(p, v); return v; }
+	v = tg_iconst(p, tgType_I64, 0);
+	tg_mark_ptr(p, v);
+	return v;
+}
+
+tyg_val tyg_ptr_add(tyg_proc *p, tyg_val ptr, tyg_val offset) {
+	u32 v;
+	tgType ot;
+	if (!tg_b_ok(p)) { v = tg_dummy(p, tgType_I64); tg_mark_ptr(p, v); return v; }
+	if (!tg_ptr_check(p, ptr)) { v = tg_dummy(p, tgType_I64); tg_mark_ptr(p, v); return v; }
+	ot = tg_val_check(p, offset);
+	if (ot == tgType_None || !tg_type_is_int(ot) || tg_is_ptr_vreg(p, offset)) {
+		if (ot != tgType_None) tg_fail(p, "tyg_ptr_add: offset must be an integer");
+		v = tg_dummy(p, tgType_I64); tg_mark_ptr(p, v); return v;
+	}
+	if (ot != tgType_I64) offset = tg_convop(p, tgOp_Sext, tgType_I64, ot, offset);
+	v = tg_binop(p, tgOp_Add, tgType_I64, ptr, offset);
+	tg_mark_ptr(p, v);
+	return v;
+}
+
+tyg_val tyg_ptr_diff(tyg_proc *p, tyg_val a, tyg_val b) {
+	if (!tg_b_ok(p)) return tg_dummy(p, tgType_I64);
+	if (!tg_ptr_check(p, a) || !tg_ptr_check(p, b)) return tg_dummy(p, tgType_I64);
+	return tg_binop(p, tgOp_Sub, tgType_I64, a, b);
 }
 
 ////////////////////////////////////////////////////////////////
 // Memory
 ////////////////////////////////////////////////////////////////
 
-tyg_val tyg_load(tyg_proc *p, tyg_scalar type, tyg_addr a, unsigned flags) {
+TG_INTERNAL tyg_val tg_load_public(tyg_proc *p, tyg_scalar type, tyg_addr a, bool is_volatile) {
 	tgType t = tg_scalar_of(type);
 	tgMem m;
-	if (!tg_b_ok(p)) return tg_dummy(p, t);
+	u32 v;
+	if (!tg_b_ok(p)) { v = tg_dummy(p, t); if (type == TYG_PTR) tg_mark_ptr(p, v); return v; }
 	if (t == tgType_None) {
 		tg_fail(p, "tyg_load: void type");
 		return tg_dummy(p, t);
 	}
-	if (!tg_addr_to_mem(p, a, &m)) return tg_dummy(p, t);
-	if (flags & TYG_MEM_VOLATILE) {
+	if (!tg_addr_to_mem(p, a, &m)) { v = tg_dummy(p, t); if (type == TYG_PTR) tg_mark_ptr(p, v); return v; }
+	if (is_volatile) {
 		tgInstr i = tg_instr_t(tgOp_Load, t);
 		i.dst = tg_new_vreg(p, t);
 		i.mem = m;
 		i.flags = tgInstrFlag_Volatile;
 		tg_emit(p, i);
-		return i.dst;
+		v = i.dst;
+	} else {
+		v = tg_load(p, t, m);
 	}
-	return tg_load(p, t, m);
+	if (type == TYG_PTR) tg_mark_ptr(p, v);
+	return v;
 }
 
-void tyg_store(tyg_proc *p, tyg_scalar type, tyg_addr a, tyg_val v, unsigned flags) {
-	tgType t = tg_scalar_of(type);
+tyg_val tyg_load(tyg_proc *p, tyg_scalar type, tyg_addr a) {
+	return tg_load_public(p, type, a, false);
+}
+
+tyg_val tyg_load_volatile(tyg_proc *p, tyg_scalar type, tyg_addr a) {
+	return tg_load_public(p, type, a, true);
+}
+
+TG_INTERNAL void tg_store_public(tyg_proc *p, tyg_addr a, tyg_val v, bool is_volatile) {
+	tgType t;
 	tgMem m;
 	tgInstr i;
 	if (!tg_b_ok(p)) return;
-	if (tg_val_check(p, v) == tgType_None) return;
-	if (t == tgType_None || p->vregs.data[v] != t) {
-		tg_fail(p, "tyg_store: the value's type is not the store's");
-		return;
-	}
+	t = tg_val_check(p, v);
+	if (t == tgType_None) return;
 	if (!tg_addr_to_mem(p, a, &m)) return;
 	i = tg_instr_t(tgOp_Store, t);
 	i.a = v;
 	i.mem = m;
-	if (flags & TYG_MEM_VOLATILE) i.flags = tgInstrFlag_Volatile;
+	if (is_volatile) i.flags = tgInstrFlag_Volatile;
 	tg_emit(p, i);
+}
+
+void tyg_store(tyg_proc *p, tyg_addr a, tyg_val v) {
+	tg_store_public(p, a, v, false);
+}
+
+void tyg_store_volatile(tyg_proc *p, tyg_addr a, tyg_val v) {
+	tg_store_public(p, a, v, true);
 }
 
 void tyg_copy(tyg_proc *p, tyg_addr dst, tyg_addr src, int64_t size) {
@@ -728,6 +814,7 @@ tyg_val tyg_alloca(tyg_proc *p, tyg_val size, int64_t align) {
 	i.imm = tg_max(align, (i64)16);
 	i.dst = tg_new_vreg(p, tgType_I64);
 	tg_emit(p, i);
+	tg_mark_ptr(p, i.dst);
 	return i.dst;
 }
 
@@ -886,9 +973,41 @@ tyg_val tyg_convert(tyg_proc *p, tyg_conv op, tyg_scalar to, tyg_val a) {
 		iop = tgOp_FTrunc;
 		break;
 	case TYG_BITCAST:
-		ok = tg_type_size(src) == tg_type_size(dst);
+		ok = tg_type_size(src) == tg_type_size(dst) && !tg_is_ptr_vreg(p, a) && to != TYG_PTR;
 		iop = tgOp_Bitcast;
 		break;
+	case TYG_PTRTOINT:
+		if (!tg_is_ptr_vreg(p, a) || to == TYG_PTR || !tg_type_is_int(dst)) {
+			tg_fail(p, "tyg_convert: TYG_PTRTOINT requires a TYG_PTR operand and integer result");
+			return tg_dummy(p, dst);
+		}
+		if (dst == tgType_I64) {
+			tgInstr cp = tg_instr_t(tgOp_Copy, tgType_I64);
+			cp.dst = tg_new_vreg(p, tgType_I64);
+			cp.a = a;
+			tg_emit(p, cp);
+			return cp.dst;
+		}
+		return tg_convop(p, tgOp_Trunc, dst, tgType_I64, a);
+	case TYG_INTTOPTR:
+		if (tg_is_ptr_vreg(p, a) || !tg_type_is_int(src) || to != TYG_PTR) {
+			tg_fail(p, "tyg_convert: TYG_INTTOPTR requires an integer operand and TYG_PTR result");
+			u32 dv = tg_dummy(p, tgType_I64); tg_mark_ptr(p, dv); return dv;
+		}
+		{
+			u32 r;
+			if (src == tgType_I64) {
+				tgInstr cp = tg_instr_t(tgOp_Copy, tgType_I64);
+				cp.dst = tg_new_vreg(p, tgType_I64);
+				cp.a = a;
+				tg_emit(p, cp);
+				r = cp.dst;
+			} else {
+				r = tg_convop(p, tgOp_Zext, tgType_I64, src, a);
+			}
+			tg_mark_ptr(p, r);
+			return r;
+		}
 	}
 	if (!ok) {
 		tg_fail(p, "tyg_convert: operand types");
@@ -907,11 +1026,15 @@ tyg_val tyg_select(tyg_proc *p, tyg_val cond, tyg_val a, tyg_val b) {
 	ta = tg_val_check(p, a);
 	tb = tg_val_check(p, b);
 	if (tc == tgType_None || ta == tgType_None || tb == tgType_None) return tg_dummy(p, ta);
-	if (ta != tb) {
+	if (ta != tb || tg_is_ptr_vreg(p, a) != tg_is_ptr_vreg(p, b)) {
 		tg_fail(p, "tyg_select: operand types");
 		return tg_dummy(p, ta);
 	}
-	return tg_select(p, ta, tg_cond_bool(p, cond), a, b);
+	{
+		u32 r = tg_select(p, ta, tg_cond_bool(p, cond), a, b);
+		if (tg_is_ptr_vreg(p, a)) tg_mark_ptr(p, r);
+		return r;
+	}
 }
 
 ////////////////////////////////////////////////////////////////
@@ -927,7 +1050,7 @@ tyg_val tyg_select(tyg_proc *p, tyg_val cond, tyg_val a, tyg_val b) {
 // Whether the builder may go on with a long double operation.
 TG_INTERNAL bool tg_ld_ok(tgProc *p) {
 	if (!tg_b_ok(p)) return false;
-	if (!tg_is_c_output() && !tg_ld_supported()) {
+	if (!tg_is_c_output(p->m) && !tg_ld_supported(p->m)) {
 		tg_fail(p, "long double is not supported on this target yet");
 		return false;
 	}
@@ -935,8 +1058,8 @@ TG_INTERNAL bool tg_ld_ok(tgProc *p) {
 }
 
 // Whether long double is a double the operations load and store as such.
-TG_INTERNAL bool tg_ld_is_f64(void) {
-	return !tg_is_c_output() && (tg_is_arm64() || tg_is_win64());
+TG_INTERNAL bool tg_ld_is_f64(tgModule const *m) {
+	return !tg_is_c_output(m) && (tg_is_arm64(m) || tg_is_win64(m));
 }
 
 TG_INTERNAL u32 tg_x87(tgProc *p, tgX87Op op, tgType type, tgType dst_type, u32 a, u32 b, u32 c, i64 imm) {
@@ -967,7 +1090,7 @@ void tyg_ld_bin(tyg_proc *p, tyg_binop op, tyg_addr dst, tyg_addr a, tyg_addr b)
 		tg_fail(p, "tyg_ld_bin: invalid operation");
 		return;
 	}
-	if (tg_ld_is_f64()) {
+	if (tg_ld_is_f64(p->m)) {
 		u32 x = tg_load(p, tgType_F64, ma);
 		u32 y = tg_load(p, tgType_F64, mb);
 		tg_store(p, tgType_F64, md, tg_binop(p, fop, tgType_F64, x, y));
@@ -980,7 +1103,7 @@ void tyg_ld_neg(tyg_proc *p, tyg_addr dst, tyg_addr a) {
 	tgMem md, ma;
 	if (!tg_ld_ok(p)) return;
 	if (!tg_addr_to_mem(p, dst, &md) || !tg_addr_to_mem(p, a, &ma)) return;
-	if (tg_ld_is_f64()) {
+	if (tg_ld_is_f64(p->m)) {
 		tg_store(p, tgType_F64, md, tg_unop(p, tgOp_FNeg, tgType_F64, tg_load(p, tgType_F64, ma)));
 		return;
 	}
@@ -998,7 +1121,7 @@ tyg_val tyg_ld_cmp(tyg_proc *p, tyg_cond c, tyg_addr a, tyg_addr b) {
 	}
 	// tyg_cond and tgCond list the conditions in the same order
 	cond = (tgCond)(tgCond_EQ + (c - TYG_EQ));
-	if (tg_ld_is_f64()) {
+	if (tg_ld_is_f64(p->m)) {
 		u32 x = tg_load(p, tgType_F64, ma);
 		u32 y = tg_load(p, tgType_F64, mb);
 		return tg_cmp(p, cond, tgType_F64, x, y);
@@ -1017,7 +1140,7 @@ void tyg_ld_from(tyg_proc *p, tyg_conv op, tyg_addr dst, tyg_val a) {
 		tg_fail(p, "tyg_ld_from: operation or operand type");
 		return;
 	}
-	if (tg_ld_is_f64()) {
+	if (tg_ld_is_f64(p->m)) {
 		u32 v = a;
 		if (op == TYG_SITOF) v = tg_convop(p, tgOp_SIToF, tgType_F64, src, a);
 		else if (op == TYG_UITOF) v = tg_convop(p, tgOp_UIToF, tgType_F64, src, a);
@@ -1052,7 +1175,7 @@ tyg_val tyg_ld_to(tyg_proc *p, tyg_conv op, tyg_scalar to, tyg_addr a) {
 		tg_fail(p, "tyg_ld_to: operation or result type");
 		return tg_dummy(p, dst);
 	}
-	if (tg_ld_is_f64()) {
+	if (tg_ld_is_f64(p->m)) {
 		u32 v = tg_load(p, tgType_F64, ma);
 		if (op == TYG_FTOSI) return tg_convop(p, tgOp_FToSI, dst, tgType_F64, v);
 		if (op == TYG_FTOUI) return tg_convop(p, tgOp_FToUI, dst, tgType_F64, v);
@@ -1258,7 +1381,7 @@ void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int 
 	st.loop = 2;
 	st.at = p->curr->index;
 	st.else_ = -1;
-	tyg_block *bodies = tg_alloc_items(tyg_block, ncases + 1), *targets = tg_alloc_items(tyg_block, n + 1);
+	tyg_block *bodies = tg_alloc_items(tg_proc_arena(p), tyg_block, ncases + 1), *targets = tg_alloc_items(tg_proc_arena(p), tyg_block, n + 1);
 	for (int k = 0; k < ncases; k++) bodies[k] = tyg_block_new(p);
 	tyg_block def = tyg_block_new(p), end = tyg_block_new(p);
 	for (int i = 0; i < n; i++) targets[i] = bodies[cases[i]];
@@ -1388,6 +1511,14 @@ void tyg_branch_table(tyg_proc *p, tyg_val v, int n, const int64_t *values, cons
 	}
 }
 
+void tyg_ret_void(tyg_proc *p) {
+	tgMem none;
+	if (!tg_b_ok(p)) return;
+	memset(&none, 0, sizeof(none));
+	if (tg_curr_terminated(p)) return;
+	tg_emit_ret(p, false, 0, none);
+}
+
 void tyg_ret(tyg_proc *p, tyg_val v) {
 	tgMem none;
 	tgType rt;
@@ -1395,8 +1526,7 @@ void tyg_ret(tyg_proc *p, tyg_val v) {
 	memset(&none, 0, sizeof(none));
 	if (tg_curr_terminated(p)) return;
 	if (v == 0) {
-		// C allows a bare return in a non-void function, when the caller does not use the value
-		tg_emit_ret(p, false, 0, none);
+		tg_fail(p, "tyg_ret: invalid value (use tyg_ret_void for void procedures)");
 		return;
 	}
 	rt = p->sig->ret != NULL ? tg_t_scalar(p->sig->ret) : tgType_None;
@@ -1419,7 +1549,7 @@ void tyg_ret_mem(tyg_proc *p, tyg_addr a) {
 		tg_fail(p, "tyg_ret_mem: the procedure has no result");
 		return;
 	}
-	if (!tg_is_c_output() && p->abi->has_sret) {
+	if (!tg_is_c_output(p->m) && p->abi->has_sret) {
 		tgMem dst = tg_mem(tgMem_Reg, tg_load(p, tgType_I64, tg_mem(tgMem_Local, (u32)p->sret_local, 0)), 0);
 		tg_memcopy(p, dst, m, rt->size);
 		tg_emit_ret(p, false, 0, m);
@@ -1472,21 +1602,19 @@ tyg_val tyg_atomic_load(tyg_proc *p, tyg_scalar type, tyg_addr a) {
 	i.dst = tg_new_vreg(p, t);
 	i.mem = m;
 	tg_emit(p, i);
+	if (type == TYG_PTR) tg_mark_ptr(p, i.dst);
 	return i.dst;
 }
 
-void tyg_atomic_store(tyg_proc *p, tyg_scalar type, tyg_addr a, tyg_val v) {
-	tgType st = tg_scalar_of(type);
+void tyg_atomic_store(tyg_proc *p, tyg_addr a, tyg_val v) {
+	tgType st;
 	tgType it;
 	tgMem m;
 	tgInstr i;
 	u32 r = v;
 	if (!tg_b_ok(p)) return;
-	if (tg_val_check(p, v) == tgType_None) return;
-	if (st == tgType_None || p->vregs.data[v] != st) {
-		tg_fail(p, "tyg_atomic_store: the value's type is not the store's");
-		return;
-	}
+	st = tg_val_check(p, v);
+	if (st == tgType_None) return;
 	if (!tg_addr_to_mem(p, a, &m)) return;
 	it = tg_float_bits_type(st);
 	if (it != st) r = tg_convop(p, tgOp_Bitcast, it, st, r);
@@ -1558,6 +1686,7 @@ tyg_val tyg_atomic_cas(tyg_proc *p, tyg_addr a, tyg_val expected, tyg_val desire
 	tg_note_umax(p, i.c, 1);
 	loaded = i.dst;
 	if (it != st) loaded = tg_convop(p, tgOp_Bitcast, st, it, loaded);
+	if (tg_is_ptr_vreg(p, expected)) tg_mark_ptr(p, loaded);
 	if (ok) *ok = i.c;
 	return loaded;
 }
@@ -1592,6 +1721,7 @@ tyg_val tyg_intrin(tyg_proc *p, tyg_intrinsic op, tyg_val a) {
 		i = tg_instr_t(op == TYG_FRAME_ADDRESS ? tgOp_FrameAddress : op == TYG_RETURN_ADDRESS ? tgOp_ReturnAddress : tgOp_StackPointer, tgType_I64);
 		i.dst = tg_new_vreg(p, tgType_I64);
 		tg_emit(p, i);
+		tg_mark_ptr(p, i.dst);
 		return i.dst;
 	case TYG_CPU_RELAX:
 		tg_emit(p, tg_instr(tgOp_CpuRelax));
@@ -1619,12 +1749,12 @@ void tyg_loc(tyg_proc *p, tyg_file file, int line, int column) {
 	tg_set_debug_loc(p, file, line, column);
 }
 
-void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_dtype *type, tyg_file file, int line) {
+void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_type *type, tyg_file file, int line) {
 	if (!tg_b_ok(p)) return;
-	p->debug_name = name != NULL && name[0] != 0 ? tg_str_dup_arena(tg_str(name)) : tg_str_make("", 0);
+	p->debug_name = name != NULL && name[0] != 0 ? tg_str_dup_arena(tg_proc_arena(p), tg_str(name)) : tg_str_make("", 0);
 	p->decl_file = file;
 	p->decl_line = line;
-	p->debug_type = type;
+	p->debug_type = type ? tg_type_to_dtype(p->m, type) : NULL;
 	// the entry starts on the declaration's line, before the parameters' code that
 	// tyg_proc_begin put there
 	if (line > 0 && file > 0 && p->last_line <= 0 && p->blocks.count > 0) {
@@ -1697,11 +1827,11 @@ TG_INTERNAL void tg_add_debug_var(tgProc *p, char const *name, tyg_dtype const *
 		if (!tg_val_addr_mem(p, (u32)where.base, &m)) {
 			// in C mode an aggregate parameter is the C parameter itself, which its tgOp_Param
 			// points at; any other pointer names nothing
-			for (isize k = 0; tg_is_c_output() && where.offset == 0 && k < p->param_vals.count; k++) {
+			for (isize k = 0; tg_is_c_output(p->m) && where.offset == 0 && k < p->param_vals.count; k++) {
 				if (p->param_vals.data[k] == (u32)where.base && tg_t_scalar(p->sig->params[k]) == tgType_None) v.c_param = (i32)k + 1;
 			}
 			if (v.c_param != 0) break;
-			if (tg_is_c_output()) return;
+			if (tg_is_c_output(p->m)) return;
 			tg_fail(p, "debug variable: the address is not a local's or a symbol's");
 			return;
 		}
@@ -1717,7 +1847,7 @@ TG_INTERNAL void tg_add_debug_var(tgProc *p, char const *name, tyg_dtype const *
 	// a local's offset goes in frame_offset_fixup, which the lowering adds the local's frame
 	// offset to
 	if (v.local >= 0) v.frame_offset_fixup = v.offset;
-	v.name = tg_str_dup_arena(tg_str(name));
+	v.name = tg_str_dup_arena(tg_proc_arena(p), tg_str(name));
 	v.type = t;
 	v.is_param = is_param;
 	v.line = line;
@@ -1736,17 +1866,17 @@ TG_INTERNAL void tg_add_debug_var(tgProc *p, char const *name, tyg_dtype const *
 	}
 }
 
-void tyg_debug_var(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_addr where, tyg_file file, int line) {
+void tyg_debug_var(tyg_proc *p, const char *name, const tyg_type *t, tyg_addr where, tyg_file file, int line) {
 	if (!tg_b_ok(p)) return;
-	tg_add_debug_var(p, name, t, where, file, line, false, false);
+	tg_add_debug_var(p, name, tg_type_to_dtype(p->m, t), where, file, line, false, false);
 }
 
-void tyg_debug_param(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_addr where, tyg_file file, int line) {
+void tyg_debug_param(tyg_proc *p, const char *name, const tyg_type *t, tyg_addr where, tyg_file file, int line) {
 	if (!tg_b_ok(p)) return;
-	tg_add_debug_var(p, name, t, where, file, line, true, true);
+	tg_add_debug_var(p, name, tg_type_to_dtype(p->m, t), where, file, line, true, true);
 }
 
-void tyg_debug_var_ref(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_addr where, tyg_file file, int line) {
+void tyg_debug_var_ref(tyg_proc *p, const char *name, const tyg_type *t, tyg_addr where, tyg_file file, int line) {
 	isize n;
 	if (!tg_b_ok(p)) return;
 	if (where.kind != TYG_ADDR_LOCAL) {
@@ -1755,6 +1885,6 @@ void tyg_debug_var_ref(tyg_proc *p, const char *name, const tyg_dtype *t, tyg_ad
 	}
 	n = p->debug_vars.count;
 	// in the entry block it is set up like a parameter: the prologue ends after it
-	tg_add_debug_var(p, name, t, where, file, line, false, true);
+	tg_add_debug_var(p, name, tg_type_to_dtype(p->m, t), where, file, line, false, true);
 	if (p->debug_vars.count > n) tg_array_last(&p->debug_vars)->by_ref = true;
 }

@@ -782,7 +782,7 @@ TG_INTERNAL void tg_dwarf_scopes(tgDwarfScopes *sc, tgProcDebug const *pd, i32 l
 // So does one on Windows, where gdb has no way to find the thread's block from DWARF.
 TG_INTERNAL void tg_dwarf_symbol_location(tgModule *m, tgBytes *b, tgDwarfAddrArray *addrs, i32 sym, i64 offset) {
 	bool tls = (m->symbols.data[sym].flags & tgSymbolFlag_TLS) != 0;
-	if (tls && ((tg_is_arm64() && !tg_is_darwin()) || tg_is_windows())) {
+	if (tls && ((tg_is_arm64(m) && !tg_is_darwin(m)) || tg_is_windows(m))) {
 		tgb_uleb(b, 0);
 		return;
 	}
@@ -818,7 +818,7 @@ TG_INTERNAL void tg_dwarf_symbol_location(tgModule *m, tgBytes *b, tgDwarfAddrAr
 	r.section = tgSection_Undef;
 	tg_array_add(addrs, r);
 	tgb_u64(b, 0);
-	if (tls) tgb_u8(b, (u8)(tg_is_darwin() ? TDW_OP_form_tls_address : TDW_OP_GNU_push_tls_address));
+	if (tls) tgb_u8(b, (u8)(tg_is_darwin(m) ? TDW_OP_form_tls_address : TDW_OP_GNU_push_tls_address));
 	tgb_bytes(b, round_buf, round_count);
 }
 
@@ -1005,7 +1005,7 @@ TG_INTERNAL isize tg_dwarf_last_slash(tgString f) {
 // Builds the DWARF sections of the module. Free them with tg_dwarf_free.
 TG_INTERNAL void tg_dwarf_build(tgModule *m, tgDwarf *d) {
 	memset(d, 0, sizeof(*d));
-	u8 const frame_reg = tg_is_arm64() ? TDW_OP_reg0 + 29 : TDW_OP_reg6; // x29 or rbp
+	u8 const frame_reg = tg_is_arm64(m) ? TDW_OP_reg0 + 29 : TDW_OP_reg6; // x29 or rbp
 
 	// code outside .text: the unit lists its sections' ranges
 	bool cu_ranges = false;
@@ -1017,7 +1017,7 @@ TG_INTERNAL void tg_dwarf_build(tgModule *m, tgDwarf *d) {
 	// an object whose compile unit has an empty one out of the executable's debug map, so
 	// dsymutil and lldb never find its DWARF: there it is at least ".".
 	tgString cwd = m->comp_dir;
-	if (cwd.len == 0 && tg_is_darwin()) cwd = tg_str_lit(".");
+	if (cwd.len == 0 && tg_is_darwin(m)) cwd = tg_str_lit(".");
 
 	// .debug_line
 	{

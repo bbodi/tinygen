@@ -1,10 +1,13 @@
 // The public module calls: targets, modules, symbols, data, debug files and globals,
 // and writing the object.
 
-void tyg_trace_hooks(void (*begin)(const char *name), void (*end)(void)) {
+void tyg_module_trace(tyg_module *m, void (*begin)(void *ctx, const char *name),
+                      void (*end)(void *ctx), void *ctx) {
+	if (m == NULL) return;
 	bool both = begin != NULL && end != NULL;
-	tg_stage_begin = both ? begin : NULL;
-	tg_stage_end = both ? end : NULL;
+	m->trace_begin = both ? begin : NULL;
+	m->trace_end = both ? end : NULL;
+	m->trace_ctx = both ? ctx : NULL;
 }
 
 tyg_target tyg_host_target(void) {
@@ -31,19 +34,32 @@ tyg_target tyg_host_target(void) {
 	return t;
 }
 
+tyg_target tyg_c_target(void) {
+	tyg_target t;
+	memset(&t, 0, sizeof(t));
+	t.arch = TYG_ARCH_ANY;
+	t.os = TYG_OS_ANY;
+	t.debug_info = TYG_DEBUG_DEFAULT;
+	t.output = TYG_OUTPUT_C;
+	return t;
+}
+
 tyg_module *tyg_module_new(tyg_target target, const char *source_name) {
-	bool supported = ((target.os == TYG_OS_LINUX || target.os == TYG_OS_DARWIN) &&
-	                  (target.arch == TYG_ARCH_X64 || target.arch == TYG_ARCH_ARM64)) ||
-	                 (target.os == TYG_OS_WINDOWS && target.arch == TYG_ARCH_X64);
-	if (!supported) {
-		// Windows on arm64 has no ABI or object writer yet
-		return NULL;
-	}
 	if (target.output != TYG_OUTPUT_OBJECT && target.output != TYG_OUTPUT_C) return NULL;
+	if (target.output == TYG_OUTPUT_OBJECT) {
+		bool supported = ((target.os == TYG_OS_LINUX || target.os == TYG_OS_DARWIN) &&
+		                  (target.arch == TYG_ARCH_X64 || target.arch == TYG_ARCH_ARM64)) ||
+		                 (target.os == TYG_OS_WINDOWS && target.arch == TYG_ARCH_X64);
+		if (!supported) {
+			// Windows on arm64 and ANY targets have no native object writer
+			return NULL;
+		}
+	} else {
+		if ((unsigned)target.arch > (unsigned)TYG_ARCH_ANY || (unsigned)target.os > (unsigned)TYG_OS_ANY) return NULL;
+	}
 	tgModule *m = (tgModule *)calloc(1, sizeof(tgModule));
 	if (m == NULL) return NULL;
 	m->target = target;
-	tg_cur_target = target;
 	m->source_name = tg_module_string(m, tg_str(source_name ? source_name : ""));
 	m->comp_dir = tg_module_string(m, tg_str(""));
 	for (isize i = 0; i < tgSection_COUNT; i++) m->section_align[i] = 1;
@@ -93,22 +109,31 @@ void tyg_module_free(tyg_module *m) {
 	tg_strmap_free(&m->c_dnames);
 	tg_strmap_free(&m->c_dtags);
 	tg_array_free(&m->output);
-	if (tg_arena_cur == &m->proc_arena) tg_arena_cur = NULL;
+	tg_array_free(&m->data_bytes);
+	tg_array_free(&m->data_relocs);
 	tg_arena_free(&m->proc_arena);
 	tg_arena_free(&m->arena);
 	free(m);
 }
 
-void tyg_module_language(tyg_module *m, tyg_language language) {
-	if ((unsigned)language == 0 || (unsigned)language > 0xffff) {
-		tg_set_error(m, "tyg_module_language: bad DWARF language %u", (unsigned)language);
-		return;
+int tyg_module_language(tyg_module *m, uint16_t language) {
+	if (m == NULL) return 1;
+	if (language == 0) {
+		tg_set_error(m, "tyg_module_language: bad DWARF language 0");
+		return 1;
 	}
 	m->language = (u16)language;
+	return 0;
 }
 
 const char *tyg_error(tyg_module *m) {
 	return m && m->has_error ? m->error : NULL;
+}
+
+void tyg_error_clear(tyg_module *m) {
+	if (m == NULL) return;
+	m->has_error = false;
+	m->error[0] = 0;
 }
 
 // Gives every alias its target's place, before the object is written.
@@ -134,15 +159,14 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
 		tg_set_error(m, "tyg_module_emit: procedure %s is still being built", m->proc->name.text);
 		return 1;
 	}
-	tg_cur_target = m->target;
 	tg_array_clear(&m->output);
 	if (!tg_resolve_aliases(m)) return 1;
-	TG_STAGE(m->target.output == TYG_OUTPUT_C ? "tinygen: write C" : "tinygen: write object");
+	TG_STAGE(m, m->target.output == TYG_OUTPUT_C ? "tinygen: write C" : "tinygen: write object");
 	bool ok = m->target.output == TYG_OUTPUT_C ? tg_write_c(m, &m->output)     :
 	          m->target.os == TYG_OS_DARWIN  ? tg_write_macho(m, &m->output) :
 	          m->target.os == TYG_OS_WINDOWS ? tg_write_coff(m, &m->output)  :
 	                                           tg_write_elf(m, &m->output);
-	TG_STAGE_END();
+	TG_STAGE_END(m);
 	if (!ok) {
 		if (!m->has_error) tg_set_error(m, "writing the object failed");
 		return 1;
@@ -169,10 +193,10 @@ int tyg_module_write(tyg_module *m, const char *path) {
 		tg_set_error(m, "cannot open %s for writing", path);
 		return 1;
 	}
-	TG_STAGE("tinygen: write file");
+	TG_STAGE(m, "tinygen: write file");
 	size_t written = size ? fwrite(bytes, 1, size, f) : 0;
 	int closed = fclose(f);
-	TG_STAGE_END();
+	TG_STAGE_END(m);
 	if (written != size || closed != 0) {
 		tg_set_error(m, "cannot write %s", path);
 		return 1;
@@ -222,20 +246,38 @@ tyg_sym tyg_symbol(tyg_module *m, const char *name, unsigned flags) {
 	return sym;
 }
 
-void tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags) {
+tyg_sym tyg_symbol_local(tyg_module *m, const char *hint, unsigned flags) {
+	if (m == NULL) return TYG_NO_SYM;
+	flags &= ~(unsigned)(TYG_SYM_GLOBAL | TYG_SYM_DECLARED);
+	char buf[128];
+	const char *base = (hint != NULL && hint[0] != 0) ? hint : ".L";
+	for (;;) {
+		u32 seq = ++m->local_sym_seq;
+		int n = snprintf(buf, sizeof(buf), "%s.%u", base, seq);
+		if (n <= 0 || (usize)n >= sizeof(buf)) {
+			snprintf(buf, sizeof(buf), ".L.%u", seq);
+		}
+		if (tg_strmap_get(&m->symbol_map, tg_str(buf)) == NULL) break;
+	}
+	return tyg_symbol(m, buf, flags);
+}
+
+int tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags) {
+	if (m == NULL) return 1;
 	if (sym < 0 || sym >= m->symbols.count) {
 		tg_set_error(m, "tyg_symbol_add_flags: bad symbol %d", sym);
-		return;
+		return 1;
 	}
 	if (flags & TYG_SYM_DECLARED) {
 		tgSymbol const *s = &m->symbols.data[sym];
-		if (!tg_c_declared_name_ok(m, s->name.text)) return;
+		if (!tg_c_declared_name_ok(m, s->name.text)) return 1;
 		if (m->target.output == TYG_OUTPUT_C && (s->section != tgSection_Undef || s->alias_of != 0 || s->common_align != 0)) {
 			tg_set_error(m, "tyg_symbol_add_flags: %s is defined already", s->name.text);
-			return;
+			return 1;
 		}
 	}
 	m->symbols.data[sym].flags |= tg_sym_flags_from_public(flags);
+	return 0;
 }
 
 int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes, int64_t size, int64_t align) {
@@ -297,6 +339,92 @@ int tyg_data_reloc(tyg_module *m, tyg_sym sym, int64_t offset, int size, tyg_sym
 		return 1;
 	}
 	tg_data_reloc(m, sym, offset, size, target, addend);
+	return 0;
+}
+
+int tyg_data_begin(tyg_module *m, tyg_sym sym, tyg_section section, int64_t align) {
+	if (m == NULL) return 1;
+	if (m->data_building) {
+		tg_set_error(m, "tyg_data_begin: a data symbol is already being built");
+		return 1;
+	}
+	if (sym < 0 || sym >= m->symbols.count) {
+		tg_set_error(m, "tyg_data_begin: bad symbol %d", sym);
+		return 1;
+	}
+	if (align < 1 || !tg_is_pow2(align)) {
+		tg_set_error(m, "tyg_data_begin: bad alignment %lld", (long long)align);
+		return 1;
+	}
+	if (section != TYG_SECTION_RODATA && section != TYG_SECTION_DATA && section != TYG_SECTION_TDATA) {
+		tg_set_error(m, "tyg_data_begin: section must be initialized (RODATA, DATA, or TDATA)");
+		return 1;
+	}
+	m->data_building = true;
+	m->data_error = false;
+	m->data_sym = sym;
+	m->data_section = section;
+	m->data_align = align;
+	tg_array_clear(&m->data_bytes);
+	tg_array_clear(&m->data_relocs);
+	return 0;
+}
+
+void tyg_data_bytes(tyg_module *m, const void *bytes, int64_t size) {
+	if (m == NULL || !m->data_building || m->data_error) return;
+	if (size < 0 || (size > 0 && bytes == NULL)) {
+		tg_set_error(m, "tyg_data_bytes: bad size or NULL bytes");
+		m->data_error = true;
+		return;
+	}
+	if (size > 0) tg_array_add_elems(&m->data_bytes, (u8 const *)bytes, (isize)size);
+}
+
+void tyg_data_zero(tyg_module *m, int64_t size) {
+	if (m == NULL || !m->data_building || m->data_error) return;
+	if (size < 0) {
+		tg_set_error(m, "tyg_data_zero: negative size");
+		m->data_error = true;
+		return;
+	}
+	if (size > 0) {
+		isize old = m->data_bytes.count;
+		tg_array_resize(&m->data_bytes, old + (isize)size);
+		memset(m->data_bytes.data + old, 0, (usize)size);
+	}
+}
+
+void tyg_data_ptr(tyg_module *m, tyg_sym target, int64_t addend) {
+	if (m == NULL || !m->data_building || m->data_error) return;
+	if (target < 0 || target >= m->symbols.count) {
+		tg_set_error(m, "tyg_data_ptr: bad target symbol %d", target);
+		m->data_error = true;
+		return;
+	}
+	tgReloc r;
+	memset(&r, 0, sizeof(r));
+	r.offset = (i64)m->data_bytes.count;
+	r.sym = target;
+	r.addend = addend;
+	tg_array_add(&m->data_relocs, r);
+	tyg_data_zero(m, 8);
+}
+
+int tyg_data_end(tyg_module *m) {
+	if (m == NULL) return 1;
+	if (!m->data_building) {
+		tg_set_error(m, "tyg_data_end: no data symbol is being built");
+		return 1;
+	}
+	m->data_building = false;
+	if (m->data_error) return 1;
+	if (tyg_data(m, m->data_sym, m->data_section, m->data_bytes.data, (int64_t)m->data_bytes.count, m->data_align) != 0) {
+		return 1;
+	}
+	for (isize i = 0; i < m->data_relocs.count; i++) {
+		tgReloc const *r = &m->data_relocs.data[i];
+		if (tyg_data_reloc(m, m->data_sym, r->offset, 8, r->sym, r->addend) != 0) return 1;
+	}
 	return 0;
 }
 
@@ -385,17 +513,19 @@ tyg_file tyg_debug_file(tyg_module *m, const char *path) {
 	return tg_add_file(m, tg_str(path));
 }
 
-void tyg_debug_global(tyg_module *m, const char *name, const tyg_dtype *t, tyg_sym sym, tyg_file file, int line) {
+int tyg_debug_global(tyg_module *m, const char *name, const tyg_type *t, tyg_sym sym, tyg_file file, int line) {
+	if (m == NULL) return 1;
 	if (sym < 0 || sym >= m->symbols.count || t == NULL) {
 		tg_set_error(m, "tyg_debug_global: bad symbol or type");
-		return;
+		return 1;
 	}
 	tgGlobalDebug g;
 	memset(&g, 0, sizeof(g));
 	g.name = tg_module_string(m, tg_str(name ? name : m->symbols.data[sym].name.text));
-	g.type = t;
+	g.type = tg_type_to_dtype(m, t);
 	g.sym = sym;
 	g.file_id = file;
 	g.line = line;
 	tg_array_add(&m->global_debug, g);
+	return 0;
 }

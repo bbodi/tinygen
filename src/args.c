@@ -10,9 +10,9 @@
 // long double fails here on the targets that do not support it, before their ABI code sees it.
 TG_INTERNAL bool tg_abi_check_ld(tyg_sig const *sig, tyg_type const *const *extra, i32 extra_count, char const **reason) {
 	i32 i;
-	bool bad = tg_t_unsupported_ld(sig->ret);
-	for (i = 0; i < sig->count && !bad; i++) bad = tg_t_unsupported_ld(sig->params[i]);
-	for (i = 0; i < extra_count && !bad; i++) bad = tg_t_unsupported_ld(extra[i]);
+	bool bad = tg_t_unsupported_ld(sig->m, sig->ret);
+	for (i = 0; i < sig->count && !bad; i++) bad = tg_t_unsupported_ld(sig->m, sig->params[i]);
+	for (i = 0; i < extra_count && !bad; i++) bad = tg_t_unsupported_ld(sig->m, extra[i]);
 	if (bad) *reason = "long double is not supported on this target yet";
 	return !bad;
 }
@@ -25,8 +25,8 @@ TG_INTERNAL bool tg_abi_check_sig(tyg_sig const *sig, char const **reason) {
 // The result lives in the module's arena.
 TG_INTERNAL tgAbiFunc *tg_abi_compute(tyg_sig const *sig, char const **reason) {
 	if (!tg_abi_check_sig(sig, reason)) return NULL;
-	if (tg_is_arm64()) return a64_abi_compute(sig, NULL, 0, &sig->m->arena, reason);
-	if (tg_is_win64()) return x64_abi_compute_win64(sig, NULL, 0, &sig->m->arena, reason);
+	if (tg_is_arm64(sig->m)) return a64_abi_compute(sig, NULL, 0, &sig->m->arena, reason);
+	if (tg_is_win64(sig->m)) return x64_abi_compute_win64(sig, NULL, 0, &sig->m->arena, reason);
 	return x64_abi_compute_sysv(sig, NULL, 0, &sig->m->arena, reason);
 }
 
@@ -35,9 +35,9 @@ TG_INTERNAL tgAbiFunc *tg_abi_compute(tyg_sig const *sig, char const **reason) {
 TG_INTERNAL tgAbiFunc *tg_abi_compute_call(tyg_sig const *sig, tyg_type const *const *vararg_types, i32 vararg_count,
                                            char const **reason) {
 	if (!tg_abi_check_ld(sig, vararg_types, vararg_count, reason)) return NULL;
-	if (tg_is_arm64()) return a64_abi_compute(sig, vararg_types, vararg_count, tg_arena(), reason);
-	if (tg_is_win64()) return x64_abi_compute_win64(sig, vararg_types, vararg_count, tg_arena(), reason);
-	return x64_abi_compute_sysv(sig, vararg_types, vararg_count, tg_arena(), reason);
+	if (tg_is_arm64(sig->m)) return a64_abi_compute(sig, vararg_types, vararg_count, &sig->m->proc_arena, reason);
+	if (tg_is_win64(sig->m)) return x64_abi_compute_win64(sig, vararg_types, vararg_count, &sig->m->proc_arena, reason);
+	return x64_abi_compute_sysv(sig, vararg_types, vararg_count, &sig->m->proc_arena, reason);
 }
 
 // The sig's abi, computed on first use.
@@ -132,8 +132,8 @@ TG_INTERNAL tgMem tg_arg_mem(tgProc *p, u32 val, tgMem mem) {
 // come here. Returns the stack size of the call.
 TG_INTERNAL i32 tg_a64_varargs(tgProc *p, tgAbiFunc *abi, tgCallArgArray *call_args, tgArgValue const *args, isize arg_count, isize arg_index) {
 	i32 stack = (i32)tg_align_up(abi->stack_size, 8);
-	i32 ngrn = a64_is_apple() ? 8 : abi->gpr_count;
-	i32 nsrn = a64_is_apple() ? 8 : abi->xmm_count;
+	i32 ngrn = a64_is_apple(p->m) ? 8 : abi->gpr_count;
+	i32 nsrn = a64_is_apple(p->m) ? 8 : abi->xmm_count;
 	for (; arg_index < arg_count; arg_index++) {
 		tgArgValue const *v = &args[arg_index];
 		tgType st = tg_t_scalar(v->type);
@@ -146,7 +146,7 @@ TG_INTERNAL i32 tg_a64_varargs(tgProc *p, tgAbiFunc *abi, tgCallArgArray *call_a
 			i64 members = 0;
 			tgMem m;
 			i64 off;
-			if (!a64_is_apple()) {
+			if (!a64_is_apple(p->m)) {
 				tg_fail(p, "aggregate c vararg");
 				break;
 			}
@@ -222,8 +222,8 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 	memset(&call_args, 0, sizeof(call_args));
 	memset(&call_rets, 0, sizeof(call_rets));
 	memset(&result_mem, 0, sizeof(result_mem));
-	call_args.arena = tg_arena();
-	call_rets.arena = tg_arena();
+	call_args.arena = tg_proc_arena(p);
+	call_rets.arena = tg_proc_arena(p);
 	tg_array_reserve(&call_args, arg_count+4);
 
 	if (ret_type != NULL && ret_type->kind != tgT_Void) {
@@ -290,9 +290,9 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 
 	stack_size = abi->stack_size;
 	sse_count = -1;
-	if (abi->c_vararg && tg_is_win64()) {
+	if (abi->c_vararg && tg_is_win64(p->m)) {
 		stack_size = x64_win64_varargs(p, abi, &call_args, args, arg_index, arg_count);
-	} else if (abi->c_vararg && tg_is_arm64()) {
+	} else if (abi->c_vararg && tg_is_arm64(p->m)) {
 		stack_size = tg_a64_varargs(p, abi, &call_args, args, arg_count, arg_index);
 	} else if (abi->c_vararg) {
 		i32 gpr = abi->gpr_count;
@@ -361,8 +361,8 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 	memset(&call, 0, sizeof(call));
 	call.target_sym = direct_sym;
 	call.target_vreg = direct_sym < 0 ? target_vreg : 0;
-	tg_slice_from_array(tgCallArgSlice, &call_args, &call.args);
-	tg_slice_from_array(tgCallRetSlice, &call_rets, &call.rets);
+	tg_slice_from_array(tg_proc_arena(p), tgCallArgSlice, &call_args, &call.args);
+	tg_slice_from_array(tg_proc_arena(p), tgCallRetSlice, &call_rets, &call.rets);
 	call.stack_size = stack_size;
 	call.sse_count = sse_count;
 	call.returns_twice = (flags & TYG_SIG_RETURNS_TWICE) != 0;
@@ -392,8 +392,8 @@ TG_INTERNAL void tg_emit_ret(tgProc *p, bool has_value, u32 val, tgMem direct_re
 	tgCall c;
 	tgInstr i;
 	memset(&args, 0, sizeof(args));
-	args.arena = tg_arena();
-	if (tg_is_c_output()) {
+	args.arena = tg_proc_arena(p);
+	if (tg_is_c_output(p->m)) {
 		// C output has no abi: the value, or the memory holding it, is the one argument,
 		// which the IR checks see
 		if (has_value) {
@@ -405,7 +405,7 @@ TG_INTERNAL void tg_emit_ret(tgProc *p, bool has_value, u32 val, tgMem direct_re
 			a.mem = direct_result;
 			tg_array_add(&args, a);
 		}
-	} else if (abi->has_sret && !tg_is_arm64()) {
+	} else if (abi->has_sret && !tg_is_arm64(p->m)) {
 		// x86-64 hands the sret pointer back in rax
 		tgCallArg a;
 		memset(&a, 0, sizeof(a));
@@ -439,7 +439,7 @@ TG_INTERNAL void tg_emit_ret(tgProc *p, bool has_value, u32 val, tgMem direct_re
 	}
 	memset(&c, 0, sizeof(c));
 	c.target_sym = -1;
-	tg_slice_from_array(tgCallArgSlice, &args, &c.args);
+	tg_slice_from_array(tg_proc_arena(p), tgCallArgSlice, &args, &c.args);
 	c.sse_count = -1;
 	tg_array_add(&p->calls, c);
 	i = tg_instr(tgOp_Ret);
@@ -510,9 +510,9 @@ TG_INTERNAL void tg_a64_va_save_area(tgProc *p, tgAbiFunc *abi) {
 
 TG_INTERNAL void tg_va_save_area(tgProc *p, tgAbiFunc *abi) {
 	i32 i;
-	if (tg_is_arm64()) {
+	if (tg_is_arm64(p->m)) {
 		// macOS needs no save area: every vararg is on the stack
-		if (!tg_is_darwin()) tg_a64_va_save_area(p, abi);
+		if (!tg_is_darwin(p->m)) tg_a64_va_save_area(p, abi);
 		return;
 	}
 	p->va_save_local = tg_add_local_raw(p, TG_VA_SAVE_SIZE, 16);
@@ -607,7 +607,7 @@ TG_INTERNAL void tg_begin_params(tgProc *p) {
 		}
 	}
 
-	if ((sig->flags & TYG_SIG_VARIADIC) && tg_is_win64()) {
+	if ((sig->flags & TYG_SIG_VARIADIC) && tg_is_win64(p->m)) {
 		x64_win64_va_spill(p, abi);
 	} else if (sig->flags & TYG_SIG_VARIADIC) {
 		tg_va_save_area(p, abi);

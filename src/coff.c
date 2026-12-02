@@ -98,9 +98,9 @@ TG_INTERNAL void tg_coff_write_addend(tgCoffWriter *w, tgCoffSec in, u32 offset,
 TG_INTERNAL void tg_coff_dwarf(tgCoffWriter *w) {
 	tgModule *m = w->m;
 	tgDwarf d;
-	TG_STAGE("tinygen: dwarf");
+	TG_STAGE(m, "tinygen: dwarf");
 	tg_dwarf_build(m, &d);
-	TG_STAGE_END();
+	TG_STAGE_END(m);
 	w->sec[tgCoff_DebugAbbrev] = d.abbrev;
 	w->sec[tgCoff_DebugInfo] = d.info;
 	w->sec[tgCoff_DebugLine] = d.line;
@@ -318,9 +318,9 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	w.align[tgCoff_DebugT] = 4;
 
 	tg_coff_unwind(&w);
-	if (tg_debug_codeview()) {
+	if (tg_debug_codeview(m)) {
 		tg_codeview_emit(&w);
-	} else if (tg_debug_info()) {
+	} else if (tg_debug_info(m)) {
 		tg_coff_dwarf(&w);
 	}
 

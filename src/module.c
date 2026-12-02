@@ -263,7 +263,7 @@ TG_INTERNAL i32 tg_add_file(tgModule *m, tgString path) {
 // Appends one lowered procedure to its section, .text or a named one, after the symbols it
 // asked for.
 TG_INTERNAL void tg_append_lowered(tgModule *m, tgLowerOut *out) {
-	i32 *syms = out->pending.count > 0 ? tg_alloc_items(i32, out->pending.count) : NULL;
+	i32 *syms = out->pending.count > 0 ? tg_alloc_items(&m->proc_arena, i32, out->pending.count) : NULL;
 	// the helpers go right before the first procedure that calls them, memmove's first
 	for (i8 helper = 1; helper <= 2; helper++) {
 		for (isize i = 0; i < out->pending.count; i++) {
@@ -289,7 +289,7 @@ TG_INTERNAL void tg_append_lowered(tgModule *m, tgLowerOut *out) {
 	tgBytes *text = tg_section_bytes(m, section);
 	i64 *align = tg_section_align_ref(m, section);
 	*align = tg_max(*align, out->align);
-	if (tg_is_arm64()) {
+	if (tg_is_arm64(m)) {
 		// Align to 4 bytes first in case a named exec section has unaligned data, then pad with brk #1.
 		tgb_align(text, 4, 0);
 		while (text->count % out->align != 0) tgb_u32(text, 0xD4200020u);

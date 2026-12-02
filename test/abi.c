@@ -67,8 +67,8 @@ static tyg_proc *begin(const char *name, const tyg_type *ret, const tyg_type *co
 	return p;
 }
 
-static tyg_val ld(tyg_proc *p, tyg_scalar t, tyg_addr a) { return tyg_load(p, t, a, 0); }
-static void st(tyg_proc *p, tyg_scalar t, tyg_addr a, tyg_val v) { tyg_store(p, t, a, v, 0); }
+static tyg_val ld(tyg_proc *p, tyg_scalar t, tyg_addr a) { return tyg_load(p, t, a); }
+static void st(tyg_proc *p, tyg_scalar t, tyg_addr a, tyg_val v) { tyg_store(p, a, v); }
 static tyg_val k64(tyg_proc *p, int64_t v) { return tyg_iconst(p, TYG_I64, v); }
 static tyg_val kd(tyg_proc *p, double v) { return tyg_fconst(p, TYG_F64, v); }
 static tyg_val add(tyg_proc *p, tyg_val a, tyg_val b) { return tyg_bin(p, tyg_val_type(p, a) >= TYG_F32 ? TYG_FADD : TYG_ADD, a, b); }
@@ -404,7 +404,7 @@ static void build_call_c(void) {
 		const tyg_type *ps[3] = {TI(TYG_I8, 1), TI(TYG_I16, 0), TI(TYG_I16, 1)};
 		tyg_sig *sig = tyg_sig_new(m, T(TYG_I32), ps, 3, 0);
 		tyg_sym fs = tyg_symbol(m, "c_small_ptr", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
-		tyg_val fp = ld(p, TYG_I64, tyg_at_sym(fs, 0));
+		tyg_val fp = ld(p, TYG_PTR, tyg_at_sym(fs, 0));
 		tyg_arg args[3] = {val(tyg_iconst(p, TYG_I8, -100)), val(tyg_iconst(p, TYG_I16, 60000)), val(tyg_iconst(p, TYG_I16, -30000))};
 		r = add(p, r, tod(p, tyg_call(p, sig, tyg_indirect(fp), args, 3, NULL, NULL)));
 	}
@@ -577,7 +577,7 @@ static void build_misc(void) {
 	tyg_set_dyn(p, ap, tyg_iconst(p, TYG_I8, 0x11), n);
 	r = add(p, r, tyg_convert(p, TYG_ZEXT, TYG_I64, ld(p, TYG_I8, tyg_at_val(ap, 7))));
 	// atomics on the global
-	tyg_atomic_store(p, TYG_I64, tyg_at_sym(g, 0), k64(p, 40));
+	tyg_atomic_store(p, tyg_at_sym(g, 0), k64(p, 40));
 	r = add(p, r, tyg_atomic_rmw(p, TYG_RMW_ADD, tyg_at_sym(g, 0), k64(p, 2)));     // 40, cell 42
 	r = add(p, r, tyg_atomic_rmw(p, TYG_RMW_XCHG, tyg_at_sym(g, 0), k64(p, 7)));    // 42, cell 7
 	r = add(p, r, tyg_atomic_rmw(p, TYG_RMW_NAND, tyg_at_sym(g, 0), k64(p, 3)));    // 7, cell ~(7&3) = -4
@@ -651,8 +651,8 @@ static void build_far(void) {
 	tyg_branch(p, tyg_cmp(p, TYG_SGT, tyg_param(p, 0), k64(p, 0)), body, done);
 	tyg_block_set(p, body);
 	for (int i = 0; i < count; i++) {
-		tyg_val v = tyg_load(p, TYG_I64, tyg_at_local(acc, 0), TYG_MEM_VOLATILE);
-		tyg_store(p, TYG_I64, tyg_at_local(acc, 0), tyg_bin(p, TYG_ADD, v, k64(p, 1)), TYG_MEM_VOLATILE);
+		tyg_val v = tyg_load_volatile(p, TYG_I64, tyg_at_local(acc, 0));
+		tyg_store_volatile(p, tyg_at_local(acc, 0), tyg_bin(p, TYG_ADD, v, k64(p, 1)));
 	}
 	tyg_jump(p, done);
 	tyg_block_set(p, done);
@@ -739,7 +739,7 @@ static void build_ld_ops(void) {
 	tyg_ld_bin(p, TYG_FDIV, tyg_at_val(out, 3*ldsz), a, b);
 	tyg_ld_neg(p, tyg_at_val(out, 4*ldsz), a);
 	tyg_local t = ld_local(p);
-	tyg_debug_var(p, "t", tyg_dt_base(m, "long double", ldsz, TYG_DT_FLOAT), tyg_at_local(t, 0), file, 1);
+	tyg_debug_var(p, "t", tyg_type_base(m, "long double", ldsz, TYG_DT_FLOAT), tyg_at_local(t, 0), file, 1);
 	tyg_copy(p, tyg_at_local(t, 0), a, ldsz);
 	tyg_ld_bin(p, TYG_FMUL, tyg_at_local(t, 0), tyg_at_local(t, 0), b);
 	tyg_ld_bin(p, TYG_FSUB, tyg_at_local(t, 0), tyg_at_local(t, 0), b);
@@ -747,7 +747,7 @@ static void build_ld_ops(void) {
 	tyg_local k = ld_local(p);
 	ldk(p, tyg_at_local(k, 0), 0.5);
 	tyg_ld_bin(p, TYG_FADD, tyg_at_val(out, 6*ldsz), a, tyg_at_local(k, 0));
-	tyg_ret(p, 0);
+	tyg_ret_void(p);
 	check(tyg_proc_end(p));
 }
 
@@ -933,7 +933,7 @@ static void build_ld_global(void) {
 	tyg_sym g = tyg_symbol(m, "tg_ld_g", TYG_SYM_GLOBAL);
 	ld_bytes(1.25, b);
 	check(tyg_data(m, g, TYG_SECTION_DATA, b, ldsz, ldal));
-	tyg_debug_global(m, "tg_ld_g", tyg_dt_base(m, "long double", ldsz, TYG_DT_FLOAT), g, file, 1);
+	tyg_debug_global(m, "tg_ld_g", tyg_type_base(m, "long double", ldsz, TYG_DT_FLOAT), g, file, 1);
 	const tyg_type *ps[1] = {ldt};
 	tyg_proc *p = begin("tg_ld_g_add", ldt, ps, 1, 0, NULL);
 	tyg_ld_bin(p, TYG_FADD, tyg_at_sym(g, 0), tyg_at_sym(g, 0), tyg_at_val(tyg_param(p, 0), 0));
@@ -956,7 +956,7 @@ static void build_ld(void) {
 static void check_ld_unsupported(void) {
 	const tyg_type *ps[1] = {T(TYG_F80)};
 	tyg_proc *p = begin("tg_ld_unsupported", T(TYG_VOID), ps, 1, 0, NULL);
-	tyg_ret(p, 0);
+	tyg_ret_void(p);
 	if (tyg_proc_end(p) == 0 || strstr(tyg_error(m), "long double") == NULL) {
 		fprintf(stderr, "long double did not fail: %s\n", tyg_error(m) ? tyg_error(m) : "no error");
 		exit(1);

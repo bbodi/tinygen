@@ -37,13 +37,11 @@ typedef double    f64;
 	#else
 		#define TG_INTERNAL static
 	#endif
-	#define TG_THREAD_LOCAL __declspec(thread)
 	#define TG_NORETURN __declspec(noreturn)
 	#define TG_FORCEINLINE static __forceinline
 	#define TG_FALLTHROUGH ((void)0)
 #else
 	#define TG_INTERNAL static __attribute__((unused))
-	#define TG_THREAD_LOCAL __thread
 	#define TG_NORETURN __attribute__((noreturn))
 	#define TG_FORCEINLINE static inline __attribute__((always_inline, unused))
 	#if defined(__has_attribute)
@@ -227,30 +225,12 @@ TG_INTERNAL void tg_arena_free(tgArena *a) {
 	memset(a, 0, sizeof(*a));
 }
 
-// The arena of the procedure being built or lowered on this thread. tyg_proc_begin and every
-// builder call (tg_b_ok in build.c) point tg_arena_cur at the module's proc_arena, and
-// tg_proc_discard resets that arena and clears tg_arena_cur when the procedure ends. So an
-// allocation from tg_arena() during a procedure lives until tyg_proc_end; what must outlive
-// it goes in the module's own arena or on the heap. Outside a procedure, tg_arena() is a
-// per-thread arena that is never reset.
-static TG_THREAD_LOCAL tgArena  tg_arena_own;
-static TG_THREAD_LOCAL tgArena *tg_arena_cur;
+#define tg_alloc_item(a, T) ((T *)tg_arena_alloc((a), (isize)sizeof(T), 16))
+#define tg_alloc_items(a, T, n) ((T *)tg_arena_alloc((a), (isize)sizeof(T)*(isize)(n), 16))
 
-TG_INTERNAL tgArena *tg_arena(void) { return tg_arena_cur ? tg_arena_cur : &tg_arena_own; }
-
-// The host's timing hooks (tyg_trace_hooks), NULL unless a host listens. A stage that
-// begins must end on every path out.
-static void (*tg_stage_begin)(const char *name);
-static void (*tg_stage_end)(void);
-#define TG_STAGE(name) do { if (tg_stage_begin != NULL) tg_stage_begin(name); } while (0)
-#define TG_STAGE_END() do { if (tg_stage_end != NULL) tg_stage_end(); } while (0)
-
-#define tg_alloc_item(T) ((T *)tg_arena_alloc(tg_arena(), (isize)sizeof(T), 16))
-#define tg_alloc_items(T, n) ((T *)tg_arena_alloc(tg_arena(), (isize)sizeof(T)*(isize)(n), 16))
-
-// A copy of the string in the current arena, zero terminated.
-TG_INTERNAL tgString tg_str_dup_arena(tgString s) {
-	char *p = (char *)tg_arena_alloc(tg_arena(), s.len + 1, 1);
+// A copy of the string in the given arena, zero terminated.
+TG_INTERNAL tgString tg_str_dup_arena(tgArena *a, tgString s) {
+	char *p = (char *)tg_arena_alloc(a, s.len + 1, 1);
 	if (s.len) memcpy(p, s.text, (usize)s.len);
 	return tg_str_make(p, s.len);
 }
@@ -322,28 +302,28 @@ TG_INTERNAL void tg__array_add_elems(void **data, isize *count, isize *cap, tgAr
 #define tg_array_clear(a) ((a)->count = 0)
 #define tg_array_free(a)  do { if (!(a)->arena) free((a)->data); (a)->data = NULL; (a)->count = (a)->cap = 0; } while (0)
 
-// An array of n zeroed items in the current arena.
-#define tg_array_make(a, n) do { \
+// An array of n zeroed items in the given arena (or heap when arena is NULL).
+#define tg_array_make(ar, a, n) do { \
 	memset((a), 0, sizeof(*(a))); \
-	(a)->arena = tg_arena(); \
+	(a)->arena = (ar); \
 	tg_array_resize((a), (n)); \
 } while (0)
 
-// An array of n zeroed items in the current arena, with room for c.
-#define tg_array_make_cap(a, n, c) do { \
-	tg_array_make((a), (n)); \
+// An array of n zeroed items in the given arena, with room for c.
+#define tg_array_make_cap(ar, a, n, c) do { \
+	tg_array_make((ar), (a), (n)); \
 	tg_array_reserve((a), (c)); \
 } while (0)
 
 // A view of items owned elsewhere.
 #define TG_SLICE(Name, T) typedef struct Name { T *data; isize count; } Name
 
-// A copy of an array's items in the current arena, as a slice of type SliceT.
-#define tg_slice_from_array(SliceT, a, out) do { \
+// A copy of an array's items in the given arena, as a slice of type SliceT.
+#define tg_slice_from_array(ar, SliceT, a, out) do { \
 	(out)->count = (a)->count; \
 	(out)->data = NULL; \
 	if ((a)->count) { \
-		*(void **)&(out)->data = tg_arena_alloc(tg_arena(), (isize)sizeof(*(a)->data) * (a)->count, 16); \
+		*(void **)&(out)->data = tg_arena_alloc((ar), (isize)sizeof(*(a)->data) * (a)->count, 16); \
 		memcpy((out)->data, (a)->data, sizeof(*(a)->data) * (usize)(a)->count); \
 	} \
 } while (0)

@@ -116,7 +116,7 @@ TG_INTERNAL void x64_target_wants(void *ctx, tgProc *p, tgInstr const *in, tgNot
 
 TG_INTERNAL void x64_lower_layout(x64Lower *L) {
 	tgProc *p = L->p;
-	bool win = tg_is_win64();
+	bool win = tg_is_win64(L->p->m);
 	u32 const rbx_r12_r15 = (1u << RBX) | (1u << R12) | (1u << R13) | (1u << R14) | (1u << R15);
 	u32 const si_di = (1u << RSI) | (1u << RDI);
 	u32 const r8_r9 = (1u << R8) | (1u << R9);
@@ -146,9 +146,9 @@ TG_INTERNAL void x64_lower_layout(x64Lower *L) {
 	target.clobbers = x64_target_clobbers;
 	target.wants = x64_target_wants;
 	target.reads_first = NULL;
-	TG_STAGE("tinygen: regalloc");
+	TG_STAGE(L->p->m, "tinygen: regalloc");
 	tg_alloc_regs(p, &R, pools, &target);
-	TG_STAGE_END();
+	TG_STAGE_END(L->p->m);
 	L->uses      = R.uses;
 	L->reg       = R.reg;
 	L->is_const  = R.is_const;
@@ -163,7 +163,7 @@ TG_INTERNAL void x64_lower_layout(x64Lower *L) {
 	tg_array_free(&R.via);
 
 	// A narrow load fills its register zero extended, and a zext leaves it zero above the source.
-	tg_array_make(&L->zx, p->vregs.count);
+	tg_array_make(tg_proc_arena(L->p), &L->zx, p->vregs.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
@@ -416,16 +416,16 @@ TG_INTERNAL x64Opnd x64_mem_opnd(x64Lower *L, tgMem m, u8 scratch) {
 		return x64_m(x64_src(L, m.base, scratch, 8, tgExt_None), (i32)m.offset);
 	case tgMem_Sym: {
 		u16 flags = tg_lower_sym_flags(L->p->m, m.base);
-		if ((flags & tgSymbolFlag_TLS) && tg_is_win64()) {
+		if ((flags & tgSymbolFlag_TLS) && tg_is_win64(L->p->m)) {
 			return x64_win64_tls_opnd(L, m, scratch);
 		}
-		if ((flags & tgSymbolFlag_Undef) && tg_is_win64()) {
+		if ((flags & tgSymbolFlag_Undef) && tg_is_win64(L->p->m)) {
 			// Windows has no GOT: only a DLL's data goes through the import table, the rest is direct
 			if ((flags & tgSymbolFlag_DllImport) && !(flags & tgSymbolFlag_Func)) return x64_win64_import_opnd(L, m, scratch);
 			return x64_m_sym((i32)m.base, (i32)m.offset, tgReloc_PC32);
 		}
 		if (flags & tgSymbolFlag_TLS) {
-			TG_ASSERT_MSG(!tg_is_darwin(), "a thread local symbol is reached through tgOp_TlsAddr");
+			TG_ASSERT_MSG(!tg_is_darwin(L->p->m), "a thread local symbol is reached through tgOp_TlsAddr");
 			// initial exec: the thread pointer plus the variable's offset from the GOT
 			// mov scratch, fs:[0]
 			tg_b(a, 0x64);
@@ -439,7 +439,7 @@ TG_INTERNAL x64Opnd x64_mem_opnd(x64Lower *L, tgMem m, u8 scratch) {
 			return x64_m(scratch, (i32)m.offset);
 		}
 		// Windows has no GOT: dllexport does not make a symbol preemptible
-		bool preemptible = (flags & tgSymbolFlag_Export) && tg_is_pic() && !tg_is_win64();
+		bool preemptible = (flags & tgSymbolFlag_Export) && tg_is_pic(L->p->m) && !tg_is_win64(L->p->m);
 		if (((flags & tgSymbolFlag_Foreign) && (flags & tgSymbolFlag_Undef)) || preemptible) {
 			// mov scratch, [rip + sym@GOTPCREL]
 			x64_enc(a, X64_W, 0x8B, scratch, x64_m_sym((i32)m.base, 0, tgReloc_REX_GOTPCRELX), 0);
@@ -702,7 +702,7 @@ TG_INTERNAL i32 x64_helper(tgModule *m, bool set) {
 	m->symbols.data[sym].offset = start;
 	// ELF names it for debuggers and profilers, weak in case two objects bring one
 	m->symbols.data[sym].flags = tgSymbolFlag_Func;
-	if (!tg_is_win64()) m->symbols.data[sym].flags |= tgSymbolFlag_Global|tgSymbolFlag_Weak|tgSymbolFlag_Hidden;
+	if (!tg_is_win64(m)) m->symbols.data[sym].flags |= tgSymbolFlag_Global|tgSymbolFlag_Weak|tgSymbolFlag_Hidden;
 	*at = sym + 1;
 
 	if (!set) {
@@ -805,7 +805,7 @@ TG_INTERNAL i32 x64_helper(tgModule *m, bool set) {
 	}
 
 	// no frame, the call's cfa holds throughout; Win64 takes a function without unwind info as a leaf
-	if (!tg_is_win64()) {
+	if (!tg_is_win64(m)) {
 		// the arrays live as long as the module: on the heap
 		tgProcDebug dbg;
 		memset(&dbg, 0, sizeof(dbg));
@@ -1207,7 +1207,7 @@ TG_INTERNAL void x64_epilogue(x64Lower *L) {
 		x64_ret(a);
 		return;
 	}
-	if (tg_is_win64()) {
+	if (tg_is_win64(L->p->m)) {
 		x64_win64_epilogue(L);
 		return;
 	}
@@ -1903,7 +1903,7 @@ TG_INTERNAL void x64_lower_instr(x64Lower *L, tgInstr const *in) {
 		x64_lower_x87(L, in);
 		break;
 	case tgOp_TlsAddr: {
-		if (tg_is_darwin()) {
+		if (tg_is_darwin(L->p->m)) {
 			// mov rdi, [rip + sym@TLVP]; call [rdi], the descriptor's getter returns the address in rax
 			x64_enc(a, X64_W, 0x8B, RDI, x64_m_sym((i32)in->imm, 0, tgReloc_TLV), 0);
 			x64_call_rm(a, x64_m(RDI, 0));
@@ -1940,7 +1940,7 @@ TG_INTERNAL void x64_lower_instr(x64Lower *L, tgInstr const *in) {
 		x64_lea(a, RCX, x64_m(RSP, args_area));
 		x64_alu_r_rm(a, ALU_SUB, 8, RCX, n);
 		x64_alu_rm_imm(a, ALU_AND, 8, x64_r(RCX), -(i32)tg_max(in->imm, (i64)sp_align));
-		if (tg_is_windows()) {
+		if (tg_is_windows(L->p->m)) {
 			// Win64 commits the stack a guard page at a time: touch every page down to the new rsp, like __chkstk
 			// lea r10, [rcx-args_area]; mov r11, rsp; 1: sub r11, 4096; cmp r11, r10; jb 2f; test [r11], r11; jmp 1b; 2:
 			x64_lea(a, R10, x64_m(RCX, -args_area));
@@ -2101,7 +2101,7 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 	L.a.m = m;
 	L.a.code = &out->text;
 	L.a.relocs = &out->relocs;
-	tg_array_make_cap(&L.fixups, 0, 64);
+	tg_array_make_cap(tg_proc_arena(p), &L.fixups, 0, 64);
 
 	x64_lower_layout(&L);
 
@@ -2129,7 +2129,7 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 	tg_array_reserve(&dbg.scope_marks, 16);
 	if (p->naked) {
 		TG_ASSERT(L.saved_count == 0 && p->locals.count == 0 && p->params_in.count == 0);
-	} else if (tg_is_win64()) {
+	} else if (tg_is_win64(p->m)) {
 		x64_win64_prologue(&L, &dbg);
 	} else {
 		x64_push(a, RBP);
@@ -2174,7 +2174,7 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 			break;
 		case tgLoc_Stack:
 			if (in->type == tgType_V128) {
-				u8 scratch_xmm = tg_is_win64() ? 4 : 15; // xmm4 is volatile on Win64; xmm15 is callee-saved there
+				u8 scratch_xmm = tg_is_win64(p->m) ? 4 : 15; // xmm4 is volatile on Win64; xmm15 is callee-saved there
 				x64_movups_x_m(a, scratch_xmm, x64_m(RBP, L.incoming_base + in->stack_offset));
 				x64_movups_m_x(a, dst, scratch_xmm);
 			} else {
@@ -2207,7 +2207,7 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 	}
 	// like LLVM's prologue_end: a breakpoint on the procedure stops here, its parameters in place. That is
 	// after the prologue's moves, or with tyg_debug_param after the front end's stores, at its marker.
-	bool prologue_mark = tg_debug_info() && dbg.line > 0 && !p->naked;
+	bool prologue_mark = tg_debug_info(p->m) && dbg.line > 0 && !p->naked;
 	if (prologue_mark && p->params_ready == 0) {
 		dbg.prologue_end = (i32)(tg_pos(a) - L.proc_start);
 		tg_b(a, 0x90);
@@ -2216,7 +2216,7 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 	// cold blocks go last, so the hot path falls through
 	tgBlockPtrArray order;
 	memset(&order, 0, sizeof(order));
-	order.arena = tg_arena();
+	order.arena = tg_proc_arena(p);
 	tg_array_reserve(&order, p->order.count);
 	for (isize i = 0; i < p->order.count; i++) if (!p->order.data[i]->cold) tg_array_add(&order, p->order.data[i]);
 	for (isize i = 0; i < p->order.count; i++) if (p->order.data[i]->cold)  tg_array_add(&order, p->order.data[i]);
@@ -2243,7 +2243,7 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 			// a jump to the next block is a fallthrough, but like LLVM's a block with no other code keeps it for
 			// its line, except the first, which LLVM fills with the parameters' stores
 			if (in->op == tgOp_Jump && i+1 == b->instrs.count && (i32)in->imm == next_block &&
-			    !(tg_debug_info() && bi > 0 && tg_pos(a) == b->code_offset)) {
+			    !(tg_debug_info(p->m) && bi > 0 && tg_pos(a) == b->code_offset)) {
 				continue;
 			}
 			if (x64_skipped(&L, in)) continue;
