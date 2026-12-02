@@ -63,9 +63,10 @@ int main(int argc, char **argv) {
 		t.output = TYG_OUTPUT_C;
 		c_failed = 0;
 	} else {
-		fprintf(stderr, "usage: bench out.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows|c] [procs] [data symbols]\n");
+		fprintf(stderr, "usage: bench out.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows|c] [procs] [data symbols] [fast]\n");
 		return 2;
 	}
+	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST;
 	if (nproc < 1) nproc = 1;
 
 	double t0 = now_ms();

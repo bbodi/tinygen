@@ -253,7 +253,7 @@ TG_INTERNAL void a64_lower_layout(a64Lower *L) {
 	L->sp_moves  = R.sp_moves;
 
 	// A narrow load fills its register zero extended, a zext leaves it zero above the source, and a
-	// copy of either is too. A copy comes after its source here, as tg_reuse_loads makes them.
+	// copy of either is too. A copy placed before its source is not noted, which costs an extension.
 	tg_array_make(tg_proc_arena(L->p), &L->zx, p->vregs.count);
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];

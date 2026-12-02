@@ -79,17 +79,18 @@ enum {
 	X64_0F3A   = 1<<8,
 };
 
-// modrm [sib] [disp]. EVEX scales an 8-bit displacement by `disp8_scale` (1 unless EVEX).
+// modrm [sib] [disp], into room the caller reserved with tg_reserve_instr. EVEX scales an
+// 8-bit displacement by `disp8_scale` (1 unless EVEX).
 TG_INTERNAL void x64_enc_modrm(tgAsm *a, u8 reg, x64Opnd rm, i32 imm_size, i32 disp8_scale) {
 	u8 r = reg & 7;
 	if (!rm.is_mem) {
-		tg_b(a, (u8)(0xC0 | (r<<3) | (rm.reg & 7)));
+		tg_b_raw(a, (u8)(0xC0 | (r<<3) | (rm.reg & 7)));
 		return;
 	}
 	if (rm.reg == X64_RIP) {
-		tg_b(a, (u8)(0x00 | (r<<3) | 5));
+		tg_b_raw(a, (u8)(0x00 | (r<<3) | 5));
 		i64 at = tg_pos(a);
-		tg_u32(a, 0);
+		tg_u32_raw(a, 0);
 		TG_ASSERT(rm.sym >= 0);
 		// rip points past the immediate when there is one
 		tg_asm_reloc(a, rm.reloc, at, rm.sym, (i64)rm.disp - 4 - imm_size);
@@ -98,34 +99,36 @@ TG_INTERNAL void x64_enc_modrm(tgAsm *a, u8 reg, x64Opnd rm, i32 imm_size, i32 d
 	}
 	u8 base = rm.reg & 7;
 	i32 disp = rm.disp;
+	i32 d8 = disp8_scale == 1 ? disp : disp/disp8_scale;
 	u8 mod = 0;
 	if (disp == 0 && base != 5) {
 		mod = 0;
-	} else if (disp % disp8_scale == 0 && disp/disp8_scale >= -128 && disp/disp8_scale <= 127) {
+	} else if (d8*disp8_scale == disp && d8 >= -128 && d8 <= 127) {
 		mod = 1;
 	} else {
 		mod = 2;
 	}
 	if (base == 4) {
-		tg_b(a, (u8)((mod<<6) | (r<<3) | 4));
-		tg_b(a, 0x24);
+		tg_b_raw(a, (u8)((mod<<6) | (r<<3) | 4));
+		tg_b_raw(a, 0x24);
 	} else {
-		tg_b(a, (u8)((mod<<6) | (r<<3) | base));
+		tg_b_raw(a, (u8)((mod<<6) | (r<<3) | base));
 	}
 	if (mod == 1) {
-		tg_b(a, (u8)(i8)(disp/disp8_scale));
+		tg_b_raw(a, (u8)(i8)d8);
 	} else if (mod == 2) {
-		tg_u32(a, (u32)disp);
+		tg_u32_raw(a, (u32)disp);
 	}
 }
 
 // Encodes [prefixes] [REX] opcode modrm [sib] [disp]. `imm_size` is the number of
 // immediate bytes the caller writes afterwards, needed for rip-relative addends.
 TG_INTERNAL void x64_enc(tgAsm *a, u32 flags, u8 opcode, u8 reg, x64Opnd rm, i32 imm_size) {
-	if (flags & X64_LOCK) tg_b(a, 0xF0);
-	if (flags & X64_P66)  tg_b(a, 0x66);
-	if (flags & X64_PF2)  tg_b(a, 0xF2);
-	if (flags & X64_PF3)  tg_b(a, 0xF3);
+	tg_reserve_instr(a);
+	if (flags & X64_LOCK) tg_b_raw(a, 0xF0);
+	if (flags & X64_P66)  tg_b_raw(a, 0x66);
+	if (flags & X64_PF2)  tg_b_raw(a, 0xF2);
+	if (flags & X64_PF3)  tg_b_raw(a, 0xF3);
 
 	u8 rex = 0x40;
 	if (flags & X64_W) rex |= 0x08;
@@ -142,33 +145,34 @@ TG_INTERNAL void x64_enc(tgAsm *a, u32 flags, u8 opcode, u8 reg, x64Opnd rm, i32
 			need_rex = true;
 		}
 	}
-	if (need_rex) tg_b(a, rex);
+	if (need_rex) tg_b_raw(a, rex);
 
-	if (flags & X64_0F)   tg_b(a, 0x0F);
-	if (flags & X64_0F38) { tg_b(a, 0x0F); tg_b(a, 0x38); }
-	if (flags & X64_0F3A) { tg_b(a, 0x0F); tg_b(a, 0x3A); }
-	tg_b(a, opcode);
+	if (flags & X64_0F)   tg_b_raw(a, 0x0F);
+	if (flags & X64_0F38) { tg_b_raw(a, 0x0F); tg_b_raw(a, 0x38); }
+	if (flags & X64_0F3A) { tg_b_raw(a, 0x0F); tg_b_raw(a, 0x3A); }
+	tg_b_raw(a, opcode);
 	x64_enc_modrm(a, reg, rm, imm_size, 1);
 }
 
 // vmovups between ymm (VEX.256) or zmm (EVEX.512) and memory
 TG_INTERNAL void x64_vmovups_wide(tgAsm *a, i32 size, bool load, u8 x, x64Opnd m) {
 	TG_ASSERT(m.is_mem && x < 16);
+	tg_reserve_instr(a);
 	u8 not_r = (x & 8) ? 0 : 0x80;
 	u8 not_b = (m.reg != X64_RIP && (m.reg & 8)) ? 0 : 0x20;
 	if (size == 32) {
-		tg_b(a, 0xC4);
-		tg_b(a, (u8)(not_r | 0x40 | not_b | 0x01)); // ~R ~X ~B, map 0F
-		tg_b(a, 0x7C);                               // W0, no vvvv, L=256, no prefix
-		tg_b(a, load ? 0x10 : 0x11);
+		tg_b_raw(a, 0xC4);
+		tg_b_raw(a, (u8)(not_r | 0x40 | not_b | 0x01)); // ~R ~X ~B, map 0F
+		tg_b_raw(a, 0x7C);                               // W0, no vvvv, L=256, no prefix
+		tg_b_raw(a, load ? 0x10 : 0x11);
 		x64_enc_modrm(a, x, m, 0, 1);
 	} else {
 		TG_ASSERT(size == 64);
-		tg_b(a, 0x62);
-		tg_b(a, (u8)(not_r | 0x40 | not_b | 0x10 | 0x01)); // ~R ~X ~B ~R', map 0F
-		tg_b(a, 0x7C);                                      // W0, no vvvv, no prefix
-		tg_b(a, 0x48);                                      // L'L=512, ~V'
-		tg_b(a, load ? 0x10 : 0x11);
+		tg_b_raw(a, 0x62);
+		tg_b_raw(a, (u8)(not_r | 0x40 | not_b | 0x10 | 0x01)); // ~R ~X ~B ~R', map 0F
+		tg_b_raw(a, 0x7C);                                      // W0, no vvvv, no prefix
+		tg_b_raw(a, 0x48);                                      // L'L=512, ~V'
+		tg_b_raw(a, load ? 0x10 : 0x11);
 		x64_enc_modrm(a, x, m, 0, 64);
 	}
 }
@@ -399,10 +403,11 @@ TG_INTERNAL void x64_movups_m_x(tgAsm *a, x64Opnd m, u8 xmm) {
 TG_INTERNAL void x64_vfmadd213_s(tgAsm *a, i32 size, u8 xmm, u8 xmm_v, x64Opnd rm) {
 	u8 not_r = (xmm & 8) ? 0 : 0x80;
 	u8 not_b = (rm.reg != X64_RIP && (rm.reg & 8)) ? 0 : 0x20;
-	tg_b(a, 0xC4);
-	tg_b(a, (u8)(not_r | 0x40 | not_b | 0x02));                       // ~R ~X ~B, map 0F38
-	tg_b(a, (u8)((size == 8 ? 0x80 : 0) | ((~xmm_v & 15) << 3) | 0x01)); // W, ~vvvv, LIG, 66
-	tg_b(a, 0xA9);
+	tg_reserve_instr(a);
+	tg_b_raw(a, 0xC4);
+	tg_b_raw(a, (u8)(not_r | 0x40 | not_b | 0x02));                       // ~R ~X ~B, map 0F38
+	tg_b_raw(a, (u8)((size == 8 ? 0x80 : 0) | ((~xmm_v & 15) << 3) | 0x01)); // W, ~vvvv, LIG, 66
+	tg_b_raw(a, 0xA9);
 	x64_enc_modrm(a, xmm, rm, 0, 1);
 }
 // movd/movq xmm, r/m32/64

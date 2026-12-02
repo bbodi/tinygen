@@ -498,8 +498,19 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	}
 
 	// layout: header, section headers, section data with relocations, symbols, strings
-	tg_array_reserve(out, 1024 + w.sec[tgCoff_Text].count*2);
 	isize header_size = 20 + 40*section_count;
+	{
+		// the whole size: sections with their padding and relocations, symbols, strings
+		isize total = header_size + 4 + (isize)sym_count*18 + 4;
+		for (isize i = 0; i < tgCoff_COUNT; i++) {
+			if (number[i] != 0) total += w.sec[i].count + 16 + (out_relocs[i].count + 1)*10 + 2;
+		}
+		for (isize k = 0; k < syms.count; k++) {
+			if (syms.data[k].name.len > 8) total += syms.data[k].name.len + 1;
+		}
+		for (isize i = 0; i < tgCoff_COUNT; i++) total += (isize)strlen(names[i]) + 1;
+		tg_array_reserve(out, total);
+	}
 	tg_array_resize(out, header_size);
 
 	isize sh_at = 20;

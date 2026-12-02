@@ -309,6 +309,21 @@ TG_INTERNAL void tg__array_add_elems(void **data, isize *count, isize *cap, tgAr
 	tg_array_resize((a), (n)); \
 } while (0)
 
+// An array of n items the caller fills, in the given arena (or heap when arena is NULL).
+#define tg_array_make_uninit(ar, a, n) do { \
+	isize tg__un = (n); \
+	memset((a), 0, sizeof(*(a))); \
+	(a)->arena = (ar); \
+	tg_array_reserve((a), tg__un); \
+	(a)->count = tg__un; \
+} while (0)
+
+// tg_array_make_uninit with every byte 0xff: -1 in each item of a signed integer array.
+#define tg_array_make_ones(ar, a, n) do { \
+	tg_array_make_uninit((ar), (a), (n)); \
+	if ((a)->count > 0) memset((a)->data, 0xff, sizeof(*(a)->data) * (usize)(a)->count); \
+} while (0)
+
 // An array of n zeroed items in the given arena, with room for c.
 #define tg_array_make_cap(ar, a, n, c) do { \
 	tg_array_make((ar), (a), (n)); \

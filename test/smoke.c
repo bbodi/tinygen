@@ -199,6 +199,9 @@ static void build_greet(void) {
 	const tyg_type *pparams[1] = {tyg_type_ptr(m)};
 	tyg_sig *printf_sig = tyg_sig_new(m, i32t(), pparams, 1, TYG_SIG_VARIADIC);
 	tyg_sym printf_sym = tyg_symbol(m, "printf", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+	// declared but never used: run.sh checks that no object names them
+	tyg_symbol(m, "tg_unused_extern_fn", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+	tyg_symbol(m, "tg_unused_extern_data", TYG_SYM_GLOBAL);
 
 	const tyg_type *params[1] = {i32t()};
 	tyg_sig *sig = tyg_sig_new(m, i32t(), params, 1, 0);
@@ -900,9 +903,10 @@ int main(int argc, char **argv) {
 		t.debug_info = TYG_DEBUG_DWARF;
 		windows = 1;
 	} else {
-		fprintf(stderr, "usage: smoke out.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows|windows-dwarf|c]\n");
+		fprintf(stderr, "usage: smoke out.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows|windows-dwarf|c] [fast]\n");
 		return 2;
 	}
+	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST; // run.sh: the host's object once more
 	is_elf = t.os == TYG_OS_LINUX;
 	check_data_only(t);
 	m = tyg_module_new(t, "smoke.tg");

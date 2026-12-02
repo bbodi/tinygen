@@ -53,6 +53,11 @@ typedef enum tyg_debug_format {
 	TYG_DEBUG_DWARF   = 2,
 } tyg_debug_format;
 
+/* How hard tyg_proc_end works on the code. FAST compiles quicker into larger, slower code: it
+ * skips IR passes and keeps only the values that live in one block in registers. The C output
+ * ignores it. */
+typedef enum tyg_opt { TYG_OPT_DEFAULT = 0, TYG_OPT_FAST } tyg_opt;
+
 typedef struct tyg_target {
 	tyg_arch         arch;
 	tyg_os           os;
@@ -60,6 +65,7 @@ typedef struct tyg_target {
 	tyg_debug_format debug_info;
 	tyg_output       output;
 	int              verify_ir; /* run IR verification after each pass in tyg_proc_end */
+	tyg_opt          opt;
 } tyg_target;
 
 /* The target this library was compiled for. */

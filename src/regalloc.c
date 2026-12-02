@@ -8,6 +8,9 @@
 // call) happens in it, a callee saved one otherwise; a parameter stays in the register it
 // arrives in or moves to a callee saved one. A constant with one definition gets no register,
 // the lowering materializes it at each use.
+//
+// In fast mode (tg_opt_fast) only the vregs that live in one block get registers, with no
+// liveness analysis; the other vregs and every local live in the frame.
 
 ////////////////////////////////////////////////////////////////
 // The result
@@ -78,7 +81,7 @@ TG_INTERNAL void tg_reg_alloc_free(tgRegAlloc *R) {
 	tg_array_free(&R->facts);
 }
 
-// What the target tells tg_alloc_regs:
+// What the target tells tg_alloc_regs, asked only about the ops tg__alloc_target_op lists:
 //   clobbers(ctx, in):              whether `in` calls something or writes caller saved registers
 //   wants(ctx, p, in, note, nctx):  note(nctx, vreg, reg) for each argument `in` reads in a fixed register
 //   reads_first(ctx, in):           whether `in` reads all its operands before it writes its
@@ -114,6 +117,7 @@ typedef struct tgAllocCtx {
 	tgProc *           p;
 	tgRegAlloc *       R;
 	tgRegPools         pools;
+	bool               fast;       // tg_opt_fast: only the vregs that live in one block get registers
 	tgVregFacts *      fx;
 	tgI32Array         clobbers;   // prefix counts of target.clobbers
 	tgBoolArray        local_fp;
@@ -152,6 +156,32 @@ TG_INTERNAL void tg__alloc_note_want(void *ctx, u32 v, i32 r) {
 	if (v == 0) return;
 	fx[v].want = fx[v].want == TG_NOREG || fx[v].want == r ? (i8)r : (i8)-2;
 }
+
+// The ops whose registers a target may clobber or want.
+TG_INTERNAL bool tg__alloc_target_op(tgOp op) {
+	switch (op) {
+	case tgOp_Call:
+	case tgOp_Ret:
+	case tgOp_Syscall:
+	case tgOp_TlsAddr:
+	case tgOp_MemCopy:
+	case tgOp_MemMove:
+	case tgOp_MemZero:
+	case tgOp_MemCopyDyn:
+	case tgOp_MemMoveDyn:
+	case tgOp_MemSetDyn:
+		return true;
+	default:
+		return false;
+	}
+}
+
+#ifdef TG_CHECK_IR
+TG_INTERNAL void tg__alloc_no_want(void *ctx, u32 v, i32 r) {
+	(void)ctx; (void)r;
+	TG_ASSERT_MSG(v == 0, "a target wants a register for an op tg__alloc_target_op does not list");
+}
+#endif
 
 TG_FORCEINLINE void tg__alloc_scan(void *ctx, u32 v, bool is_def) {
 	tgAllocCtx *X = (tgAllocCtx *)ctx;
@@ -434,64 +464,61 @@ typedef struct tgAllocFlow {
 	isize      sn;
 } tgAllocFlow;
 
-// The facts and results start empty, and the promotable scalar locals are ranked.
+// The facts and results start empty, and the promotable scalar locals are ranked (none in fast
+// mode).
 TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	tgProc *p = X->p;
 	tgRegAlloc *R = X->R;
 	isize vreg_count = p->vregs.count;
 	// Promotable scalar locals get live intervals like the vregs, a parameter's starting in the
 	// register it arrives in
-	tg_array_make(tg_proc_arena(p), &R->local_reg, p->locals.count);
-	for (isize i = 0; i < p->locals.count; i++) R->local_reg.data[i] = TG_NOREG;
-	tg_block_loop_depths(p, &X->loop_depth);
-	tg_rank_promotable_locals(p, &X->loop_depth, 16, 1, 0, &X->ranked, &X->local_fp, true, true);
-	tg_array_make(tg_proc_arena(p), &X->arrive, p->locals.count); // a parameter's register
-	for (isize i = 0; i < p->locals.count; i++) X->arrive.data[i] = TG_NOREG;
-	tg_array_make(tg_proc_arena(p), &X->is_param, p->locals.count);
-	X->arrive_v = 0; // the float registers parameters arrive in
-	for (isize i = 0; i < p->params_in.count; i++) {
-		tgParamIn const *in = &p->params_in.data[i];
-		if (in->loc == tgLoc_Xmm) X->arrive_v |= 1u << in->reg;
-		if (in->dst.kind != tgMem_Local) continue;
-		X->is_param.data[in->dst.base] = true;
-		if (in->loc == tgLoc_Gpr || in->loc == tgLoc_Xmm) X->arrive.data[in->dst.base] = (i8)in->reg;
+	tg_array_make_ones(tg_proc_arena(p), &R->local_reg, p->locals.count);
+	if (!X->fast) {
+		tg_block_loop_depths(p, &X->loop_depth);
+		tg_rank_promotable_locals(p, &X->loop_depth, 16, 1, 0, &X->ranked, &X->local_fp, true, true);
+		tg_array_make_ones(tg_proc_arena(p), &X->arrive, p->locals.count); // a parameter's register
+		tg_array_make(tg_proc_arena(p), &X->is_param, p->locals.count);
+		X->arrive_v = 0; // the float registers parameters arrive in
+		for (isize i = 0; i < p->params_in.count; i++) {
+			tgParamIn const *in = &p->params_in.data[i];
+			if (in->loc == tgLoc_Xmm) X->arrive_v |= 1u << in->reg;
+			if (in->dst.kind != tgMem_Local) continue;
+			X->is_param.data[in->dst.base] = true;
+			if (in->loc == tgLoc_Gpr || in->loc == tgLoc_Xmm) X->arrive.data[in->dst.base] = (i8)in->reg;
+		}
 	}
 
 	// one struct per vreg: the passes over the instructions touch all of it at once
-	tg_array_make(tg_proc_arena(p), &R->facts, vreg_count);
+	tg_array_make_uninit(tg_proc_arena(p), &R->facts, vreg_count);
 	tgVregFacts *fx = R->facts.data;
 	X->fx = fx;
 	tg_array_make_cap(tg_proc_arena(p), &X->clobbers, 0, 256); // prefix counts of target.clobbers
-	for (isize i = 0; i < vreg_count; i++) {
-		tgVregFacts *x = &fx[i];
-		x->block = -1;
-		x->def_pos = -1;
-		x->first_use = -1;
-		x->last_use = -1;
-		x->def_block = -1;
-		x->want = TG_NOREG;
-	}
+	tgVregFacts none;
+	memset(&none, 0, sizeof(none));
+	none.block = -1;
+	none.def_pos = -1;
+	none.first_use = -1;
+	none.last_use = -1;
+	none.def_block = -1;
+	none.want = TG_NOREG;
+	for (isize i = 0; i < vreg_count; i++) fx[i] = none;
 
 	tg_array_make(tg_proc_arena(p), &R->uses, vreg_count);
-	tg_array_make(tg_proc_arena(p), &R->reg, vreg_count);
+	tg_array_make_ones(tg_proc_arena(p), &R->reg, vreg_count);
 	tg_array_make(tg_proc_arena(p), &R->is_const, vreg_count);
 	tg_array_make(tg_proc_arena(p), &R->cval, vreg_count);
 	tg_array_make(tg_proc_arena(p), &R->in_block, vreg_count);
 	tg_array_make(tg_proc_arena(p), &R->clean, vreg_count);
-	tg_array_make(tg_proc_arena(p), &R->via, vreg_count);
+	tg_array_make_ones(tg_proc_arena(p), &R->via, vreg_count);
 	tg_array_make(tg_proc_arena(p), &R->remat, vreg_count);
 	tg_array_make(tg_proc_arena(p), &R->rmem, vreg_count);
-	for (isize i = 0; i < vreg_count; i++) {
-		R->reg.data[i] = TG_NOREG;
-		R->via.data[i] = -1;
-	}
 }
 
 // The spill cost of an item: its references, each 8 times more for each loop around it.
 TG_INTERNAL void tg__alloc_block_weights(tgAllocCtx *X) {
 	tgProc *p = X->p;
 	tg_array_make(tg_proc_arena(p), &X->bweight, p->blocks.count);
-	for (isize i = 0; i < p->order.count; i++) X->bweight.data[p->order.data[i]->index] = 1ll << (3*tg_min(X->loop_depth.data[i], 6));
+	for (isize i = 0; i < p->order.count; i++) X->bweight.data[p->order.data[i]->index] = X->fast ? 1 : 1ll << (3*tg_min(X->loop_depth.data[i], 6));
 }
 
 // One pass over the instructions in block order collects each vreg's facts: its definitions,
@@ -516,8 +543,17 @@ TG_INTERNAL void tg__alloc_collect_facts(tgAllocCtx *X, tgRegTarget const *targe
 				R->max_call_stack = tg_max(R->max_call_stack, p->calls.data[(isize)in->imm].stack_size);
 			}
 			if (in->op == tgOp_Alloca || in->op == tgOp_StackRestore) R->sp_moves = true;
-			target->wants(target->ctx, p, in, tg__alloc_note_want, X);
-			tg_array_add(&X->clobbers, X->clobbers.data[X->linear] + (target->clobbers(target->ctx, in) ? 1 : 0));
+			bool clobbers = false;
+			if (tg__alloc_target_op(in->op)) {
+				target->wants(target->ctx, p, in, tg__alloc_note_want, X);
+				clobbers = target->clobbers(target->ctx, in);
+			} else {
+#ifdef TG_CHECK_IR
+				target->wants(target->ctx, p, in, tg__alloc_no_want, NULL);
+				TG_ASSERT_MSG(!target->clobbers(target->ctx, in), "a target clobbers registers in an op tg__alloc_target_op does not list");
+#endif
+			}
+			tg_array_add(&X->clobbers, X->clobbers.data[X->linear] + (clobbers ? 1 : 0));
 			X->linear++;
 		}
 	}
@@ -538,12 +574,11 @@ TG_INTERNAL void tg__alloc_number_items(tgAllocCtx *X) {
 	tgRegAlloc *R = X->R;
 	tgVregFacts *fx = X->fx;
 	isize vreg_count = p->vregs.count;
-	tg_array_make(tg_proc_arena(p), &X->gid, vreg_count);
+	tg_array_make_ones(tg_proc_arena(p), &X->gid, vreg_count);
 	// an item is a vreg, or a local with TG_LOCAL_ITEM set
 	tg_array_make_cap(tg_proc_arena(p), &X->gvreg, 0, 64);
-	tg_array_make(tg_proc_arena(p), &X->lgid, p->locals.count);
+	tg_array_make_ones(tg_proc_arena(p), &X->lgid, p->locals.count);
 	tg_array_make(tg_proc_arena(p), &X->lweight, p->locals.count);
-	for (isize i = 0; i < p->locals.count; i++) X->lgid.data[i] = -1;
 	for (int pass = 0; pass < 2; pass++) {
 		for (isize ri = 0; ri < X->ranked.count; ri++) {
 			i32 l = X->ranked.data[ri];
@@ -553,17 +588,23 @@ TG_INTERNAL void tg__alloc_number_items(tgAllocCtx *X) {
 		}
 	}
 	for (isize v = 1; v < vreg_count; v++) {
-		X->gid.data[v] = -1;
 		tgType t = p->vregs.data[v];
 		if (R->in_block.data[v] || fx[v].defs == 0 || R->is_const.data[v] || R->remat.data[v] || (!tg_type_is_int(t) && !tg_type_is_float(t))) continue;
 		X->gid.data[v] = (i32)X->gvreg.count;
 		tg_array_add(&X->gvreg, (u32)v);
 	}
 	isize gn = X->gvreg.count;
-	tg_array_make(tg_proc_arena(p), &X->glo, gn);
-	tg_array_make(tg_proc_arena(p), &X->ghi, gn);
+	tg_array_make_uninit(tg_proc_arena(p), &X->glo, gn); // set by tg__alloc_scan_events
+	tg_array_make_uninit(tg_proc_arena(p), &X->ghi, gn);
 	tg_array_make(tg_proc_arena(p), &X->glo_def, gn); // the interval starts where an instruction writes it
 	tg_array_make_cap(tg_proc_arena(p), &X->gstart, 0, gn); // global ids by the start of their interval
+}
+
+// Notes that the positions [lo, hi] are in a scope.
+TG_INTERNAL void tg__alloc_scope_run(tgAllocFlow *F, i32 scope, i32 lo, i32 hi) {
+	if (scope < 0 || scope >= F->sn || lo > hi) return;
+	F->smin.data[scope] = tg_min(F->smin.data[scope], lo);
+	F->smax.data[scope] = tg_max(F->smax.data[scope], hi);
 }
 
 // Per block, the events of each item (read before written, or written), the successors, and
@@ -579,14 +620,11 @@ TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 	tg_array_make(tg_proc_arena(p), &F->opos, p->blocks.count);
 	// per block, whether an item is read there before it is written (gen) or is written (kill)
 	tg_array_make_cap(tg_proc_arena(p), &X->events, 0, 4*gn);
-	tg_array_make(tg_proc_arena(p), &X->ev_block, gn); // the block of the item's last event
+	tg_array_make_ones(tg_proc_arena(p), &X->ev_block, gn); // the block of the item's last event
 	tg_array_make(tg_proc_arena(p), &X->ev_state, gn); // 1: gen noted, 2: killed
 	tg_array_make_cap(tg_proc_arena(p), &X->writes, 0, 64);
-	for (isize i = 0; i < gn; i++) {
-		X->glo.data[i] = INT32_MAX;
-		X->ghi.data[i] = -1;
-		X->ev_block.data[i] = -1;
-	}
+	if (gn > 0) memset(X->ghi.data, 0xff, sizeof(i32) * (usize)gn);
+	for (isize i = 0; i < gn; i++) X->glo.data[i] = INT32_MAX;
 	for (isize bi = 0; bi < bc; bi++) F->opos.data[p->order.data[bi]->index] = (i32)bi;
 	for (isize i = 0; i < p->params_in.count; i++) {
 		tgParamIn const *in = &p->params_in.data[i];
@@ -598,12 +636,9 @@ TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 
 	// the positions each debug scope covers
 	F->sn = p->debug_scope_parent.count;
-	tg_array_make(tg_proc_arena(p), &F->smin, F->sn);
-	tg_array_make(tg_proc_arena(p), &F->smax, F->sn);
-	for (isize i = 0; i < F->sn; i++) {
-		F->smin.data[i] = INT32_MAX;
-		F->smax.data[i] = -1;
-	}
+	tg_array_make_uninit(tg_proc_arena(p), &F->smin, F->sn);
+	tg_array_make_ones(tg_proc_arena(p), &F->smax, F->sn);
+	for (isize i = 0; i < F->sn; i++) F->smin.data[i] = INT32_MAX;
 
 	X->linear = 0;
 	for (isize bi = 0; bi < bc; bi++) {
@@ -611,15 +646,16 @@ TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 		X->b = b;
 		X->bi = bi;
 		i32 scope = b->debug_scope;
+		i32 scope_start = X->linear; // the positions from here on are in `scope`
 		F->succ.data[2*bi] = F->succ.data[2*bi+1] = -1;
 		F->bstart.data[bi] = X->linear;
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
 			tgInstr const *in = &b->instrs.data[ii];
 			i32 linear = X->linear;
-			if (in->op == tgOp_Scope) scope = (i32)in->imm;
-			if (scope >= 0 && scope < F->sn) {
-				F->smin.data[scope] = tg_min(F->smin.data[scope], linear);
-				F->smax.data[scope] = tg_max(F->smax.data[scope], linear);
+			if (in->op == tgOp_Scope) {
+				tg__alloc_scope_run(F, scope, scope_start, linear - 1);
+				scope = (i32)in->imm;
+				scope_start = linear;
 			}
 			bool local = (in->op == tgOp_Load || in->op == tgOp_Store) && in->mem.kind == tgMem_Local && X->lgid.data[in->mem.base] >= 0;
 			if (local && in->op == tgOp_Load) tg__alloc_note(X, X->lgid.data[in->mem.base], false);
@@ -659,6 +695,7 @@ TG_INTERNAL void tg__alloc_scan_events(tgAllocCtx *X, tgAllocFlow *F) {
 			X->linear++;
 		}
 		F->bend.data[bi] = X->linear - 1;
+		tg__alloc_scope_run(F, scope, scope_start, X->linear - 1);
 		for (isize s = 2*bi; s < 2*bi+2; s++) {
 			if (F->succ.data[s] >= 0) F->succ.data[s] = p->blocks.data[F->succ.data[s]]->placed ? F->opos.data[F->succ.data[s]] : -1;
 		}
@@ -748,8 +785,7 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 	tgVregFacts *fx = X->fx;
 	isize bc = p->order.count;
 	tgI32Array alias_end; // last read through an alias
-	tg_array_make(tg_proc_arena(p), &alias_end, p->locals.count);
-	for (isize i = 0; i < p->locals.count; i++) alias_end.data[i] = -1;
+	tg_array_make_ones(tg_proc_arena(p), &alias_end, p->locals.count);
 	// the positions writing each promoted local, in order: wpos[wstart[l] .. wstart[l+1])
 	tgI32Array wstart, wpos, fill;
 	tg_array_make(tg_proc_arena(p), &wstart, p->locals.count + 1);
@@ -879,10 +915,8 @@ TG_INTERNAL void tg__alloc_assign_regs(tgAllocCtx *X) {
 	// the active entry holding each general register, and each float register at TG_FREG + n
 	for (i32 i = 0; i < 64; i++) X->owner[i] = -1;
 	// a local whose register a vreg shares keeps it
-	tg_array_make(tg_proc_arena(p), &X->shared, p->locals.count);
-	for (isize i = 0; i < p->locals.count; i++) X->shared.data[i] = -1;
-	tg_array_make(tg_proc_arena(p), &X->expire, X->clobbers.count + 1);
-	for (isize i = 0; i < X->expire.count; i++) X->expire.data[i] = -1;
+	if (!X->fast) tg_array_make_ones(tg_proc_arena(p), &X->shared, p->locals.count);
+	tg_array_make_ones(tg_proc_arena(p), &X->expire, X->clobbers.count + 1);
 	isize gs = 0;
 	X->linear = 0;
 	for (isize bi = 0; bi < p->order.count; bi++) {
@@ -927,13 +961,15 @@ TG_INTERNAL void tg_alloc_regs(tgProc *p, tgRegAlloc *R, tgRegPools pools, tgReg
 	X->p = p;
 	X->R = R;
 	X->pools = pools;
+	X->fast = tg_opt_fast(p->m);
 	tg__alloc_setup(X);
 	tg__alloc_block_weights(X);
 	tg__alloc_collect_facts(X, target);
-	tg__alloc_number_items(X);
+	if (!X->fast) tg__alloc_number_items(X); // fast mode has no items
 
 	// The intervals: liveness over the blocks, then the copies between promoted locals and
-	// vregs, then the debug scopes, then the order of their starts.
+	// vregs, then the debug scopes, then the order of their starts. In fast mode there are none,
+	// the other vregs live in their slots.
 	if (X->gvreg.count > 0 && p->order.count > 0) {
 		tgAllocFlow flow;
 		memset(&flow, 0, sizeof(flow));

@@ -46,6 +46,7 @@ tyg_target tyg_c_target(void) {
 
 tyg_module *tyg_module_new(tyg_target target, const char *source_name) {
 	if (target.output != TYG_OUTPUT_OBJECT && target.output != TYG_OUTPUT_C) return NULL;
+	if (target.opt != TYG_OPT_DEFAULT && target.opt != TYG_OPT_FAST) return NULL;
 	if (target.output == TYG_OUTPUT_OBJECT) {
 		bool supported = ((target.os == TYG_OS_LINUX || target.os == TYG_OS_DARWIN) &&
 		                  (target.arch == TYG_ARCH_X64 || target.arch == TYG_ARCH_ARM64)) ||

@@ -986,6 +986,7 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (argc > 3 && strcmp(argv[3], "nopic") == 0) t.pic = 0;
+	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST; // run.sh: the host's object once more
 	m = tyg_module_new(t, "abi.tg");
 	if (!m) { fprintf(stderr, "no module\n"); return 1; }
 	file = tyg_debug_file(m, "abi.tg");

@@ -175,11 +175,6 @@ TG_INTERNAL i64 tg_section_append(tgModule *m, tgSection section, void const *da
 	return offset;
 }
 
-// Overwrites bytes that are already in a section.
-TG_INTERNAL void tg_section_write(tgModule *m, tgSection section, i64 offset, void const *data, isize size) {
-	memmove(tg_section_bytes(m, section)->data + offset, data, (usize)size);
-}
-
 // A symbol for data at `offset` in `section`, named after the offset: `prefix` and the offset.
 TG_INTERNAL i32 tg_offset_symbol(tgModule *m, char const *prefix, tgSection section, i64 offset, i64 size, u8 flags) {
 	char name[96];
@@ -201,8 +196,14 @@ TG_INTERNAL i32 tg_rodata(tgModule *m, void const *data, isize size, i64 align) 
 TG_INTERNAL i64 tg_define_data(tgModule *m, i32 sym, tgSection section, void const *bytes, i64 size, i64 align) {
 	TG_ASSERT(tg_is_pow2(align));
 	TG_ASSERT(bytes == NULL || !tg_section_is_nobits(m, section));
-	i64 at = tg_section_reserve(m, section, size, align);
-	if (bytes != NULL && size > 0) tg_section_write(m, section, at, bytes, (isize)size);
+	i64 at = 0;
+	if (bytes != NULL) {
+		i64 *sec_align = tg_section_align_ref(m, section);
+		*sec_align = tg_max(*sec_align, align);
+		at = tg_section_append(m, section, bytes, (isize)size, align);
+	} else {
+		at = tg_section_reserve(m, section, size, align);
+	}
 	tg_sym_define(m, sym, section, at, size);
 	m->symbols.data[sym].align = align;
 	if (tg_section_is_tls(m, section)) {

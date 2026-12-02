@@ -76,6 +76,17 @@ done
 for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
 	emit "bench-$t" "$out/bench" "$out/obj/bench-$t.o" "$t" 2000 2000
 done
+# the host's objects once more with TYG_OPT_FAST, for the same mains
+if [ -n "$host" ]; then
+	for g in smoke abi cgen; do
+		emit "$g-$host-fast" "$out/$g" "$out/obj/$g-$host-fast.o" "$host" fast
+	done
+	emit "bench-$host-fast" "$out/bench" "$out/obj/bench-$host-fast.o" "$host" 2000 2000 fast
+fi
+# an undefined symbol nothing refers to stays out of the object, like a C compiler's unused extern
+for o in "$out"/obj/smoke-*.o; do
+	! grep -a -q tg_unused_extern "$o" || fail "$(basename "$o") lists an unused extern"
+done
 # the C output is text, not an object: --save and --compare leave it out. A generator
 # exits non-zero when C mode refuses a procedure.
 rm -f "$out"/obj/*-c.c "$out"/obj/cgen-c-*.c "$out/obj/cgen-$host.o"
@@ -142,6 +153,11 @@ Darwin-x86_64) run_native macos-x64 "" ;;
 Linux-x86_64) run_native linux-x64 "" ;;
 Linux-aarch64) run_native linux-arm64 "" ;;
 *) echo "no native target for $os-$arch" ;;
+esac
+case "$host" in
+"") ;;
+macos-arm64) run_native "$host-fast" "-arch arm64" ;;
+*) run_native "$host-fast" "" ;;
 esac
 
 # run_cgen name flags input: compiles cgen_main.c with the C output or the host object and
@@ -254,6 +270,7 @@ if [ -f "$out/obj/cgen-c.c" ]; then
 		skipped="$skipped cgen-ubsan"
 	fi
 	[ ! -f "$out/obj/cgen-$host.o" ] || run_cgen "$host-O0" -O0 "$out/obj/cgen-$host.o"
+	[ ! -f "$out/obj/cgen-$host-fast.o" ] || run_cgen "$host-fast-O0" -O0 "$out/obj/cgen-$host-fast.o"
 	# cd_ptrs is read-only data that holds addresses: a text relocation in the image fails the link
 	case "$host" in linux-*)
 		[ ! -f "$out/obj/cgen-$host.o" ] || run_cgen "$host-pie" "-O0 -pie -Wl,-z,text" "$out/obj/cgen-$host.o" ;;

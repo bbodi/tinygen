@@ -1029,6 +1029,7 @@ TG_INTERNAL bool tg_is_win64(tgModule const *m)        { return m->target.os == 
 TG_INTERNAL bool tg_is_pic(tgModule const *m)          { return m->target.pic != 0; }
 TG_INTERNAL bool tg_debug_info(tgModule const *m)      { return m->target.debug_info != 0; }
 TG_INTERNAL bool tg_is_c_output(tgModule const *m)     { return m->target.output == TYG_OUTPUT_C; }
+TG_INTERNAL bool tg_opt_fast(tgModule const *m)        { return m->target.opt == TYG_OPT_FAST; }
 TG_INTERNAL bool tg_debug_codeview(tgModule const *m)  { return tg_is_windows(m) && tg_debug_info(m) && m->target.debug_info != TYG_DEBUG_DWARF; }
 TG_INTERNAL tgArena *tg_proc_arena(tgProc *p)          { return &p->m->proc_arena; }
 

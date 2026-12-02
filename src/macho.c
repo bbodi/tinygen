@@ -640,8 +640,12 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		tg_array_add(&sec_relocs[da->sect], r);
 	}
 
+	// the whole size: section data, relocations, symbols and their names, with alignment
+	isize total = data_start + file_end_addr + 8 + (isize)order.count*16 + 8 + 2 + 8;
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) total += sec_relocs[i].count*8;
+	for (isize i = 0; i < order.count; i++) total += w.out_syms.data[order.data[i]].name.len + 1;
 	tg_array_clear(out);
-	tg_array_reserve(out, data_start + file_end_addr + 4096);
+	tg_array_reserve(out, total);
 	tg_array_resize(out, data_start + file_end_addr); // zeroed
 	memset(out->data, 0, (usize)out->count);
 	for (isize i = 0; i < tgMachoOut_COUNT; i++) {

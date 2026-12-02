@@ -20,12 +20,20 @@ for %%t in (smoke abi cgen) do (
 	%O%\%%t.exe %O%\%%t-c.c c || call :fail emit %%t-c
 )
 %O%\bench.exe %O%\bench.obj windows 2000 2000 >nul || call :fail emit bench
+rem the objects once more with TYG_OPT_FAST
+for %%t in (smoke abi cgen) do (
+	%O%\%%t.exe %O%\%%t-fast.obj windows fast || call :fail emit %%t-fast
+)
+findstr /m tg_unused_extern %O%\smoke.obj >nul && call :fail smoke.obj lists an unused extern
 %O%\bench.exe %O%\bench-c.c c 2000 2000 >nul || call :fail emit bench-c
 
 echo running the tests against the objects
 cl /nologo /Zi /Od test\smoke_main.c %O%\smoke.obj /Fo%O%\ /Fd%O%\ /Fe:%O%\smoke_run.exe /link /DEBUG:FULL && %O%\smoke_run.exe || call :fail smoke
 cl /nologo /std:c11 /Zi /Od test\abi_main.c %O%\abi.obj /Fo%O%\ /Fd%O%\ /Fe:%O%\abi_run.exe /link /DEBUG:FULL && %O%\abi_run.exe || call :fail abi
 cl /nologo /std:c11 /Zi /Od test\cgen_main.c %O%\cgen.obj /Fo%O%\ /Fd%O%\ /Fe:%O%\cgen_run.exe /link /DEBUG:FULL && %O%\cgen_run.exe || call :fail cgen
+cl /nologo /Zi /Od test\smoke_main.c %O%\smoke-fast.obj /Fo%O%\ /Fd%O%\ /Fe:%O%\smoke_fast_run.exe /link /DEBUG:FULL && %O%\smoke_fast_run.exe || call :fail smoke fast
+cl /nologo /std:c11 /Zi /Od test\abi_main.c %O%\abi-fast.obj /Fo%O%\ /Fd%O%\ /Fe:%O%\abi_fast_run.exe /link /DEBUG:FULL && %O%\abi_fast_run.exe || call :fail abi fast
+cl /nologo /std:c11 /Zi /Od test\cgen_main.c %O%\cgen-fast.obj /Fo%O%\ /Fd%O%\ /Fe:%O%\cgen_fast_run.exe /link /DEBUG:FULL && %O%\cgen_fast_run.exe || call :fail cgen fast
 
 echo running the tests against the C output
 for %%o in (Od O2) do (

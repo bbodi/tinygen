@@ -287,10 +287,11 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	memset(&ranges_relocs, 0, sizeof(ranges_relocs));
 	memset(&info_sym_relocs, 0, sizeof(info_sym_relocs));
 
-	tgb_bytes(&sec[tgOut_Text], m->sections[tgSection_Text].data, m->sections[tgSection_Text].count);
-	tgb_bytes(&sec[tgOut_Rodata], m->sections[tgSection_Rodata].data, m->sections[tgSection_Rodata].count);
-	tgb_bytes(&sec[tgOut_Data], m->sections[tgSection_Data].data, m->sections[tgSection_Data].count);
-	tgb_bytes(&sec[tgOut_TData], m->sections[tgSection_TData].data, m->sections[tgSection_TData].count);
+	// the module's own buffers, read only here and not freed at the end
+	sec[tgOut_Text] = m->sections[tgSection_Text];
+	sec[tgOut_Rodata] = m->sections[tgSection_Rodata];
+	sec[tgOut_Data] = m->sections[tgSection_Data];
+	sec[tgOut_TData] = m->sections[tgSection_TData];
 
 	bool arm64 = tg_is_arm64(m);
 	u32 const r_abs64 = arm64 ? TG_R_AARCH64_ABS64  : TG_R_X86_64_64;
@@ -492,7 +493,11 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		tg_array_add(&syms, es);
 	}
 	i32 *sym_index = (i32 *)calloc((usize)tg_max(m->symbols.count, (isize)1), sizeof(i32));
-	TG_ASSERT(sym_index != NULL);
+	// an undefined symbol goes in only when a relocation refers to it, like a C compiler's extern
+	bool *referenced = (bool *)calloc((usize)tg_max(m->symbols.count, (isize)1), sizeof(bool));
+	TG_ASSERT(sym_index != NULL && referenced != NULL);
+	for (isize i = 0; i < m->relocs.count; i++) referenced[m->relocs.data[i].sym] = true;
+	for (isize i = 0; i < info_sym_relocs.count; i++) referenced[info_sym_relocs.data[i].sym] = true;
 
 	// named local symbols, so profilers and debuggers see static functions and data, and
 	// TLS relocations have a TLS symbol: linkers reject them against a section symbol.
@@ -523,6 +528,7 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		if (is_local) {
 			continue; // a named local above, or referenced through its section symbol
 		}
+		if (s->section == tgSection_Undef && s->common_align == 0 && !referenced[i]) continue;
 		tgElfSym es;
 		memset(&es, 0, sizeof(es));
 		es.st_name = (u32)strtab.count;
@@ -707,9 +713,16 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	tg_elf_set(sh, name_off, tgOut_Strtab,   SHT_STRTAB, 0, 1, 0, 0, 0);
 	tg_elf_set(sh, name_off, tgOut_Shstrtab, SHT_STRTAB, 0, 1, 0, 0, 0);
 
-	// layout: header, section data, section headers
+	// layout: header, section data, section headers, reserved at once with room for the padding
+	isize total = 64 + (isize)(shnum + 1) * (isize)sizeof(tgElfShdr);
+	for (tgOutSection i = 1; i < tgOut_COUNT; i++) {
+		if (present[i]) total += sec[i].count + (isize)sh[i].sh_addralign;
+	}
+	for (isize i = 0; i < named_count; i++) {
+		total += m->named_sections.data[i].bytes.count + (isize)nsh[2*i].sh_addralign + named[i].rela.count + 8;
+	}
 	tg_array_clear(out);
-	tg_array_reserve(out, 64 + m->sections[tgSection_Text].count*2);
+	tg_array_reserve(out, total);
 	tg_array_resize(out, 64);
 	for (tgOutSection i = 1; i < tgOut_COUNT; i++) {
 		if (!present[i]) continue;
@@ -770,7 +783,10 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	tg_put_u16(h + 62, (u16)shndx[tgOut_Shstrtab]);
 
 done:
-	for (tgOutSection i = 0; i < tgOut_COUNT; i++) tg_array_free(&sec[i]);
+	for (tgOutSection i = 0; i < tgOut_COUNT; i++) {
+		bool borrowed = i == tgOut_Text || i == tgOut_Rodata || i == tgOut_Data || i == tgOut_TData;
+		if (!borrowed) tg_array_free(&sec[i]);
+	}
 	tg_array_free(&extra_relocs);
 	tg_array_free(&info_relocs);
 	tg_array_free(&line_relocs);
@@ -778,6 +794,7 @@ done:
 	tg_array_free(&info_sym_relocs);
 	tg_array_free(&syms);
 	free(sym_index);
+	free(referenced);
 	for (isize k = 0; k < named_count; k++) tg_array_free(&named[k].rela);
 	free(named);
 	return ok;

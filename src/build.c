@@ -449,51 +449,61 @@ int tyg_proc_end(tyg_proc *p) {
 	// The passes over the IR, in order. Each walks p->order and acts only on vregs with one
 	// definition. None adds a block or a local, and none gives a vreg a second definition, so
 	// each pass may rely on the builder's single definitions. Each turns what it removes into a
-	// Nop, which keeps positions stable.
+	// Nop, which keeps positions stable. TYG_OPT_FAST skips those that only make the code a little
+	// better, which the lowerings handle.
 	TG_CHECK_IR_AFTER(p, "the builder");
-	// The definitions and uses of each vreg, for the passes up to tg_forward_copies: none of
-	// them moves or removes a definition before that pass, and only tg_forward_mem_copies
-	// reads the uses, which the pass before it leaves alone.
+	bool fast = tg_opt_fast(m);
+	// The definitions and uses of each vreg, and what the passes first learn of the locals.
+	// Each pass keeps the counts up to date, up to tg_pair_loads, which moves definitions.
 	tgVregCounts counts;
 	TG_STAGE(p->m, "tinygen: count_vregs");
 	tg_count_vregs(p, &counts);
 	TG_STAGE_END(p->m);
+	bool counted = true;
 	// A load of a local that one store sets to a constant becomes that constant. The store
 	// stays for tg_cleanup_proc.
-	TG_STAGE(p->m, "tinygen: fold_const_locals");
-	tg_fold_const_locals(p);
-	TG_STAGE_END(p->m);
-	TG_CHECK_IR_AFTER(p, "tg_fold_const_locals");
+	if (!fast) {
+		TG_STAGE(p->m, "tinygen: fold_const_locals");
+		tg_fold_const_locals(p, &counts);
+		TG_STAGE_END(p->m);
+		TG_CHECK_IR_AFTER(p, "tg_fold_const_locals");
+	}
 	// A read of a memcopy's destination reads its source, and a memcopy nothing reads goes.
-	// It also rewrites p->params_in and the memory operands of call arguments.
+	// It also rewrites p->params_in and the memory operands of call arguments. Fast mode runs
+	// it too, for the struct copies it removes.
 	TG_STAGE(p->m, "tinygen: forward_mem_copies");
 	tg_forward_mem_copies(p, &counts);
 	TG_STAGE_END(p->m);
 	TG_CHECK_IR_AFTER(p, "tg_forward_mem_copies");
-	// A load that repeats one in its block becomes a Copy of the earlier value, defined in the
-	// same block, so that the next pass can drop it.
-	TG_STAGE(p->m, "tinygen: reuse_loads");
-	tg_reuse_loads(p, &counts);
-	TG_STAGE_END(p->m);
-	TG_CHECK_IR_AFTER(p, "tg_reuse_loads");
-	// Those copies and repeated pure operations go, and their readers read the value itself.
-	// Without this pass the copies stay, which the lowerings handle.
-	TG_STAGE(p->m, "tinygen: forward_copies");
-	tg_forward_copies(p, &counts);
-	TG_STAGE_END(p->m);
-	tg_vreg_counts_free(&counts);
-	TG_CHECK_IR_AFTER(p, "tg_forward_copies");
-	// arm64: two narrow loads next to each other become one wide load. The only pass that adds
-	// vregs, three per pair, each with one definition.
-	TG_STAGE(p->m, "tinygen: pair_loads");
-	tg_pair_loads(p);
-	TG_STAGE_END(p->m);
-	TG_CHECK_IR_AFTER(p, "tg_pair_loads");
+	if (!fast) {
+		// A load that repeats one in its block becomes a Copy of the earlier value, defined in
+		// the same block, so that the next pass can drop it.
+		TG_STAGE(p->m, "tinygen: reuse_loads");
+		tg_reuse_loads(p, &counts);
+		TG_STAGE_END(p->m);
+		TG_CHECK_IR_AFTER(p, "tg_reuse_loads");
+		// Those copies and repeated pure operations go, and their readers read the value itself.
+		// Without this pass the copies stay, which the lowerings handle.
+		TG_STAGE(p->m, "tinygen: forward_copies");
+		tg_forward_copies(p, &counts);
+		TG_STAGE_END(p->m);
+		TG_CHECK_IR_AFTER(p, "tg_forward_copies");
+		// arm64: two narrow loads next to each other become one wide load. The only pass that
+		// adds vregs, three per pair, each with one definition, and it moves instructions.
+		TG_STAGE(p->m, "tinygen: pair_loads");
+		if (tg_pair_loads(p)) {
+			tg_vreg_counts_free(&counts);
+			counted = false;
+		}
+		TG_STAGE_END(p->m);
+		TG_CHECK_IR_AFTER(p, "tg_pair_loads");
+	}
 	// Last, since it removes what the passes before leave dead: unused values and loads, and
 	// stores to locals that nothing reads or that a later store overwrites.
 	TG_STAGE(p->m, "tinygen: cleanup_proc");
-	tg_cleanup_proc(p);
+	tg_cleanup_proc(p, counted ? &counts : NULL);
 	TG_STAGE_END(p->m);
+	if (counted) tg_vreg_counts_free(&counts);
 	TG_CHECK_IR_AFTER(p, "tg_cleanup_proc");
 	// tg_alloc_regs sizes its facts from the final p->vregs.count
 	TG_STAGE(p->m, "tinygen: lower");
