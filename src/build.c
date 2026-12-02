@@ -72,8 +72,10 @@ TG_INTERNAL bool tg_ptr_check(tgProc *p, tyg_val v) {
 TG_INTERNAL void tg_fold_address(tgProc *p, u32 *base, i64 *off) {
 	tgVregInfo const *vi = &p->vinfo.data[*base];
 	if (vi->kbase != 0) {
-		i64 o = *off + vi->kadd;
-		if (o >= -(1ll << 30) && o < (1ll << 30) && p->vregs.data[vi->kbase] == tgType_I64) {
+		i64 o = (i64)((u64)*off + (u64)vi->kadd);
+		if (vi->kadd >= -(1ll << 31) && vi->kadd <= (1ll << 31) &&
+		    *off >= -(1ll << 31) && *off <= (1ll << 31) &&
+		    o >= -(1ll << 30) && o < (1ll << 30) && p->vregs.data[vi->kbase] == tgType_I64) {
 			*base = vi->kbase;
 			*off = o;
 		}
@@ -88,7 +90,8 @@ TG_INTERNAL void tg_fold_address(tgProc *p, u32 *base, i64 *off) {
 	}
 	tgVregInfo const *yi = &p->vinfo.data[y];
 	if (yi->kbase == 0 || p->vregs.data[yi->kbase] != tgType_I64) return;
-	i64 o = *off + yi->kadd;
+	if (yi->kadd < -(1ll << 31) || yi->kadd > (1ll << 31) || *off < -(1ll << 31) || *off > (1ll << 31)) return;
+	i64 o = (i64)((u64)*off + (u64)yi->kadd);
 	if (o < -(1ll << 30) || o >= (1ll << 30)) return;
 	*base = tg_binop(p, tgOp_Add, tgType_I64, x, yi->kbase);
 	*off = o;
@@ -317,7 +320,7 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 	entry = tg_new_block(p);
 	tg_start_block(p, entry, true);
 
-	if (m->symbols.data[sym].section != tgSection_Undef) {
+	if (m->symbols.data[sym].section != tgSection_Undef || m->symbols.data[sym].alias_of != 0 || m->symbols.data[sym].common_align != 0) {
 		tg_fail(p, "the symbol is already defined");
 	}
 	if (m->target.output == TYG_OUTPUT_C) {
@@ -476,7 +479,7 @@ int tyg_proc_end(tyg_proc *p) {
 int tyg_proc_section(tyg_proc *p, const char *section) {
 	if (p == NULL) return 1;
 	tgModule *m = p->m;
-	if (m->target.os != TYG_OS_LINUX) {
+	if (m->target.os != TYG_OS_LINUX && m->target.output != TYG_OUTPUT_C) {
 		tg_set_error(m, "tyg_proc_section: named sections are not supported on this target yet");
 		return 1;
 	}
@@ -782,16 +785,20 @@ tyg_val tyg_bin_ovf(tyg_proc *p, tyg_ovfop op, tyg_val a, tyg_val b, tyg_val *ov
 		if (overflow) *overflow = tg_dummy(p, tgType_I8);
 		return tg_dummy(p, t);
 	}
-	*overflow = tg_dummy(p, tgType_I8);
 	ta = tg_val_check(p, a);
 	tb = tg_val_check(p, b);
-	if (ta == tgType_None || tb == tgType_None) return tg_dummy(p, ta);
+	if (ta == tgType_None || tb == tgType_None) {
+		*overflow = tg_dummy(p, tgType_I8);
+		return tg_dummy(p, ta);
+	}
 	if ((int)op < (int)TYG_SADD_OVF || (int)op > (int)TYG_UMUL_OVF) {
 		tg_fail(p, "tyg_bin_ovf: invalid operation");
+		*overflow = tg_dummy(p, tgType_I8);
 		return tg_dummy(p, ta);
 	}
 	if (ta != tb || !tg_type_is_int(ta)) {
 		tg_fail(p, "tyg_bin_ovf: operand types");
+		*overflow = tg_dummy(p, tgType_I8);
 		return tg_dummy(p, ta);
 	}
 	// tyg_ovfop pairs a signed and an unsigned op for add, sub and mul
@@ -1238,8 +1245,8 @@ void tyg_endloop(tyg_proc *p) {
 void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int *cases, int ncases) {
 	tgStruct st;
 	if (!tg_b_ok(p)) return;
-	if (ncases < 1 || cases == NULL) {
-		tg_fail(p, "tyg_switch: at least one case");
+	if (n < 0 || ncases < 1 || (n > 0 && (values == NULL || cases == NULL))) {
+		tg_fail(p, "tyg_switch: bad case count or missing tables");
 		return;
 	}
 	for (int i = 0; i < n; i++)
@@ -1264,9 +1271,14 @@ void tyg_switch(tyg_proc *p, tyg_val v, int n, const int64_t *values, const int 
 		tg_jump(p, p->blocks.data[def]);
 		st.broken = true;
 	} else if (!st.broken) {
+		isize prev_sw = p->switches.count;
 		tyg_branch_table(p, v, n, values, targets, def);
-		st.sw = (i32)p->switches.count;
-		p->switches.data[st.sw - 1].st = s + 1;
+		if (p->fail_reason != NULL || p->switches.count <= prev_sw) {
+			st.broken = true;
+		} else {
+			st.sw = (i32)p->switches.count;
+			p->switches.data[st.sw - 1].st = s + 1;
+		}
 	}
 	for (int k = 0; k < ncases; k++) p->blocks.data[bodies[k]]->s_case = s + 1;
 	p->blocks.data[def]->s_case = s + 1;
@@ -1609,7 +1621,7 @@ void tyg_loc(tyg_proc *p, tyg_file file, int line, int column) {
 
 void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_dtype *type, tyg_file file, int line) {
 	if (!tg_b_ok(p)) return;
-	p->debug_name = tg_module_str(p->m, name);
+	p->debug_name = name != NULL && name[0] != 0 ? tg_str_dup_arena(tg_str(name)) : tg_str_make("", 0);
 	p->decl_file = file;
 	p->decl_line = line;
 	p->debug_type = type;
@@ -1624,6 +1636,7 @@ void tyg_debug_proc(tyg_proc *p, const char *name, const tyg_dtype *type, tyg_fi
 		tg_array_add(&entry->instrs, loc);
 		memmove(&entry->instrs.data[1], &entry->instrs.data[0], sizeof(tgInstr) * (usize)(entry->instrs.count - 1));
 		entry->instrs.data[0] = loc;
+		if (p->params_ready > 0) p->params_ready++;
 		p->last_line = line;
 		p->last_column = 0;
 		p->file_id = file;
@@ -1704,7 +1717,7 @@ TG_INTERNAL void tg_add_debug_var(tgProc *p, char const *name, tyg_dtype const *
 	// a local's offset goes in frame_offset_fixup, which the lowering adds the local's frame
 	// offset to
 	if (v.local >= 0) v.frame_offset_fixup = v.offset;
-	v.name = tg_module_str(p->m, name);
+	v.name = tg_str_dup_arena(tg_str(name));
 	v.type = t;
 	v.is_param = is_param;
 	v.line = line;

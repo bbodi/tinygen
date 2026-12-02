@@ -9,6 +9,9 @@
 ////////////////////////////////////////////////////////////////
 
 // Records why a public call failed, for tyg_error.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
 TG_INTERNAL void tg_set_error(tgModule *m, char const *fmt, ...) {
 	va_list va;
 	if (m == NULL) return;
@@ -34,22 +37,22 @@ TG_INTERNAL tgString tg_module_str(tgModule *m, char const *s) {
 ////////////////////////////////////////////////////////////////
 
 // Scalars do not depend on the module, so they are shared.
-static tyg_type const tg_t_void = {tgT_Void, false, 0, 0, 1, NULL, 0, NULL, 0};
-static tyg_type const tg_t_f32  = {tgT_F32,  false, 0, 4, 4, NULL, 0, NULL, 0};
-static tyg_type const tg_t_f64  = {tgT_F64,  false, 0, 8, 8, NULL, 0, NULL, 0};
-static tyg_type const tg_t_ptr  = {tgT_Ptr,  false, 0, 8, 8, NULL, 0, NULL, 0};
+static tyg_type const tg_t_void = {tgT_Void, false, 0, 0, 1, NULL, 0, NULL, 0, NULL, NULL};
+static tyg_type const tg_t_f32  = {tgT_F32,  false, 0, 4, 4, NULL, 0, NULL, 0, NULL, NULL};
+static tyg_type const tg_t_f64  = {tgT_F64,  false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL};
+static tyg_type const tg_t_ptr  = {tgT_Ptr,  false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL};
 static tyg_type const tg_t_ints[2][4] = {
 	{
-		{tgT_Int, false,  8, 1, 1, NULL, 0, NULL, 0},
-		{tgT_Int, false, 16, 2, 2, NULL, 0, NULL, 0},
-		{tgT_Int, false, 32, 4, 4, NULL, 0, NULL, 0},
-		{tgT_Int, false, 64, 8, 8, NULL, 0, NULL, 0},
+		{tgT_Int, false,  8, 1, 1, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, false, 16, 2, 2, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, false, 32, 4, 4, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, false, 64, 8, 8, NULL, 0, NULL, 0, NULL, NULL},
 	},
 	{
-		{tgT_Int, true,  8, 1, 1, NULL, 0, NULL, 0},
-		{tgT_Int, true, 16, 2, 2, NULL, 0, NULL, 0},
-		{tgT_Int, true, 32, 4, 4, NULL, 0, NULL, 0},
-		{tgT_Int, true, 64, 8, 8, NULL, 0, NULL, 0},
+		{tgT_Int, true,  8, 1, 1, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, true, 16, 2, 2, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, true, 32, 4, 4, NULL, 0, NULL, 0, NULL, NULL},
+		{tgT_Int, true, 64, 8, 8, NULL, 0, NULL, 0, NULL, NULL},
 	},
 };
 
@@ -59,10 +62,10 @@ static tyg_type const tg_t_ints[2][4] = {
 // it keeps its own kind, which the Win64 ABI passes like a double. arm64 Linux has IEEE
 // binary128, which the ABI code cannot express yet: its type is laid out right and fails
 // where it is used, see tg_ld_supported.
-static tyg_type const tg_t_f80     = {tgT_F80, false, 0, 16, 16, NULL, 0, NULL, 0};
-static tyg_type const tg_t_f80_win = {tgT_F80, false, 0, 8, 8, NULL, 0, NULL, 0};
+static tyg_type const tg_t_f80     = {tgT_F80, false, 0, 16, 16, NULL, 0, NULL, 0, NULL, NULL};
+static tyg_type const tg_t_f80_win = {tgT_F80, false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL};
 static tyg_field tg_t_f80_apple_fields[1] = {{&tg_t_f64, 0}};
-static tyg_type const tg_t_f80_apple = {tgT_Record, false, 0, 8, 8, NULL, 0, tg_t_f80_apple_fields, 1};
+static tyg_type const tg_t_f80_apple = {tgT_Record, false, 0, 8, 8, NULL, 0, tg_t_f80_apple_fields, 1, NULL, NULL};
 
 // Whether long double works on the current target.
 TG_INTERNAL bool tg_ld_supported(void) {
@@ -146,11 +149,27 @@ const tyg_type *tyg_type_array(tyg_module *m, const tyg_type *elem, int64_t coun
 	return t;
 }
 
-// Whether s is a C identifier.
+// Whether s is a C keyword or reserved prefix that cannot be a struct tag or member name.
+TG_INTERNAL bool tg_is_c_keyword(char const *s) {
+	static char const *const kw[] = {
+		"auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
+		"enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
+		"restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
+		"union", "unsigned", "void", "volatile", "while", "asm", "typeof", "alignas", "alignof",
+		"bool", "true", "false", "nullptr", "static_assert", "thread_local", "constexpr",
+	};
+	if (strncmp(s, "tyg_", 4) == 0 || strncmp(s, "TYG_", 4) == 0) return true;
+	for (isize i = 0; i < tg_count_of(kw); i++) {
+		if (strcmp(s, kw[i]) == 0) return true;
+	}
+	return false;
+}
+
+// Whether s is a C identifier usable as a struct tag or member name.
 TG_INTERNAL bool tg_is_ident(char const *s) {
 	if (s == NULL || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
 	for (char const *q = s; *q; q++) if (!(isalnum((unsigned char)*q) || *q == '_')) return false;
-	return true;
+	return !tg_is_c_keyword(s);
 }
 
 TG_INTERNAL char *tg_arena_strdup(tgArena *a, char const *s) {
@@ -162,7 +181,7 @@ TG_INTERNAL char *tg_arena_strdup(tgArena *a, char const *s) {
 
 int tyg_type_name(tyg_module *m, const tyg_type *record, const char *name, const char *const *field_names) {
 	if (m == NULL) return 1;
-	if (record == NULL || record->kind != tgT_Record || !tg_is_ident(name) || record->c_name != NULL) {
+	if (record == NULL || record == &tg_t_f80_apple || record->kind != tgT_Record || !tg_is_ident(name) || record->c_name != NULL) {
 		tg_set_error(m, "tyg_type_name: a record not named yet, and an identifier");
 		return 1;
 	}
@@ -171,18 +190,30 @@ int tyg_type_name(tyg_module *m, const tyg_type *record, const char *name, const
 		return 1;
 	}
 	// a name another record has: name_2, name_3, ...
-	char buf[256];
-	snprintf(buf, sizeof(buf), "%s", name);
 	// the C's struct tags, which the debug types' names share (c_dtags): taken, a suffix
-	for (int k = 2; tg_strmap_get(&m->c_dtags, tg_str(buf)) != NULL; k++) snprintf(buf, sizeof(buf), "%s_%d", name, k);
+	usize nlen = strlen(name);
+	usize bcap = nlen + 32;
+	char *buf = (char *)malloc(bcap);
+	TG_ASSERT(buf != NULL);
+	memcpy(buf, name, nlen + 1);
+	for (int k = 2; tg_strmap_get(&m->c_dtags, tg_str(buf)) != NULL; k++) {
+		snprintf(buf, bcap, "%s_%d", name, k);
+	}
 	tyg_type *t = (tyg_type *)record;
 	t->c_name = tg_arena_strdup(&m->arena, buf);
+	free(buf);
 	tg_strmap_set(&m->c_dtags, tg_str(t->c_name), 1);
 	if (field_names != NULL && record->field_count > 0) {
 		char const **fs = (char const **)tg_arena_alloc(&m->arena, (isize)sizeof(char *) * record->field_count, 8);
 		for (i32 i = 0; i < record->field_count; i++) {
 			char const *f = field_names[i];
 			bool ok = tg_is_ident(f);
+			// avoid colliding with another field's auto-generated f<k> name
+			if (ok && f[0] == 'f' && isdigit((unsigned char)f[1])) {
+				char *end = NULL;
+				long long idx = strtoll(f + 1, &end, 10);
+				if (end != f + 1 && *end == 0 && idx >= 0 && idx < record->field_count && idx != i) ok = false;
+			}
 			for (i32 j = 0; ok && j < i; j++) ok = fs[j] == NULL || strcmp(fs[j], f) != 0;
 			fs[i] = ok ? tg_arena_strdup(&m->arena, f) : NULL;
 		}
@@ -372,6 +403,10 @@ const tyg_dtype *tyg_dt_array(tyg_module *m, const tyg_dtype *elem, int64_t coun
 	if (m == NULL) return NULL;
 	if (elem == NULL) {
 		tg_set_error(m, "tyg_dt_array: no element type");
+		return NULL;
+	}
+	if (count > 0 && elem->size > 0 && count > INT64_MAX / elem->size) {
+		tg_set_error(m, "tyg_dt_array: bad count %lld", (long long)count);
 		return NULL;
 	}
 	d = tg_dt_new(m, tgDt_Array);

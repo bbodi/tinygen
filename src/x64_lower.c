@@ -1952,6 +1952,7 @@ TG_INTERNAL void x64_lower_instr(x64Lower *L, tgInstr const *in) {
 			x64_test_rm_r(a, 8, x64_m(R11, 0), R11);
 			x64_patch_rel32(a, x64_jmp32(a), loop);
 			x64_patch_rel32(a, done, tg_pos(a));
+			x64_test_rm_r(a, 8, x64_m(R10, 0), R10); // probe the final target page
 		}
 		x64_lea(a, RSP, x64_m(RCX, -args_area));
 		x64_put(L, in->dst, RCX);
@@ -2173,8 +2174,9 @@ TG_INTERNAL void x64_lower_proc(tgProc *p, tgLowerOut *out) {
 			break;
 		case tgLoc_Stack:
 			if (in->type == tgType_V128) {
-				x64_movups_x_m(a, 15, x64_m(RBP, L.incoming_base + in->stack_offset));
-				x64_movups_m_x(a, dst, 15);
+				u8 scratch_xmm = tg_is_win64() ? 4 : 15; // xmm4 is volatile on Win64; xmm15 is callee-saved there
+				x64_movups_x_m(a, scratch_xmm, x64_m(RBP, L.incoming_base + in->stack_offset));
+				x64_movups_m_x(a, dst, scratch_xmm);
 			} else {
 				x64_mov_r_rm(a, 8, RAX, x64_m(RBP, L.incoming_base + in->stack_offset));
 				x64_store_bytes_gpr(&L, dst, RAX, in->size);

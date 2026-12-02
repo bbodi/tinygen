@@ -40,11 +40,21 @@ typedef double    f64;
 	#define TG_THREAD_LOCAL __declspec(thread)
 	#define TG_NORETURN __declspec(noreturn)
 	#define TG_FORCEINLINE static __forceinline
+	#define TG_FALLTHROUGH ((void)0)
 #else
 	#define TG_INTERNAL static __attribute__((unused))
 	#define TG_THREAD_LOCAL __thread
 	#define TG_NORETURN __attribute__((noreturn))
 	#define TG_FORCEINLINE static inline __attribute__((always_inline, unused))
+	#if defined(__has_attribute)
+		#if __has_attribute(fallthrough)
+			#define TG_FALLTHROUGH __attribute__((fallthrough))
+		#else
+			#define TG_FALLTHROUGH ((void)0)
+		#endif
+	#else
+		#define TG_FALLTHROUGH ((void)0)
+	#endif
 #endif
 
 TG_NORETURN TG_INTERNAL void tg_assert_fail(char const *file, int line, char const *cond, char const *msg) {
@@ -66,7 +76,13 @@ TG_INTERNAL i64 tg_align_up(i64 x, i64 a) { return (x + a - 1) & ~(a - 1); }
 // negative x rounds toward zero.
 TG_INTERNAL i64 tg_round_up(i64 x, i64 a) { return (x + a - 1) / a * a; }
 TG_INTERNAL bool tg_is_pow2(i64 x) { return x > 0 && (x & (x - 1)) == 0; }
-TG_INTERNAL i64 tg_next_pow2(i64 x) { i64 p = 1; while (p < x) p <<= 1; return p; }
+TG_INTERNAL i64 tg_next_pow2(i64 x) {
+	if (x <= 1) return 1;
+	if (x > ((i64)1 << 62)) return (i64)1 << 62;
+	i64 p = 1;
+	while (p < x) p <<= 1;
+	return p;
+}
 
 ////////////////////////////////////////////////////////////////
 // Strings: not owned, not zero terminated
@@ -100,12 +116,12 @@ TG_INTERNAL u64 tg_hash_bytes(void const *data, isize len) {
 	}
 	p += len & ~(isize)7;
 	switch (len & 7) {
-	case 7: h ^= (u64)p[6] << 48; /* fallthrough */
-	case 6: h ^= (u64)p[5] << 40; /* fallthrough */
-	case 5: h ^= (u64)p[4] << 32; /* fallthrough */
-	case 4: h ^= (u64)p[3] << 24; /* fallthrough */
-	case 3: h ^= (u64)p[2] << 16; /* fallthrough */
-	case 2: h ^= (u64)p[1] << 8;  /* fallthrough */
+	case 7: h ^= (u64)p[6] << 48; TG_FALLTHROUGH;
+	case 6: h ^= (u64)p[5] << 40; TG_FALLTHROUGH;
+	case 5: h ^= (u64)p[4] << 32; TG_FALLTHROUGH;
+	case 4: h ^= (u64)p[3] << 24; TG_FALLTHROUGH;
+	case 3: h ^= (u64)p[2] << 16; TG_FALLTHROUGH;
+	case 2: h ^= (u64)p[1] << 8;  TG_FALLTHROUGH;
 	case 1: h ^= (u64)p[0]; h *= k_m;
 	}
 	h ^= h >> 47;
@@ -150,7 +166,9 @@ TG_INTERNAL void *tg_arena_alloc_raw(tgArena *a, isize size, isize align) {
 	for (;;) {
 		if (a->curr < a->chunk_count) {
 			tgArenaChunk *c = &a->chunks[a->curr];
-			isize start = (a->used + align - 1) & ~(align - 1);
+			uintptr_t cur = (uintptr_t)(c->base + a->used);
+			uintptr_t aligned = (cur + (uintptr_t)align - 1) & ~((uintptr_t)align - 1);
+			isize start = a->used + (isize)(aligned - cur);
 			if (start + size <= c->size) {
 				a->used = start + size;
 				return c->base + start;
@@ -174,7 +192,7 @@ TG_INTERNAL void *tg_arena_alloc_raw(tgArena *a, isize size, isize align) {
 
 TG_INTERNAL void *tg_arena_alloc(tgArena *a, isize size, isize align) {
 	void *p = tg_arena_alloc_raw(a, size, align);
-	memset(p, 0, (usize)size);
+	if (size > 0) memset(p, 0, (usize)size);
 	return p;
 }
 
@@ -183,14 +201,18 @@ TG_INTERNAL void *tg_arena_alloc(tgArena *a, isize size, isize align) {
 TG_INTERNAL void *tg_arena_resize(tgArena *a, void *old_memory, isize old_size, isize size, isize align) {
 	if (old_memory != NULL && a->curr < a->chunk_count) {
 		tgArenaChunk *c = &a->chunks[a->curr];
-		isize start = (u8 *)old_memory - c->base;
-		if (start >= 0 && start + old_size == a->used && start + size <= c->size) {
-			a->used = start + size;
-			return old_memory;
+		uintptr_t om = (uintptr_t)old_memory, base = (uintptr_t)c->base;
+		if (om >= base && om <= base + (uintptr_t)c->size) {
+			isize start = (isize)(om - base);
+			if (start + old_size == a->used && start + size <= c->size) {
+				a->used = start + size;
+				return old_memory;
+			}
 		}
 	}
 	u8 *p = (u8 *)tg_arena_alloc_raw(a, size, align);
-	if (old_memory != NULL) memmove(p, old_memory, (usize)old_size);
+	isize copy = tg_min(old_size, size);
+	if (old_memory != NULL && copy > 0) memmove(p, old_memory, (usize)copy);
 	return p;
 }
 
@@ -264,16 +286,28 @@ TG_INTERNAL void tg__array_grow(void **data, isize *cap, tgArena *arena, isize n
 #define tg_array_add(a, v) \
 	(tg_array_reserve((a), (a)->count + 1), (a)->data[(a)->count++] = (v))
 
+TG_INTERNAL void *tg__array_push_zero(void **data, isize *count, isize *cap, tgArena *arena, isize n, isize elem_size) {
+	if (n <= 0) return *data ? (u8 *)*data + (*count) * elem_size : NULL;
+	if (*count + n > *cap) tg__array_grow(data, cap, arena, *count + n, elem_size, 16);
+	void *p = (u8 *)*data + (*count) * elem_size;
+	memset(p, 0, (usize)(elem_size * n));
+	*count += n;
+	return p;
+}
+
+TG_INTERNAL void tg__array_add_elems(void **data, isize *count, isize *cap, tgArena *arena, void const *ptr, isize n, isize elem_size) {
+	if (n <= 0) return;
+	if (*count + n > *cap) tg__array_grow(data, cap, arena, *count + n, elem_size, 16);
+	memcpy((u8 *)*data + (*count) * elem_size, ptr, (usize)(elem_size * n));
+	*count += n;
+}
+
 // Appends n zeroed items and returns a pointer to the first.
 #define tg_array_push_zero(a, n) \
-	(tg_array_reserve((a), (a)->count + (n)), \
-	 memset(&(a)->data[(a)->count], 0, sizeof(*(a)->data) * (usize)(n)), \
-	 (a)->count += (n), &(a)->data[(a)->count - (n)])
+	tg__array_push_zero((void **)&(a)->data, &(a)->count, &(a)->cap, (a)->arena, (n), (isize)sizeof(*(a)->data))
 
 #define tg_array_add_elems(a, ptr, n) \
-	(tg_array_reserve((a), (a)->count + (n)), \
-	 memcpy(&(a)->data[(a)->count], (ptr), sizeof(*(a)->data) * (usize)(n)), \
-	 (a)->count += (n))
+	tg__array_add_elems((void **)&(a)->data, &(a)->count, &(a)->cap, (a)->arena, (ptr), (n), (isize)sizeof(*(a)->data))
 
 // Sets the count; new items are zeroed.
 #define tg_array_resize(a, n) do { \
@@ -331,10 +365,46 @@ TG_SLICE(tgU8Slice, u8);
 // writers are written in these.
 ////////////////////////////////////////////////////////////////
 
+TG_INTERNAL void tg_put_u16(u8 *p, u16 v) {
+	p[0] = (u8)v;
+	p[1] = (u8)(v >> 8);
+}
+TG_INTERNAL void tg_put_u32(u8 *p, u32 v) {
+	p[0] = (u8)v;
+	p[1] = (u8)(v >> 8);
+	p[2] = (u8)(v >> 16);
+	p[3] = (u8)(v >> 24);
+}
+TG_INTERNAL void tg_put_u64(u8 *p, u64 v) {
+	p[0] = (u8)v;
+	p[1] = (u8)(v >> 8);
+	p[2] = (u8)(v >> 16);
+	p[3] = (u8)(v >> 24);
+	p[4] = (u8)(v >> 32);
+	p[5] = (u8)(v >> 40);
+	p[6] = (u8)(v >> 48);
+	p[7] = (u8)(v >> 56);
+}
+TG_INTERNAL u32 tg_get_u32(u8 const *p) {
+	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
 TG_INTERNAL void tgb_u8 (tgBytes *b, u8  v) { tg_array_add(b, v); }
-TG_INTERNAL void tgb_u16(tgBytes *b, u16 v) { tg_array_add_elems(b, (u8 *)&v, 2); }
-TG_INTERNAL void tgb_u32(tgBytes *b, u32 v) { tg_array_add_elems(b, (u8 *)&v, 4); }
-TG_INTERNAL void tgb_u64(tgBytes *b, u64 v) { tg_array_add_elems(b, (u8 *)&v, 8); }
+TG_INTERNAL void tgb_u16(tgBytes *b, u16 v) {
+	u8 buf[2];
+	tg_put_u16(buf, v);
+	tg_array_add_elems(b, buf, 2);
+}
+TG_INTERNAL void tgb_u32(tgBytes *b, u32 v) {
+	u8 buf[4];
+	tg_put_u32(buf, v);
+	tg_array_add_elems(b, buf, 4);
+}
+TG_INTERNAL void tgb_u64(tgBytes *b, u64 v) {
+	u8 buf[8];
+	tg_put_u64(buf, v);
+	tg_array_add_elems(b, buf, 8);
+}
 TG_INTERNAL void tgb_bytes(tgBytes *b, void const *p, isize n) { if (n > 0) tg_array_add_elems(b, (u8 const *)p, n); }
 TG_INTERNAL void tgb_str(tgBytes *b, tgString s) {
 	tgb_bytes(b, s.text, s.len);
@@ -365,10 +435,19 @@ TG_INTERNAL void tgb_sleb(tgBytes *b, i64 v) {
 	}
 }
 TG_INTERNAL void tgb_align(tgBytes *b, isize align, u8 fill) {
-	while (b->count % align != 0) tg_array_add(b, fill);
+	if (align <= 1) return;
+	isize rem = b->count % align;
+	if (rem == 0) return;
+	isize pad = align - rem;
+	tg_array_reserve(b, b->count + pad);
+	memset(b->data + b->count, fill, (usize)pad);
+	b->count += pad;
 }
 TG_INTERNAL void tgb_patch_u32(tgBytes *b, isize at, u32 v) {
-	memmove(b->data + at, &v, 4);
+	b->data[at + 0] = (u8)v;
+	b->data[at + 1] = (u8)(v >> 8);
+	b->data[at + 2] = (u8)(v >> 16);
+	b->data[at + 3] = (u8)(v >> 24);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -485,9 +564,7 @@ TG_INTERNAL void tg__strmap_place(tgStrMap *m, u64 h, u32 entry) {
 	}
 }
 
-TG_INTERNAL void tg_strmap_set_hashed(tgStrMap *m, tgString key, u64 h, i64 value) {
-	i64 *found = tg_strmap_get_hashed(m, key, h);
-	if (found) { *found = value; return; }
+TG_INTERNAL void tg__strmap_set(tgStrMap *m, tgString key, u64 h, i64 value, bool copy_key) {
 	if ((m->count + 1) * 4 >= m->cap * 3) {
 		free(m->slots);
 		m->cap = m->cap ? m->cap * 2 : 16;
@@ -495,21 +572,47 @@ TG_INTERNAL void tg_strmap_set_hashed(tgStrMap *m, tgString key, u64 h, i64 valu
 		TG_ASSERT(m->slots != NULL);
 		for (isize i = 0; i < m->count; i++) tg__strmap_place(m, m->entries[i].hash, (u32)(i + 1));
 	}
+	u32 tag = (u32)(h >> 32);
+	isize mask = m->cap - 1;
+	isize slot = (isize)(h & (u64)mask);
+	for (;; slot = (slot + 1) & mask) {
+		u32 entry = m->slots[slot].entry;
+		if (entry == 0) break;
+		if (m->slots[slot].tag != tag) continue;
+		tgStrMapEntry *e = &m->entries[entry - 1];
+		if (e->key.len == key.len && (key.len == 0 || memcmp(e->key.text, key.text, (usize)key.len) == 0)) {
+			e->value = value;
+			return;
+		}
+	}
 	if (m->count == m->entry_cap) {
 		m->entry_cap = m->entry_cap ? m->entry_cap * 2 : 16;
 		m->entries = (tgStrMapEntry *)realloc(m->entries, (usize)m->entry_cap * sizeof(tgStrMapEntry));
 		TG_ASSERT(m->entries != NULL);
 	}
-	if (m->keys.chunk_size == 0) m->keys.chunk_size = 64 << 10;
-	char *text = (char *)tg_arena_alloc_raw(&m->keys, key.len + 1, 1);
-	if (key.len) memcpy(text, key.text, (usize)key.len);
-	text[key.len] = 0;
+	tgString stored = key;
+	if (copy_key) {
+		if (m->keys.chunk_size == 0) m->keys.chunk_size = 64 << 10;
+		char *text = (char *)tg_arena_alloc_raw(&m->keys, key.len + 1, 1);
+		if (key.len) memcpy(text, key.text, (usize)key.len);
+		text[key.len] = 0;
+		stored = tg_str_make(text, key.len);
+	}
 	tgStrMapEntry *e = &m->entries[m->count];
-	e->key = tg_str_make(text, key.len);
+	e->key = stored;
 	e->hash = h;
 	e->value = value;
 	m->count += 1;
-	tg__strmap_place(m, h, (u32)m->count);
+	m->slots[slot].tag = tag;
+	m->slots[slot].entry = (u32)m->count;
+}
+
+TG_INTERNAL void tg_strmap_set_hashed(tgStrMap *m, tgString key, u64 h, i64 value) {
+	tg__strmap_set(m, key, h, value, true);
+}
+
+TG_INTERNAL void tg_strmap_set_owned_hashed(tgStrMap *m, tgString key, u64 h, i64 value) {
+	tg__strmap_set(m, key, h, value, false);
 }
 
 TG_INTERNAL void tg_strmap_set(tgStrMap *m, tgString key, i64 value) {

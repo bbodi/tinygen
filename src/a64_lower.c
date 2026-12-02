@@ -1320,7 +1320,8 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			L->flags_vreg = 0;
 			a64_branch(L, L->flags_cond, -1, t, f);
 		} else if (a64_is_const(L, in->a, &k)) {
-			a64_jump(L, (k & 0xff) ? t : f);
+			i32 target = (k & 0xff) ? t : f;
+			if (target != L->next_block) a64_jump(L, target);
 		} else {
 			a64_branch(L, A64_NE, a64_test_bool(L, in->a), t, f);
 		}
@@ -1813,28 +1814,25 @@ TG_INTERNAL void a64_dup_heads(a64Lower *L, tgBlockPtrArray const *order, tgBool
 	}
 }
 
-TG_INTERNAL bool a64_lower_proc_with(tgProc *p, tgLowerOut *out, bool far_branches) {
-	tgModule *m = p->m;
-	a64Lower L;
-	memset(&L, 0, sizeof(L));
-	L.p = p;
-	L.out = out;
+TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches) {
+	a64Lower L = *Lp;
+	tgProc *p = L.p;
 	L.far_branches = far_branches;
-	L.a.m = m;
-	L.a.code = &out->text;
-	L.a.relocs = &out->relocs;
-	tg_array_make_cap(&L.fixups, 0, 64);
-
-	a64_lower_layout(&L);
+	L.flags_vreg = 0;
+	L.shift_vreg = 0;
+	L.addr_vreg = 0;
+	memset(&L.stored, 0, sizeof(L.stored));
+	tg_array_clear(&L.fixups);
 
 	tgAsm *a = &L.a;
 	// 32 byte aligned procedure starts, for the loop heads in them (A64_LOOP_ALIGN)
 	out->align = A64_LOOP_ALIGN;
 	L.proc_start = tg_pos(a);
 
-	// the arrays of dbg live as long as the module, in its arena
+	// keep scope_marks in the proc arena during emission so a far_branches retry does not leak
 	tgProcDebug dbg;
 	tg_proc_debug_init(&dbg, &p->m->arena);
+	dbg.scope_marks.arena = tg_arena();
 	dbg.name = p->debug_name.len > 0 ? p->debug_name : p->name;
 	dbg.link_name = p->name;
 	dbg.sym = p->sym;
@@ -2007,18 +2005,24 @@ TG_INTERNAL bool a64_lower_proc_with(tgProc *p, tgLowerOut *out, bool far_branch
 		if (!f->imm19) {
 			a64_patch_b(a, f->at, target->code_offset);
 		} else if (!a64_patch_imm19(a, f->at, target->code_offset)) {
-			tg_array_free(&dbg.scope_marks);
+			Lp->fixups = L.fixups;
 			tg_array_free(&order);
 			tg_array_free(&head);
 			tg_array_free(&dup);
 			tg_array_free(&pos);
-			a64_lower_free(&L);
 			return false;
 		}
 	}
 
 	dbg.end = tg_pos(a);
 	dbg.line_entry_count = (i32)(out->lines.count - dbg.line_entry_start);
+	// commit scope_marks into the module's arena now that emission succeeded
+	{
+		tgScopeMarkArray tmp = dbg.scope_marks;
+		memset(&dbg.scope_marks, 0, sizeof(dbg.scope_marks));
+		dbg.scope_marks.arena = &p->m->arena;
+		tg_array_add_elems(&dbg.scope_marks, tmp.data, tmp.count);
+	}
 
 	// dwarf numbers x19-x28 as themselves and d8-d15 as 72-79
 	tg_array_reserve(&dbg.saved_regs, 2*npairs);
@@ -2057,25 +2061,35 @@ TG_INTERNAL bool a64_lower_proc_with(tgProc *p, tgLowerOut *out, bool far_branch
 		tg_array_add(&dbg.vars, v);
 	}
 	out->dbg = dbg;
+	Lp->fixups = L.fixups;
 
 	tg_array_free(&order);
 	tg_array_free(&head);
 	tg_array_free(&dup);
 	tg_array_free(&pos);
-	a64_lower_free(&L);
 	return true;
 }
 
 TG_INTERNAL void a64_lower_proc(tgProc *p, tgLowerOut *out) {
-	if (a64_lower_proc_with(p, out, false)) {
-		return;
+	a64Lower L;
+	memset(&L, 0, sizeof(L));
+	L.p = p;
+	L.out = out;
+	L.a.m = p->m;
+	L.a.code = &out->text;
+	L.a.relocs = &out->relocs;
+	tg_array_make_cap(&L.fixups, 0, 64);
+
+	a64_lower_layout(&L);
+	if (!a64_lower_emit(&L, out, false)) {
+		// a conditional branch is out of range: start over with ones that reach anywhere
+		out->text.count = 0;
+		out->relocs.count = 0;
+		out->lines.count = 0;
+		out->pending.count = 0;
+		bool ok = a64_lower_emit(&L, out, true);
+		TG_ASSERT(ok);
+		(void)ok;
 	}
-	// a conditional branch is out of range: start over with ones that reach anywhere
-	out->text.count = 0;
-	out->relocs.count = 0;
-	out->lines.count = 0;
-	out->pending.count = 0;
-	bool ok = a64_lower_proc_with(p, out, true);
-	TG_ASSERT(ok);
-	(void)ok;
+	a64_lower_free(&L);
 }

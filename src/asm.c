@@ -19,12 +19,12 @@ TG_INTERNAL void tg_bytes(tgAsm *a, void const *data, isize n) {
 	tg_array_add_elems(a->code, (u8 const *)data, n);
 }
 
-TG_INTERNAL void tg_u16(tgAsm *a, u16 v) { tg_bytes(a, &v, 2); }
-TG_INTERNAL void tg_u32(tgAsm *a, u32 v) { tg_bytes(a, &v, 4); }
-TG_INTERNAL void tg_u64(tgAsm *a, u64 v) { tg_bytes(a, &v, 8); }
+TG_INTERNAL void tg_u16(tgAsm *a, u16 v) { tgb_u16(a->code, v); }
+TG_INTERNAL void tg_u32(tgAsm *a, u32 v) { tgb_u32(a->code, v); }
+TG_INTERNAL void tg_u64(tgAsm *a, u64 v) { tgb_u64(a->code, v); }
 
 TG_INTERNAL void tg_patch_u32(tgAsm *a, i64 at, u32 v) {
-	memmove(a->code->data + at, &v, 4);
+	tgb_patch_u32(a->code, (isize)at, v);
 }
 
 // A relocation in a data section.

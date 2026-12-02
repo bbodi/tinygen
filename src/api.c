@@ -155,6 +155,11 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
 int tyg_module_write(tyg_module *m, const char *path) {
 	const uint8_t *bytes = NULL;
 	size_t size = 0;
+	if (m == NULL) return 1;
+	if (path == NULL || path[0] == 0) {
+		tg_set_error(m, "tyg_module_write: empty path");
+		return 1;
+	}
 	m->object_path = tg_module_string(m, tg_str(path)); // CodeView's S_OBJNAME names the object
 	int emitted = tyg_module_emit(m, &bytes, &size);
 	m->object_path = tg_str_lit("");
@@ -222,7 +227,14 @@ void tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags) {
 		tg_set_error(m, "tyg_symbol_add_flags: bad symbol %d", sym);
 		return;
 	}
-	if ((flags & TYG_SYM_DECLARED) && !tg_c_declared_name_ok(m, m->symbols.data[sym].name.text)) return;
+	if (flags & TYG_SYM_DECLARED) {
+		tgSymbol const *s = &m->symbols.data[sym];
+		if (!tg_c_declared_name_ok(m, s->name.text)) return;
+		if (m->target.output == TYG_OUTPUT_C && (s->section != tgSection_Undef || s->alias_of != 0 || s->common_align != 0)) {
+			tg_set_error(m, "tyg_symbol_add_flags: %s is defined already", s->name.text);
+			return;
+		}
+	}
 	m->symbols.data[sym].flags |= tg_sym_flags_from_public(flags);
 }
 
@@ -232,8 +244,9 @@ int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes,
 		return 1;
 	}
 	if (!tg_c_check_not_declared(m, sym, "tyg_data")) return 1;
-	if (m->symbols.data[sym].section != tgSection_Undef) {
-		tg_set_error(m, "tyg_data: %s is defined already", m->symbols.data[sym].name.text);
+	tgSymbol const *s = &m->symbols.data[sym];
+	if (s->section != tgSection_Undef || s->alias_of != 0 || s->common_align != 0) {
+		tg_set_error(m, "tyg_data: %s is defined already", s->name.text);
 		return 1;
 	}
 	if (size < 0 || align < 1 || !tg_is_pow2(align)) {
@@ -266,11 +279,11 @@ int tyg_data_reloc(tyg_module *m, tyg_sym sym, int64_t offset, int size, tyg_sym
 		return 1;
 	}
 	tgSymbol const *s = &m->symbols.data[sym];
-	if (s->section == tgSection_Undef || tg_section_is_nobits(m, s->section)) {
+	if (s->section == tgSection_Undef || s->section == tgSection_Text || tg_section_is_nobits(m, s->section)) {
 		tg_set_error(m, "tyg_data_reloc: %s has no initialized data", s->name.text);
 		return 1;
 	}
-	if ((size != 8 && size != 4) || offset < 0 || offset + size > s->size) {
+	if ((size != 8 && size != 4) || offset < 0 || offset > s->size || size > s->size - offset) {
 		tg_set_error(m, "tyg_data_reloc: bad size %d or offset %lld in %s", size, (long long)offset, s->name.text);
 		return 1;
 	}
@@ -336,6 +349,10 @@ int tyg_data_named(tyg_module *m, tyg_sym sym, const char *section, unsigned fla
 
 int tyg_alias(tyg_module *m, tyg_sym alias, tyg_sym target) {
 	if (!tg_check_definable(m, alias, "tyg_alias")) return 1;
+	if (m->target.os == TYG_OS_DARWIN) {
+		tg_set_error(m, "tyg_alias: aliases are not supported on macOS");
+		return 1;
+	}
 	if (target < 0 || target >= m->symbols.count || target == alias) {
 		tg_set_error(m, "tyg_alias: bad target %d", target);
 		return 1;

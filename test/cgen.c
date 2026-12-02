@@ -1246,6 +1246,171 @@ static void check_declared_errors(tyg_target t) {
 	tyg_module_free(e);
 }
 
+// Regressions for C expression folding (10-char RHS, compound 0x..u ternary, _Bool forwarding,
+// volatile ordering/folding) and forward call with differing definition signature.
+static void build_regressions(void) {
+	const tyg_type *i8 = ty(TYG_I8), *i32 = ty(TYG_I32), *i64 = ty(TYG_I64), *ptr = tyg_type_ptr(m);
+	const tyg_dtype *dt_u8 = tyg_dt_base(m, "u8", TYG_DT_UNSIGNED, 1);
+	const tyg_dtype *dt_bool = tyg_dt_base(m, "bool", TYG_DT_BOOL, 1);
+
+	// 1. Named 1-letter u8 local x: `(uint8_t)x` is 10 chars; must not be treated as a constant
+	//    and hoisted past `x = 99`.
+	tyg_proc *p = begin("tg_fold_10char", TYG_SYM_GLOBAL, sig(i32, i8, NULL, NULL, 0));
+	tyg_local lx = tyg_local_new(p, 1, 1);
+	tyg_debug_var(p, "x", dt_u8, tyg_at_local(lx, 0), file, 1);
+	tyg_store(p, TYG_I8, tyg_at_local(lx, 0), tyg_param(p, 0), 0);
+	tyg_val snap = tyg_load(p, TYG_I8, tyg_at_local(lx, 0), 0);
+	tyg_store(p, TYG_I8, tyg_at_local(lx, 0), tyg_iconst(p, TYG_I8, 99), 0);
+	tyg_val after = tyg_load(p, TYG_I8, tyg_at_local(lx, 0), 0);
+	tyg_val sum = tyg_bin(p, TYG_ADD, tyg_convert(p, TYG_ZEXT, TYG_I32, snap), tyg_convert(p, TYG_ZEXT, TYG_I32, after));
+	tyg_ret(p, sum);
+	check(tyg_proc_end(p));
+
+	// 2. Select whose condition and false arm fold to hex constants: `0x1u ? v : 0x2u` must not
+	//    be misclassified as a constant (unparenthesized) when added to p1.
+	p = begin("tg_fold_ternary", TYG_SYM_GLOBAL, sig(i32, i32, i32, NULL, 0));
+	tyg_val sel = tyg_select(p, tyg_iconst(p, TYG_I8, 1), tyg_param(p, 0), k32(p, 2));
+	tyg_ret(p, tyg_bin(p, TYG_ADD, sel, tyg_param(p, 1)));
+	check(tyg_proc_end(p));
+
+	// 3. Named _Bool local: storing an i8 > 1 into _Bool must not clamp later uses of the vreg.
+	p = begin("tg_fold_bool_var", TYG_SYM_GLOBAL, sig(i32, i8, NULL, NULL, 0));
+	tyg_local lb = tyg_local_new(p, 1, 1);
+	tyg_debug_var(p, "b", dt_bool, tyg_at_local(lb, 0), file, 2);
+	tyg_val pv = tyg_param(p, 0);
+	tyg_store(p, TYG_I8, tyg_at_local(lb, 0), pv, 0);
+	tyg_val plus1 = tyg_bin(p, TYG_ADD, pv, tyg_iconst(p, TYG_I8, 1));
+	tyg_ret(p, tyg_convert(p, TYG_ZEXT, TYG_I32, plus1));
+	check(tyg_proc_end(p));
+
+	// 4. Volatile load used only in a Select arm must still execute before Select.
+	p = begin("tg_fold_vol_sel", TYG_SYM_GLOBAL, sig(i32, ptr, i8, NULL, 0));
+	tyg_val vl = tyg_load(p, TYG_I32, tyg_at_val(tyg_param(p, 0), 0), TYG_MEM_VOLATILE);
+	tyg_ret(p, tyg_select(p, tyg_param(p, 1), vl, k32(p, 7)));
+	check(tyg_proc_end(p));
+
+	// 5. Forward call with one signature to a procedure defined later with a different signature
+	//    (int64_t vs void *): C output must cast the forward call cleanly.
+	tyg_sym late_fn = tyg_symbol(m, "tg_late_sig_def", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	p = begin("tg_late_sig_call", TYG_SYM_GLOBAL, sig(i64, i64, NULL, NULL, 0));
+	tyg_arg la = V(tyg_param(p, 0));
+	tyg_ret(p, tyg_call(p, sig(i64, i64, NULL, NULL, 0), tyg_direct(late_fn), &la, 1, NULL, NULL));
+	check(tyg_proc_end(p));
+	p = tyg_proc_begin(m, late_fn, sig(i64, ptr, NULL, NULL, 0));
+	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_param(p, 0), k64(p, 11)));
+	check(tyg_proc_end(p));
+}
+
+// API validation, error paths and edge cases that must fail cleanly without crashing or looping.
+static void check_api_errors(tyg_target t) {
+	// tyg_switch: negative n and failed branch_table must not write out of bounds
+	{
+		tyg_module *e = tyg_module_new(t, "err_sw.tg");
+		const tyg_type *i32 = tyg_type_scalar(e, TYG_I32);
+		tyg_sig *s = tyg_sig_new(e, i32, &i32, 1, 0);
+		tyg_proc *p = tyg_proc_begin(e, tyg_symbol(e, "sw_neg", TYG_SYM_FUNC | TYG_SYM_GLOBAL), s);
+		int cs[1] = {0};
+		tyg_switch(p, tyg_param(p, 0), -5, NULL, cs, 1);
+		if (tyg_proc_end(p) == 0) { fprintf(stderr, "cgen.c: tyg_switch(n < 0) should fail\n"); exit(1); }
+		p = tyg_proc_begin(e, tyg_symbol(e, "sw_bad", TYG_SYM_FUNC | TYG_SYM_GLOBAL), s);
+		int64_t vals[1] = {1};
+		tyg_switch(p, 99999, 1, vals, cs, 1);
+		if (tyg_proc_end(p) == 0) { fprintf(stderr, "cgen.c: tyg_switch(bad v) should fail\n"); exit(1); }
+		tyg_module_free(e);
+	}
+	// tyg_type_name: arm64 macOS TYG_F80 (static const), C keyword, and >260-char colliding names
+	{
+		tyg_target mt = t;
+		mt.arch = TYG_ARCH_ARM64;
+		mt.os = TYG_OS_DARWIN;
+		tyg_module *e = tyg_module_new(mt, "err_tname.tg");
+		if (tyg_type_name(e, tyg_type_scalar(e, TYG_F80), "MyLD", NULL) == 0) {
+			fprintf(stderr, "cgen.c: tyg_type_name on apple f80 should fail\n");
+			exit(1);
+		}
+		tyg_field f = {tyg_type_scalar(e, TYG_I32), 0};
+		const tyg_type *r1 = tyg_type_record(e, 4, 4, &f, 1);
+		const tyg_type *r2 = tyg_type_record(e, 4, 4, &f, 1);
+		if (tyg_type_name(e, r1, "struct", NULL) == 0) {
+			fprintf(stderr, "cgen.c: tyg_type_name on C keyword should fail\n");
+			exit(1);
+		}
+		char long_name[280];
+		memset(long_name, 'a', 270);
+		long_name[270] = 0;
+		if (tyg_type_name(e, r1, long_name, NULL) != 0 || tyg_type_name(e, r2, long_name, NULL) != 0) {
+			fprintf(stderr, "cgen.c: tyg_type_name on long colliding names failed: %s\n", tyg_error(e));
+			exit(1);
+		}
+		tyg_module_free(e);
+	}
+	// tyg_data_reloc on function symbol & offset overflow; double-def alias/common; DECLARED on defined; NULL path; empty header
+	{
+		tyg_target lt = t;
+		lt.os = TYG_OS_LINUX;
+		lt.arch = TYG_ARCH_X64;
+		tyg_module *e = tyg_module_new(lt, "err_api.tg");
+		tyg_c_header(e, "");
+		if (tyg_module_write(e, NULL) == 0) { fprintf(stderr, "cgen.c: tyg_module_write(NULL) should fail\n"); exit(1); }
+		const tyg_type *vt = tyg_type_scalar(e, TYG_VOID);
+		tyg_sig *vs = tyg_sig_new(e, vt, NULL, 0, 0);
+		tyg_sym fn = tyg_symbol(e, "fn_rel", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+		tyg_proc *p = tyg_proc_begin(e, fn, vs);
+		tyg_ret(p, 0);
+		if (tyg_proc_end(p) != 0) { fprintf(stderr, "cgen.c: fn_rel failed\n"); exit(1); }
+		if (tyg_data_reloc(e, fn, 0, 8, fn, 0) == 0) { fprintf(stderr, "cgen.c: tyg_data_reloc on func should fail\n"); exit(1); }
+		uint64_t zero = 0;
+		tyg_sym d = tyg_symbol(e, "dat_rel", TYG_SYM_GLOBAL);
+		if (tyg_data(e, d, TYG_SECTION_DATA, &zero, 8, 8) != 0) { fprintf(stderr, "cgen.c: dat_rel failed\n"); exit(1); }
+		if (tyg_data_reloc(e, d, INT64_MAX - 2, 8, fn, 0) == 0) { fprintf(stderr, "cgen.c: tyg_data_reloc overflow should fail\n"); exit(1); }
+		tyg_sym al = tyg_symbol(e, "dat_alias", TYG_SYM_GLOBAL);
+		if (tyg_alias(e, al, d) != 0) { fprintf(stderr, "cgen.c: alias failed: %s\n", tyg_error(e)); exit(1); }
+		if (tyg_data(e, al, TYG_SECTION_DATA, &zero, 8, 8) == 0) { fprintf(stderr, "cgen.c: double-def alias via tyg_data should fail\n"); exit(1); }
+		tyg_sym cm = tyg_symbol(e, "dat_common", TYG_SYM_GLOBAL);
+		if (tyg_common(e, cm, 8, 8) != 0) { fprintf(stderr, "cgen.c: common failed\n"); exit(1); }
+		if (tyg_data(e, cm, TYG_SECTION_BSS, NULL, 8, 8) == 0) { fprintf(stderr, "cgen.c: double-def common via tyg_data should fail\n"); exit(1); }
+		if (tyg_dt_array(e, tyg_dt_base(e, "i64", TYG_DT_SIGNED, 8), INT64_MAX) != NULL) {
+			fprintf(stderr, "cgen.c: tyg_dt_array overflow should fail\n");
+			exit(1);
+		}
+		// TYG_VOID in vararg and va_arg must fail
+		const tyg_type *i32 = tyg_type_scalar(e, TYG_I32);
+		tyg_sig *vas = tyg_sig_new(e, vt, &i32, 1, TYG_SIG_VARIADIC);
+		p = tyg_proc_begin(e, tyg_symbol(e, "va_bad", TYG_SYM_FUNC | TYG_SYM_GLOBAL), vas);
+		tyg_arg va_args[2] = {V(tyg_param(p, 0)), V(tyg_param(p, 0))};
+		const tyg_type *vt_arr[1] = {vt};
+		tyg_call(p, vas, tyg_direct(fn), va_args, 2, vt_arr, NULL);
+		if (tyg_proc_end(p) == 0) { fprintf(stderr, "cgen.c: void vararg should fail\n"); exit(1); }
+		tyg_module_free(e);
+	}
+	// arm64 named exec section with 1-byte data + proc (previously infinite-looped)
+	{
+		tyg_target a64 = {TYG_ARCH_ARM64, TYG_OS_LINUX, 1, TYG_DEBUG_NONE, TYG_OUTPUT_OBJECT};
+		tyg_module *e = tyg_module_new(a64, "err_a64_exec.tg");
+		uint8_t b = 0x42;
+		tyg_sym d = tyg_symbol(e, "odd_exec_data", TYG_SYM_GLOBAL);
+		if (tyg_data_named(e, d, ".odd_exec", TYG_SECF_EXEC, &b, 1, 1) != 0) { fprintf(stderr, "cgen.c: odd_exec_data failed\n"); exit(1); }
+		tyg_sig *vs = tyg_sig_new(e, tyg_type_scalar(e, TYG_VOID), NULL, 0, 0);
+		tyg_proc *p = tyg_proc_begin(e, tyg_symbol(e, "odd_exec_fn", TYG_SYM_FUNC | TYG_SYM_GLOBAL), vs);
+		if (tyg_proc_section(p, ".odd_exec") != 0) { fprintf(stderr, "cgen.c: tyg_proc_section failed\n"); exit(1); }
+		tyg_ret(p, 0);
+		if (tyg_proc_end(p) != 0) { fprintf(stderr, "cgen.c: odd_exec_fn failed\n"); exit(1); }
+		const uint8_t *bytes; size_t size;
+		if (tyg_module_emit(e, &bytes, &size) != 0) { fprintf(stderr, "cgen.c: emit odd_exec failed\n"); exit(1); }
+		tyg_module_free(e);
+	}
+	// COFF 0-byte data symbol must emit cleanly in its own section
+	{
+		tyg_target wt = {TYG_ARCH_X64, TYG_OS_WINDOWS, 1, TYG_DEBUG_DEFAULT, TYG_OUTPUT_OBJECT};
+		tyg_module *e = tyg_module_new(wt, "err_coff_zero.tg");
+		tyg_sym z = tyg_symbol(e, "zero_sym", TYG_SYM_GLOBAL);
+		if (tyg_data(e, z, TYG_SECTION_RODATA, NULL, 0, 1) != 0) { fprintf(stderr, "cgen.c: zero_sym failed\n"); exit(1); }
+		const uint8_t *bytes; size_t size;
+		if (tyg_module_emit(e, &bytes, &size) != 0) { fprintf(stderr, "cgen.c: emit coff zero_sym failed\n"); exit(1); }
+		tyg_module_free(e);
+	}
+}
+
 // A foreign symbol the C renames (sqrt, sin: math.h names) gets the same C name in every
 // module, whatever its index: MSVC binds the C name to the real one program-wide.
 static void check_stable_names(tyg_target t) {
@@ -1314,7 +1479,9 @@ int main(int argc, char **argv) {
 	build_alloca();
 	build_debug();
 	build_host();
+	build_regressions();
 	check_declared_errors(t);
+	check_api_errors(t);
 	check_stable_names(t);
 	// arm64 Linux has no native long double yet; cgen_main.c checks none there
 	if (!(t.arch == TYG_ARCH_ARM64 && t.os == TYG_OS_LINUX && t.output == TYG_OUTPUT_OBJECT)) build_long_double();

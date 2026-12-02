@@ -790,8 +790,8 @@ enum {
 	tgSymbolFlag_TLS     = 1<<5,
 	tgSymbolFlag_Export  = 1<<6, // default visibility, reached through the GOT by a shared object; dllexport on Windows
 	tgSymbolFlag_Undef   = 1<<7, // only from tg_lower_sym_flags: the symbol has no section yet
-	tgSymbolFlag_Protected = 1<<8, // ELF STV_PROTECTED; not in tg_lower_sym_flags
-	tgSymbolFlag_Declared  = 1<<9, // C output: the header text declares it; not in tg_lower_sym_flags
+	tgSymbolFlag_Protected = 1<<8, // ELF STV_PROTECTED
+	tgSymbolFlag_Declared  = 1<<9, // C output: the header text declares it
 	tgSymbolFlag_DllImport = 1<<10, // Windows: a DLL's data, read through __imp_<name>
 };
 

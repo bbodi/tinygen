@@ -30,7 +30,7 @@ TG_INTERNAL i32 tg_symbol(tgModule *m, tgString name) {
 		s.flags = tgSymbolFlag_Global;
 		index = (i32)m->symbols.count;
 		tg_array_add(&m->symbols, s);
-		tg_strmap_set_hashed(&m->symbol_map, s.name, h, index);
+		tg_strmap_set_owned_hashed(&m->symbol_map, s.name, h, index);
 	}
 	return index;
 }
@@ -249,8 +249,9 @@ TG_INTERNAL i32 tg_add_file(tgModule *m, tgString path) {
 		id = (i32)*found;
 	} else {
 		id = (i32)m->files.count + 1;
-		tg_array_add(&m->files, tg_module_string(m, path));
-		tg_strmap_set_hashed(&m->file_ids, path, h, id);
+		tgString owned = tg_module_string(m, path);
+		tg_array_add(&m->files, owned);
+		tg_strmap_set_owned_hashed(&m->file_ids, owned, h, id);
 	}
 	return id;
 }
@@ -286,17 +287,14 @@ TG_INTERNAL void tg_append_lowered(tgModule *m, tgLowerOut *out) {
 
 	tgSection section = out->section != tgSection_Undef ? out->section : tgSection_Text;
 	tgBytes *text = tg_section_bytes(m, section);
+	i64 *align = tg_section_align_ref(m, section);
+	*align = tg_max(*align, out->align);
 	if (tg_is_arm64()) {
-		u32 brk = 0xD4200020; // brk #1
-		if (section != tgSection_Text) {
-			i64 *align = tg_section_align_ref(m, section);
-			*align = tg_max(*align, out->align);
-		}
-		while (text->count % out->align != 0) tg_array_add_elems(text, (u8 *)&brk, 4);
+		// Align to 4 bytes first in case a named exec section has unaligned data, then pad with brk #1.
+		tgb_align(text, 4, 0);
+		while (text->count % out->align != 0) tgb_u32(text, 0xD4200020u);
 	} else {
-		i64 *align = tg_section_align_ref(m, section);
-		*align = tg_max(*align, out->align);
-		while (text->count % out->align != 0) tg_array_add(text, (u8)0xCC);
+		tgb_align(text, (isize)out->align, 0xCC);
 	}
 	i64 base = text->count;
 	tg_array_add_elems(text, out->text.data, out->text.count);

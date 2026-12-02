@@ -144,6 +144,34 @@ typedef struct tgElfRela {
 	i64 r_addend;
 } tgElfRela;
 
+TG_INTERNAL void tg_elf_emit_rela(tgBytes *b, tgElfRela const *r) {
+	tgb_u64(b, r->r_offset);
+	tgb_u64(b, r->r_info);
+	tgb_u64(b, (u64)r->r_addend);
+}
+
+TG_INTERNAL void tg_elf_emit_sym(tgBytes *b, tgElfSym const *s) {
+	tgb_u32(b, s->st_name);
+	tgb_u8(b, s->st_info);
+	tgb_u8(b, s->st_other);
+	tgb_u16(b, s->st_shndx);
+	tgb_u64(b, s->st_value);
+	tgb_u64(b, s->st_size);
+}
+
+TG_INTERNAL void tg_elf_emit_shdr(tgBytes *b, tgElfShdr const *s) {
+	tgb_u32(b, s->sh_name);
+	tgb_u32(b, s->sh_type);
+	tgb_u64(b, s->sh_flags);
+	tgb_u64(b, s->sh_addr);
+	tgb_u64(b, s->sh_offset);
+	tgb_u64(b, s->sh_size);
+	tgb_u32(b, s->sh_link);
+	tgb_u32(b, s->sh_info);
+	tgb_u64(b, s->sh_addralign);
+	tgb_u64(b, s->sh_entsize);
+}
+
 TG_ARRAY(tgElfSymArray, tgElfSym);
 
 TG_INTERNAL tgOutSection tg_elf_out_section_of(tgSection s) {
@@ -213,7 +241,7 @@ TG_INTERNAL void tg_elf_add_extra(tgBytes *sec, i32 const *section_sym, tgElfNam
 		er.r_offset = (u64)r->offset;
 		er.r_info = ((u64)sym << 32) | r->type;
 		er.r_addend = r->addend;
-		tgb_bytes(tg_elf_rela_for(sec, target), &er, (isize)sizeof(er));
+		tg_elf_emit_rela(tg_elf_rela_for(sec, target), &er);
 	}
 }
 
@@ -357,8 +385,7 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		tg_array_add(&info_relocs, rs);
 		for (isize i = 0; i < d.ranges_refs.count; i++) {
 			isize at = d.ranges_refs.data[i];
-			u32 off = 0;
-			memmove(&off, d.info.data + at, 4);
+			u32 off = tg_get_u32(d.info.data + at);
 			tgExtraReloc r;
 			r.offset = at;
 			r.sym_section = tgOut_DebugRanges;
@@ -524,6 +551,7 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	}
 
 	// relocations
+	bool ok = true;
 	for (isize i = 0; i < m->relocs.count; i++) {
 		tgReloc const *r = &m->relocs.data[i];
 		tgSymbol const *s = &m->symbols.data[r->sym];
@@ -535,18 +563,9 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 			if (s->section == tgSection_Undef) {
 				// a local symbol has no ELF symbol of its own, so it must be defined here
 				tg_set_error(m, "the local symbol %.*s is used but not defined", (int)s->name.len, s->name.text);
-				for (tgOutSection k = 0; k < tgOut_COUNT; k++) tg_array_free(&sec[k]);
-				tg_array_free(&extra_relocs);
-				tg_array_free(&info_relocs);
-				tg_array_free(&line_relocs);
-	tg_array_free(&ranges_relocs);
-				tg_array_free(&info_sym_relocs);
 				tg_array_free(&strtab);
-				tg_array_free(&syms);
-				free(sym_index);
-				for (isize k = 0; k < named_count; k++) tg_array_free(&named[k].rela);
-				free(named);
-				return false;
+				ok = false;
+				goto done;
 			}
 			elf_sym = (u32)tg_elf_section_sym_of(section_sym, named, s->section);
 			addend += s->offset;
@@ -583,9 +602,9 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		er.r_info = ((u64)elf_sym << 32) | type;
 		er.r_addend = addend;
 		if (r->section >= tgSection_COUNT) {
-			tgb_bytes(&named[r->section - tgSection_COUNT].rela, &er, (isize)sizeof(er));
+			tg_elf_emit_rela(&named[r->section - tgSection_COUNT].rela, &er);
 		} else {
-			tgb_bytes(tg_elf_rela_for(sec, tg_elf_out_section_of(r->section)), &er, (isize)sizeof(er));
+			tg_elf_emit_rela(tg_elf_rela_for(sec, tg_elf_out_section_of(r->section)), &er);
 		}
 	}
 	tg_elf_add_extra(sec, section_sym, named, tgOut_EhFrame, &extra_relocs);
@@ -604,11 +623,11 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 			er.r_info = ((u64)tg_elf_section_sym_of(section_sym, named, s->section) << 32) | r->type;
 			er.r_addend = s->offset;
 		}
-		tgb_bytes(&sec[tgOut_RelaDebugInfo], &er, (isize)sizeof(er));
+		tg_elf_emit_rela(&sec[tgOut_RelaDebugInfo], &er);
 	}
 
 	for (isize i = 0; i < syms.count; i++) {
-		tgb_bytes(&sec[tgOut_Symtab], &syms.data[i], (isize)sizeof(tgElfSym));
+		tg_elf_emit_sym(&sec[tgOut_Symtab], &syms.data[i]);
 	}
 	sec[tgOut_Strtab] = strtab;
 
@@ -725,11 +744,11 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	u64 shoff = (u64)out->count;
 	for (tgOutSection i = 0; i < tgOut_COUNT; i++) {
 		if (!present[i]) continue;
-		tgb_bytes(out, &sh[i], (isize)sizeof(tgElfShdr));
+		tg_elf_emit_shdr(out, &sh[i]);
 	}
 	for (isize i = 0; i < named_count; i++) {
-		tgb_bytes(out, &nsh[2*i], (isize)sizeof(tgElfShdr));
-		if (named[i].has_relocs) tgb_bytes(out, &nsh[2*i + 1], (isize)sizeof(tgElfShdr));
+		tg_elf_emit_shdr(out, &nsh[2*i]);
+		if (named[i].has_relocs) tg_elf_emit_shdr(out, &nsh[2*i + 1]);
 	}
 	free(nsh);
 
@@ -739,25 +758,18 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	h[5] = 1; // little endian
 	h[6] = 1; // version
 	h[7] = 0; // System V
-	u16 e_type = 1;      // relocatable
-	u16 e_machine = arm64 ? 183 : 62; // aarch64 or x86-64
-	u32 e_version = 1;
-	u64 zero = 0;
-	u16 e_ehsize = 64;
-	u16 e_shentsize = (u16)sizeof(tgElfShdr);
-	u16 e_shnum = (u16)shnum;
-	u16 e_shstrndx = (u16)shndx[tgOut_Shstrtab];
-	memmove(h + 16, &e_type, 2);
-	memmove(h + 18, &e_machine, 2);
-	memmove(h + 20, &e_version, 4);
-	memmove(h + 24, &zero, 8); // entry
-	memmove(h + 32, &zero, 8); // phoff
-	memmove(h + 40, &shoff, 8);
-	memmove(h + 52, &e_ehsize, 2);
-	memmove(h + 58, &e_shentsize, 2);
-	memmove(h + 60, &e_shnum, 2);
-	memmove(h + 62, &e_shstrndx, 2);
+	tg_put_u16(h + 16, 1);                      // relocatable
+	tg_put_u16(h + 18, arm64 ? 183 : 62);       // aarch64 or x86-64
+	tg_put_u32(h + 20, 1);                      // version
+	tg_put_u64(h + 24, 0);                      // entry
+	tg_put_u64(h + 32, 0);                      // phoff
+	tg_put_u64(h + 40, shoff);
+	tg_put_u16(h + 52, 64);                     // ehsize
+	tg_put_u16(h + 58, (u16)sizeof(tgElfShdr)); // shentsize
+	tg_put_u16(h + 60, (u16)shnum);
+	tg_put_u16(h + 62, (u16)shndx[tgOut_Shstrtab]);
 
+done:
 	for (tgOutSection i = 0; i < tgOut_COUNT; i++) tg_array_free(&sec[i]);
 	tg_array_free(&extra_relocs);
 	tg_array_free(&info_relocs);
@@ -768,5 +780,5 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	free(sym_index);
 	for (isize k = 0; k < named_count; k++) tg_array_free(&named[k].rela);
 	free(named);
-	return true;
+	return ok;
 }

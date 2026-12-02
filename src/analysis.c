@@ -6,15 +6,16 @@
 // IR walks
 ////////////////////////////////////////////////////////////////
 
-// f(ctx, vreg, is_def). tg_for_each_vreg is inlined into its callers, so that each pass
-// calls its f directly or inlines it: the passes visit every operand of every instruction.
+// f(ctx, vreg, is_def) and slot-based walker f(ctx, &vreg, is_def) shared by analysis and renaming.
+// Both are inlined into their callers so each pass inlines its callback directly.
 typedef void (*tgVregProc)(void *ctx, u32 v, bool is_def);
+typedef void (*tgVregSlotProc)(void *ctx, u32 *v, bool is_def);
 
-TG_FORCEINLINE void tg__use_mem(tgMem const *m, tgVregProc f, void *ctx) {
-	if (m->kind == tgMem_Reg) f(ctx, m->base, false);
+TG_FORCEINLINE void tg__use_mem_slot(tgMem *m, tgVregSlotProc f, void *ctx) {
+	if (m->kind == tgMem_Reg) f(ctx, &m->base, false);
 }
 
-TG_FORCEINLINE void tg_for_each_vreg(tgProc *p, tgInstr const *in, tgVregProc f, void *ctx) {
+TG_FORCEINLINE void tg_for_each_vreg_slot(tgProc *p, tgInstr *in, tgVregSlotProc f, void *ctx) {
 	switch (in->op) {
 	case tgOp_Nop:
 	case tgOp_Loc:
@@ -33,133 +34,147 @@ TG_FORCEINLINE void tg_for_each_vreg(tgProc *p, tgInstr const *in, tgVregProc f,
 	case tgOp_FrameAddress:
 	case tgOp_ReturnAddress:
 	case tgOp_Param:
-		f(ctx, in->dst, true);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_Lea:
 	case tgOp_Load:
 	case tgOp_AtomicLoad:
-		tg__use_mem(&in->mem, f, ctx);
-		f(ctx, in->dst, true);
+		tg__use_mem_slot(&in->mem, f, ctx);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_Store:
 	case tgOp_AtomicStore:
-		f(ctx, in->a, false);
-		tg__use_mem(&in->mem, f, ctx);
+		f(ctx, &in->a, false);
+		tg__use_mem_slot(&in->mem, f, ctx);
 		break;
 	case tgOp_MemZero:
 	case tgOp_Prefetch:
-		tg__use_mem(&in->mem, f, ctx);
+		tg__use_mem_slot(&in->mem, f, ctx);
 		break;
 	case tgOp_MemCopy:
 	case tgOp_MemMove:
 	case tgOp_VaCopy:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
 		break;
 	case tgOp_MemCopyDyn:
 	case tgOp_MemMoveDyn:
 	case tgOp_MemSetDyn:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
-		f(ctx, in->c, false);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		f(ctx, &in->c, false);
 		break;
 	case tgOp_Select:
 	case tgOp_Fma:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
-		f(ctx, in->c, false);
-		f(ctx, in->dst, true);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		f(ctx, &in->c, false);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_Branch:
 	case tgOp_VaStart:
-		f(ctx, in->a, false);
+		f(ctx, &in->a, false);
 		break;
 	case tgOp_AtomicRmw:
-		f(ctx, in->a, false);
-		tg__use_mem(&in->mem, f, ctx);
-		f(ctx, in->dst, true);
+		f(ctx, &in->a, false);
+		tg__use_mem_slot(&in->mem, f, ctx);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_AtomicCas:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
-		tg__use_mem(&in->mem, f, ctx);
-		f(ctx, in->dst, true);
-		f(ctx, in->c, true);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		tg__use_mem_slot(&in->mem, f, ctx);
+		f(ctx, &in->dst, true);
+		f(ctx, &in->c, true);
 		break;
 	case tgOp_Cpuid:
 	case tgOp_Xgetbv:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
-		tg__use_mem(&in->mem, f, ctx);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		tg__use_mem_slot(&in->mem, f, ctx);
 		break;
 	case tgOp_Vec128:
-		if (in->a) f(ctx, in->a, false);
-		if (in->b) f(ctx, in->b, false);
-		if (in->c) f(ctx, in->c, false);
-		tg__use_mem(&in->mem, f, ctx);
+		if (in->a) f(ctx, &in->a, false);
+		if (in->b) f(ctx, &in->b, false);
+		if (in->c) f(ctx, &in->c, false);
+		tg__use_mem_slot(&in->mem, f, ctx);
 		break;
 	case tgOp_Valgrind:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
-		f(ctx, in->dst, true);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_X87:
-		if (in->a) f(ctx, in->a, false);
-		if (in->b) f(ctx, in->b, false);
-		if (in->c) f(ctx, in->c, false);
-		if (in->dst) f(ctx, in->dst, true);
+		if (in->a) f(ctx, &in->a, false);
+		if (in->b) f(ctx, &in->b, false);
+		if (in->c) f(ctx, &in->c, false);
+		if (in->dst) f(ctx, &in->dst, true);
 		break;
 	case tgOp_TlsAddr:
-		f(ctx, in->dst, true);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_Alloca:
-		f(ctx, in->a, false);
-		f(ctx, in->dst, true);
+		f(ctx, &in->a, false);
+		f(ctx, &in->dst, true);
 		break;
 	case tgOp_StackRestore:
-		f(ctx, in->a, false);
+		f(ctx, &in->a, false);
 		break;
 	case tgOp_AddOvf:
 	case tgOp_SubOvf:
 	case tgOp_MulOvf:
-		f(ctx, in->a, false);
-		f(ctx, in->b, false);
-		f(ctx, in->dst, true);
-		f(ctx, in->c, true);
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		f(ctx, &in->dst, true);
+		f(ctx, &in->c, true);
 		break;
 	case tgOp_Call:
 	case tgOp_Ret:
 	case tgOp_Syscall: {
-		tgCall const *c = &p->calls.data[(isize)in->imm];
-		if (c->target_vreg) f(ctx, c->target_vreg, false);
+		tgCall *c = &p->calls.data[(isize)in->imm];
+		if (c->target_vreg) f(ctx, &c->target_vreg, false);
 		for (isize i = 0; i < c->args.count; i++) {
-			tgCallArg const *arg = &c->args.data[i];
+			tgCallArg *arg = &c->args.data[i];
 			switch (arg->kind) {
 			case tgCallArg_Gpr:
 			case tgCallArg_Xmm:
 			case tgCallArg_Stack:
-				f(ctx, arg->vreg, false);
+				f(ctx, &arg->vreg, false);
 				break;
 			default:
-				tg__use_mem(&arg->mem, f, ctx);
+				tg__use_mem_slot(&arg->mem, f, ctx);
 				break;
 			}
 		}
 		for (isize i = 0; i < c->rets.count; i++) {
-			tg__use_mem(&c->rets.data[i].dst, f, ctx);
+			tg__use_mem_slot(&c->rets.data[i].dst, f, ctx);
 		}
-		if (in->op == tgOp_Syscall || c->result_vreg != 0) f(ctx, c->result_vreg, true);
+		if (in->op == tgOp_Syscall || c->result_vreg != 0) f(ctx, &c->result_vreg, true);
 		break;
 	}
 	default:
 		// unary and binary ops
-		f(ctx, in->a, false);
-		if (in->op >= tgOp_Add && in->op <= tgOp_FDiv) f(ctx, in->b, false);
-		if (in->op == tgOp_MulHiU) f(ctx, in->b, false);
-		if (in->op == tgOp_ICmp || in->op == tgOp_FCmp) f(ctx, in->b, false);
-		f(ctx, in->dst, true);
+		f(ctx, &in->a, false);
+		if (in->op >= tgOp_Add && in->op <= tgOp_FDiv) f(ctx, &in->b, false);
+		if (in->op == tgOp_MulHiU) f(ctx, &in->b, false);
+		if (in->op == tgOp_ICmp || in->op == tgOp_FCmp) f(ctx, &in->b, false);
+		f(ctx, &in->dst, true);
 		break;
 	}
+}
+
+typedef struct tgVregValCtx { tgVregProc f; void *ctx; } tgVregValCtx;
+
+TG_FORCEINLINE void tg__vreg_slot_to_val(void *vctx, u32 *slot, bool is_def) {
+	tgVregValCtx *c = (tgVregValCtx *)vctx;
+	c->f(c->ctx, *slot, is_def);
+}
+
+TG_FORCEINLINE void tg_for_each_vreg(tgProc *p, tgInstr const *in, tgVregProc f, void *ctx) {
+	tgVregValCtx vc;
+	vc.f = f;
+	vc.ctx = ctx;
+	tg_for_each_vreg_slot(p, (tgInstr *)in, tg__vreg_slot_to_val, &vc);
 }
 
 // Whether the op only computes its result, so it can be skipped when nothing reads it.
@@ -489,7 +504,7 @@ TG_INTERNAL void tg__cleanup_unuse(void *ctx, u32 v, bool is_def) {
 
 TG_INTERNAL void tg__cleanup_kill(tgCleanup *C, tgInstr *in) {
 	tg_for_each_vreg(C->p, in, tg__cleanup_unuse, C);
-	if (in->op == tgOp_Load) {
+	if (in->op == tgOp_Load || in->op == tgOp_Lea) {
 		i32 l = tg__cleanup_local_of(&in->mem);
 		if (l >= 0) C->reads.data[l]--;
 	}
@@ -1140,6 +1155,7 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts const *counts) {
 						reads.data[sl]--;
 						fwd.data[sl] = true;
 						in->b = facts[k].sbase;
+						in->op = tgOp_MemMove; // dst and forwarded source may overlap
 						forwarded = true;
 					}
 				}
@@ -1217,114 +1233,13 @@ done:
 	tg_array_free(&copies);
 }
 
+TG_FORCEINLINE void tg__rename_slot(void *ctx, u32 *slot, bool is_def) {
+	if (!is_def) *slot = ((u32 const *)ctx)[*slot];
+}
+
 // Replaces each vreg that `in` reads by map[vreg]; the vregs it writes stay.
 TG_INTERNAL void tg__rename_uses(tgProc *p, tgInstr *in, u32 const *map) {
-#define TG_RN(x) ((x) = map[(x)])
-#define TG_RN_MEM(m) do { if ((m).kind == tgMem_Reg) TG_RN((m).base); } while (0)
-	switch (in->op) {
-	case tgOp_Nop:
-	case tgOp_Loc:
-	case tgOp_Scope:
-	case tgOp_Jump:
-	case tgOp_Unreachable:
-	case tgOp_Trap:
-	case tgOp_DebugTrap:
-	case tgOp_AtomicFence:
-	case tgOp_CpuRelax:
-	case tgOp_IConst:
-	case tgOp_FConst:
-	case tgOp_ReadCycleCounter:
-	case tgOp_StackPointer:
-	case tgOp_FrameAddress:
-	case tgOp_ReturnAddress:
-	case tgOp_TlsAddr:
-	case tgOp_Param:
-		break;
-	case tgOp_Lea:
-	case tgOp_Load:
-	case tgOp_AtomicLoad:
-	case tgOp_MemZero:
-	case tgOp_Prefetch:
-		TG_RN_MEM(in->mem);
-		break;
-	case tgOp_Store:
-	case tgOp_AtomicStore:
-	case tgOp_AtomicRmw:
-		TG_RN(in->a);
-		TG_RN_MEM(in->mem);
-		break;
-	case tgOp_MemCopy:
-	case tgOp_MemMove:
-	case tgOp_VaCopy:
-	case tgOp_Valgrind:
-	case tgOp_AddOvf:
-	case tgOp_SubOvf:
-	case tgOp_MulOvf:
-		TG_RN(in->a);
-		TG_RN(in->b);
-		break;
-	case tgOp_MemCopyDyn:
-	case tgOp_MemMoveDyn:
-	case tgOp_MemSetDyn:
-	case tgOp_Select:
-	case tgOp_Fma:
-		TG_RN(in->a);
-		TG_RN(in->b);
-		TG_RN(in->c);
-		break;
-	case tgOp_Branch:
-	case tgOp_Alloca:
-	case tgOp_StackRestore:
-	case tgOp_VaStart:
-		TG_RN(in->a);
-		break;
-	case tgOp_AtomicCas:
-	case tgOp_Cpuid:
-	case tgOp_Xgetbv:
-		TG_RN(in->a);
-		TG_RN(in->b);
-		TG_RN_MEM(in->mem);
-		break;
-	case tgOp_Vec128:
-		TG_RN(in->a);
-		TG_RN(in->b);
-		TG_RN(in->c);
-		TG_RN_MEM(in->mem);
-		break;
-	case tgOp_X87:
-		TG_RN(in->a);
-		TG_RN(in->b);
-		TG_RN(in->c);
-		break;
-	case tgOp_Call:
-	case tgOp_Ret:
-	case tgOp_Syscall: {
-		tgCall *c = &p->calls.data[(isize)in->imm];
-		TG_RN(c->target_vreg);
-		for (isize i = 0; i < c->args.count; i++) {
-			tgCallArg *arg = &c->args.data[i];
-			switch (arg->kind) {
-			case tgCallArg_Gpr:
-			case tgCallArg_Xmm:
-			case tgCallArg_Stack:
-				TG_RN(arg->vreg);
-				break;
-			default:
-				TG_RN_MEM(arg->mem);
-				break;
-			}
-		}
-		for (isize i = 0; i < c->rets.count; i++) TG_RN_MEM(c->rets.data[i].dst);
-		break;
-	}
-	default:
-		// unary and binary ops
-		TG_RN(in->a);
-		if ((in->op >= tgOp_Add && in->op <= tgOp_FDiv) || in->op == tgOp_MulHiU || in->op == tgOp_ICmp || in->op == tgOp_FCmp) TG_RN(in->b);
-		break;
-	}
-#undef TG_RN
-#undef TG_RN_MEM
+	tg_for_each_vreg_slot(p, in, tg__rename_slot, (void *)map);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -1361,7 +1276,12 @@ TG_INTERNAL bool tg__cse_two(tgOp op) {
 	return op != tgOp_Neg && op != tgOp_Not && op != tgOp_Zext && op != tgOp_Sext && op != tgOp_Trunc;
 }
 
-typedef struct tgCseEntry { tgOp op; tgType type; u32 aux; u32 a, b, dst; } tgCseEntry;
+typedef struct tgCseEntry { tgOp op; tgType type; u32 aux; u32 a, b, dst; i32 ii; } tgCseEntry;
+
+// Whether operand v was redefined inside block bi strictly between earlier instruction `since` and `now`.
+TG_INTERNAL bool tg__cse_redefined_between(tgForward const *F, u32 v, i32 bi, i32 since, i32 now) {
+	return v != 0 && F->defs.data[v] == 1 && F->def_block.data[v] == bi && F->def_at.data[v] > since && F->def_at.data[v] < now;
+}
 
 // A vreg that one instruction defines, or a constant: it holds one value wherever it is read.
 TG_INTERNAL bool tg__cse_operand(tgProc *p, tgForward const *F, u32 v) {
@@ -1415,6 +1335,8 @@ TG_INTERNAL void tg_forward_copies(tgProc *p, tgVregCounts const *counts) {
 				for (; k < ncse; k++) {
 					tgCseEntry const *e = &cse[k];
 					if (e->op != in->op || e->type != in->type || e->aux != in->aux || p->vregs.data[e->dst] != p->vregs.data[v]) continue;
+					if (tg__cse_redefined_between(&F, a, (i32)bi, e->ii, (i32)ii) ||
+					    tg__cse_redefined_between(&F, c, (i32)bi, e->ii, (i32)ii)) continue;
 					if ((tg__same_value(p, e->a, a) && tg__same_value(p, e->b, c)) ||
 					    (commutes && tg__same_value(p, e->a, c) && tg__same_value(p, e->b, a))) break;
 				}
@@ -1430,6 +1352,7 @@ TG_INTERNAL void tg_forward_copies(tgProc *p, tgVregCounts const *counts) {
 					e.a = a;
 					e.b = c;
 					e.dst = v;
+					e.ii = (i32)ii;
 					cse[ncse < 64 ? ncse++ : (ii % 64)] = e;
 				}
 				continue;

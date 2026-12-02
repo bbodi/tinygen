@@ -156,11 +156,11 @@ TG_INTERNAL void a64_register_pieces(a64Class *c, tyg_type const *t) {
 	}
 }
 
-TG_INTERNAL void a64_hfa_pieces(a64Class *c, tgType base, i64 count) {
+TG_INTERNAL void a64_hfa_pieces(a64Class *c, tgType base, i64 count, i64 type_align) {
 	i64 i;
 	i32 size = tg_type_size(base);
 	c->block = true;
-	c->block_align = size;
+	c->block_align = tg_max(size, (i32)tg_min(type_align, (i64)16));
 	for (i = 0; i < count; i++) {
 		a64_add_piece(c, base, size, (i32)(i*size), tgLoc_Xmm, tgExt_None);
 	}
@@ -203,7 +203,7 @@ TG_INTERNAL a64Class a64_classify_arg(tyg_type const *t) {
 	if (tg_t_is_scalar(t)) {
 		a64_register_pieces(&c, t);
 	} else if (a64_hfa(t, &base, &count)) {
-		a64_hfa_pieces(&c, base, count);
+		a64_hfa_pieces(&c, base, count, t->align);
 	} else if (t->size <= 16) {
 		a64_int_coerced_pieces(&c, t);
 	} else {
@@ -225,7 +225,7 @@ TG_INTERNAL a64Class a64_classify_ret(tyg_type const *t) {
 		// Apple extends a short result too, in the callee
 		a64_register_pieces(&c, t);
 	} else if (a64_hfa(t, &base, &count)) {
-		a64_hfa_pieces(&c, base, count);
+		a64_hfa_pieces(&c, base, count, t->align);
 	} else if (t->size > 16) {
 		c.kind = tgArg_Indirect;
 	} else {

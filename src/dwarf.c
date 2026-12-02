@@ -100,7 +100,9 @@ enum {
 	TDW_OP_breg0 = 0x70,
 	TDW_OP_regx  = 0x90,
 	TDW_OP_constu = 0x10,
+	TDW_OP_consts = 0x11,
 	TDW_OP_and    = 0x1a,
+	TDW_OP_plus   = 0x22,
 	TDW_OP_plus_uconst = 0x23,
 	TDW_OP_call_frame_cfa = 0x9c,
 
@@ -778,14 +780,14 @@ TG_INTERNAL void tg_dwarf_scopes(tgDwarfScopes *sc, tgProcDebug const *pd, i32 l
 // On macOS the symbol of a thread local is its TLV descriptor, which lldb resolves with form_tls_address.
 // Like LLVM, a thread local on arm64 Linux has an empty location: its linkers reject the relocation.
 // So does one on Windows, where gdb has no way to find the thread's block from DWARF.
-TG_INTERNAL void tg_dwarf_symbol_location(tgModule *m, tgBytes *b, tgDwarfAddrArray *addrs, i32 sym) {
+TG_INTERNAL void tg_dwarf_symbol_location(tgModule *m, tgBytes *b, tgDwarfAddrArray *addrs, i32 sym, i64 offset) {
 	bool tls = (m->symbols.data[sym].flags & tgSymbolFlag_TLS) != 0;
 	if (tls && ((tg_is_arm64() && !tg_is_darwin()) || tg_is_windows())) {
 		tgb_uleb(b, 0);
 		return;
 	}
 	i64 realign = m->symbols.data[sym].realign;
-	u8 round_buf[32];
+	u8 round_buf[64];
 	tgBytes round;
 	memset(&round, 0, sizeof(round));
 	if (realign != 0) {
@@ -795,6 +797,14 @@ TG_INTERNAL void tg_dwarf_symbol_location(tgModule *m, tgBytes *b, tgDwarfAddrAr
 		tgb_u8(&round, (u8)TDW_OP_constu);
 		tgb_uleb(&round, ~(u64)(realign-1));
 		tgb_u8(&round, (u8)TDW_OP_and);
+	}
+	if (offset > 0) {
+		tgb_u8(&round, (u8)TDW_OP_plus_uconst);
+		tgb_uleb(&round, (u64)offset);
+	} else if (offset < 0) {
+		tgb_u8(&round, (u8)TDW_OP_consts);
+		tgb_sleb(&round, offset);
+		tgb_u8(&round, (u8)TDW_OP_plus);
 	}
 	isize round_count = round.count;
 	if (round_count) memcpy(round_buf, round.data, (usize)round_count);
@@ -846,7 +856,7 @@ TG_INTERNAL void tg_dwarf_chunk_var(tgDwarfProcChunk *c, tgDebugVar const *v) {
 	tgb_uleb(b, v->is_param ? tgAbbrev_Param : tgAbbrev_Var);
 	tgb_str(b, v->name);
 	if (v->local < 0) {
-		tg_dwarf_symbol_location(c->procs->m, b, &c->addrs, v->sym);
+		tg_dwarf_symbol_location(c->procs->m, b, &c->addrs, v->sym, v->offset);
 		tgb_uleb(b, (u64)tg_max(v->line, 0));
 		tg_dwarf_chunk_type_ref(c, v->type);
 		return;
@@ -1210,7 +1220,7 @@ TG_INTERNAL void tg_dwarf_build(tgModule *m, tgDwarf *d) {
 				tgb_u8(b, (u8)((m->symbols.data[g->sym].flags & tgSymbolFlag_Global) ? 1 : 0));
 				tgb_uleb(b, (u64)tg_max(g->file_id, 1));
 				tgb_uleb(b, (u64)tg_max(g->line, 0));
-				tg_dwarf_symbol_location(m, b, &d->info_addrs, g->sym);
+				tg_dwarf_symbol_location(m, b, &d->info_addrs, g->sym, 0);
 			} else {
 				tgb_sleb(b, g->value);
 			}

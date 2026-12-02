@@ -334,6 +334,11 @@ TG_INTERNAL void x64_win64_prologue(x64Lower *L, tgProcDebug *dbg) {
 		x64_alu_rm_imm(a, ALU_SUB, 4, x64_r(R10), 1);
 		i64 j = x64_jcc32(a, CC_NE);
 		x64_patch_rel32(a, j, loop);
+		if (total % 4096 != 0) {
+			// probe the final page in case rsp started near the bottom of a page
+			x64_alu_rm_imm(a, ALU_SUB, 8, x64_r(R11), (i32)(total % 4096));
+			x64_test_rm_r(a, 8, x64_m(R11, 0), R11);
+		}
 	}
 
 	x64_push(a, RBP);
@@ -352,6 +357,14 @@ TG_INTERNAL void x64_win64_prologue(x64Lower *L, tgProcDebug *dbg) {
 		x64_alu_rm_imm(a, ALU_SUB, 8, x64_r(RSP), area);
 		dbg->win_pad_at = x64_win64_here(L);
 	}
+	// rsp is 16 byte aligned here; save callee-saved XMMs at [rsp + 16*i] before setting
+	// rbp = rsp so UWOP_SAVE_XMM128 runs after UWOP_SET_FPREG during RtlVirtualUnwind
+	dbg->win_xmm_count = L->saved_v_count;
+	for (i32 i = 0; i < L->saved_v_count; i++) {
+		x64_enc(a, X64_0F, 0x29, L->saved_v[i], x64_m(RSP, 16*i), 0); // movaps [rsp + 16*i], xmm
+		dbg->win_xmm_reg[i] = L->saved_v[i];
+		dbg->win_xmm_at[i] = x64_win64_here(L);
+	}
 	x64_mov_rm_r(a, 8, x64_r(RBP), RSP);
 	dbg->win_setfp_at = x64_win64_here(L);
 	dbg->win_alloc_at = 0;
@@ -360,13 +373,6 @@ TG_INTERNAL void x64_win64_prologue(x64Lower *L, tgProcDebug *dbg) {
 		x64_enc(a, X64_W, 0x81, 5, x64_r(RSP), 4); // sub rsp, imm32
 		tg_u32(a, (u32)L->frame_size);
 		dbg->win_alloc_at = x64_win64_here(L);
-	}
-	// rbp is 16 byte aligned
-	dbg->win_xmm_count = L->saved_v_count;
-	for (i32 i = 0; i < L->saved_v_count; i++) {
-		x64_enc(a, X64_0F, 0x29, L->saved_v[i], x64_m(RBP, 16*i), 0); // movaps [rbp + 16*i], xmm
-		dbg->win_xmm_reg[i] = L->saved_v[i];
-		dbg->win_xmm_at[i] = x64_win64_here(L);
 	}
 	L->win_area = area;
 	L->incoming_base = 16 + 8*n + area;

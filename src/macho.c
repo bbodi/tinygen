@@ -409,12 +409,12 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		i32 rel_addend = (i32)(r->addend + 4);
 		switch (r->kind) {
 		case tgReloc_Abs64:
-			memmove(sec[to].data + r->offset, &r->addend, 8);
+			tg_put_u64(sec[to].data + r->offset, (u64)r->addend);
 			ar.type = MACHO_RELOC_UNSIGNED;
 			ar.length = 3;
 			break;
 		case tgReloc_PC32:
-			memmove(sec[to].data + r->offset, &rel_addend, 4);
+			tg_put_u32(sec[to].data + r->offset, (u32)rel_addend);
 			ar.pcrel = true;
 			switch (r->tail) {
 			case 0: ar.type = MACHO_X86_64_RELOC_SIGNED;   break;
@@ -484,8 +484,8 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 				encoding |= reg << (3*slot);
 			}
 		}
-		memmove(cu->data + at + 8, &length, 4);
-		memmove(cu->data + at + 12, &encoding, 4);
+		tg_put_u32(cu->data + at + 8, length);
+		tg_put_u32(cu->data + at + 12, encoding);
 		TG_ASSERT(sym_out[pd->sym] >= 0);
 		tg_array_add(&sec_relocs[tgMachoOut_CompactUnwind], tg_macho_pending_reloc((i32)at, sym_out[pd->sym], MACHO_RELOC_UNSIGNED, false, 3, false));
 	}
@@ -636,7 +636,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 			r.sym = da->target;
 			r.by_section = true;
 		}
-		memmove(sec[da->sect].data + da->offset, &value, 8);
+		tg_put_u64(sec[da->sect].data + da->offset, value);
 		tg_array_add(&sec_relocs[da->sect], r);
 	}
 
@@ -658,14 +658,14 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		reloff[i] = out->count;
 		for (isize k = 0; k < sec_relocs[i].count; k++) {
 			tgMachoPendingReloc const *pr = &sec_relocs[i].data[k];
-			tgMachoReloc r;
-			r.r_address = pr->address;
+			u32 r_info;
 			if (pr->by_section) {
-				r.r_info = (u32)sect_number[pr->sym] | ((pr->pcrel ? 1u : 0u) << 24) | (pr->length << 25) | (pr->type << 28);
+				r_info = (u32)sect_number[pr->sym] | ((pr->pcrel ? 1u : 0u) << 24) | (pr->length << 25) | (pr->type << 28);
 			} else {
-				r.r_info = w.out_syms.data[pr->sym].index | ((pr->pcrel ? 1u : 0u) << 24) | (pr->length << 25) | (1u << 27) | (pr->type << 28);
+				r_info = w.out_syms.data[pr->sym].index | ((pr->pcrel ? 1u : 0u) << 24) | (pr->length << 25) | (1u << 27) | (pr->type << 28);
 			}
-			tgb_bytes(out, &r, (isize)sizeof(r));
+			tgb_u32(out, (u32)pr->address);
+			tgb_u32(out, r_info);
 		}
 	}
 
@@ -679,18 +679,20 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	i64 symoff = out->count;
 	for (isize i = 0; i < order.count; i++) {
 		tgMachoOutSym const *os = &w.out_syms.data[order.data[i]];
-		tgMachoNlist nl;
-		memset(&nl, 0, sizeof(nl));
-		nl.n_strx = (u32)strtab.count;
+		u32 n_strx = (u32)strtab.count;
 		tgb_str(&strtab, os->name);
-		nl.n_type = os->n_type;
-		nl.n_desc = os->n_desc;
+		u8 n_sect = 0;
+		u64 n_value = 0;
 		if (os->out_section >= 0) {
 			TG_ASSERT(sect_number[os->out_section] != 0);
-			nl.n_sect = (u8)sect_number[os->out_section];
-			nl.n_value = (u64)(sect_addr[os->out_section] + os->offset);
+			n_sect = (u8)sect_number[os->out_section];
+			n_value = (u64)(sect_addr[os->out_section] + os->offset);
 		}
-		tgb_bytes(out, &nl, (isize)sizeof(nl));
+		tgb_u32(out, n_strx);
+		tgb_u8(out, os->n_type);
+		tgb_u8(out, n_sect);
+		tgb_u16(out, os->n_desc);
+		tgb_u64(out, n_value);
 	}
 	tgb_align(&strtab, 8, 0);
 	i64 stroff = out->count;
@@ -701,83 +703,82 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	memset(&cmds, 0, sizeof(cmds));
 	tg_array_reserve(&cmds, sizeofcmds);
 	{
-		tgMachoSegmentCommand sc;
-		memset(&sc, 0, sizeof(sc));
-		sc.cmd = MACHO_LC_SEGMENT_64;
-		sc.cmdsize = (u32)(sizeof(tgMachoSegmentCommand) + (usize)nsects*sizeof(tgMachoSection));
-		sc.vmaddr = 0;
-		sc.vmsize = (u64)vmsize;
-		sc.fileoff = (u64)data_start;
-		sc.filesize = (u64)file_end_addr;
-		sc.maxprot = 7;
-		sc.initprot = 7;
-		sc.nsects = (u32)nsects;
-		tgb_bytes(&cmds, &sc, (isize)sizeof(sc));
+		char segname[16];
+		memset(segname, 0, sizeof(segname));
+		tgb_u32(&cmds, MACHO_LC_SEGMENT_64);
+		tgb_u32(&cmds, (u32)(sizeof(tgMachoSegmentCommand) + (usize)nsects*sizeof(tgMachoSection)));
+		tgb_bytes(&cmds, segname, 16);
+		tgb_u64(&cmds, 0); // vmaddr
+		tgb_u64(&cmds, (u64)vmsize);
+		tgb_u64(&cmds, (u64)data_start);
+		tgb_u64(&cmds, (u64)file_end_addr);
+		tgb_u32(&cmds, 7); // maxprot
+		tgb_u32(&cmds, 7); // initprot
+		tgb_u32(&cmds, (u32)nsects);
+		tgb_u32(&cmds, 0); // flags
 		for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 			if (!sect_number[i]) continue;
-			tgMachoSection s;
-			memset(&s, 0, sizeof(s));
-			tg_macho_set_name16(s.sectname, infos[i].sect);
-			tg_macho_set_name16(s.segname, infos[i].seg);
-			s.addr = (u64)sect_addr[i];
-			s.size = (u64)sec_size[i];
-			s.offset = infos[i].zerofill ? 0 : (u32)(data_start + sect_addr[i]);
+			char sname[16], gname[16];
+			memset(sname, 0, sizeof(sname));
+			memset(gname, 0, sizeof(gname));
+			tg_macho_set_name16(sname, infos[i].sect);
+			tg_macho_set_name16(gname, infos[i].seg);
 			u32 align_log2 = 0;
 			while (((i64)1 << align_log2) < sec_align[i]) align_log2 += 1;
-			s.align = align_log2;
-			s.nreloc = (u32)sec_relocs[i].count;
-			s.reloff = s.nreloc ? (u32)reloff[i] : 0;
-			s.flags = infos[i].flags;
-			tgb_bytes(&cmds, &s, (isize)sizeof(s));
+			u32 nreloc = (u32)sec_relocs[i].count;
+			tgb_bytes(&cmds, sname, 16);
+			tgb_bytes(&cmds, gname, 16);
+			tgb_u64(&cmds, (u64)sect_addr[i]);
+			tgb_u64(&cmds, (u64)sec_size[i]);
+			tgb_u32(&cmds, infos[i].zerofill ? 0 : (u32)(data_start + sect_addr[i]));
+			tgb_u32(&cmds, align_log2);
+			tgb_u32(&cmds, nreloc ? (u32)reloff[i] : 0);
+			tgb_u32(&cmds, nreloc);
+			tgb_u32(&cmds, infos[i].flags);
+			tgb_u32(&cmds, 0);
+			tgb_u32(&cmds, 0);
+			tgb_u32(&cmds, 0);
 		}
 	}
 	{
-		tgMachoBuildVersion bv;
-		memset(&bv, 0, sizeof(bv));
-		bv.cmd = MACHO_LC_BUILD_VERSION;
-		bv.cmdsize = (u32)sizeof(bv);
-		bv.platform = MACHO_PLATFORM_MACOS;
-		bv.minos = arm64 ? MACHO_MIN_MACOS_ARM64 : MACHO_MIN_MACOS_X86_64;
-		tgb_bytes(&cmds, &bv, (isize)sizeof(bv));
+		tgb_u32(&cmds, MACHO_LC_BUILD_VERSION);
+		tgb_u32(&cmds, (u32)sizeof(tgMachoBuildVersion));
+		tgb_u32(&cmds, MACHO_PLATFORM_MACOS);
+		tgb_u32(&cmds, arm64 ? MACHO_MIN_MACOS_ARM64 : MACHO_MIN_MACOS_X86_64);
+		tgb_u32(&cmds, 0); // sdk
+		tgb_u32(&cmds, 0); // ntools
 	}
 	{
-		tgMachoSymtabCommand st;
-		memset(&st, 0, sizeof(st));
-		st.cmd = MACHO_LC_SYMTAB;
-		st.cmdsize = (u32)sizeof(st);
-		st.symoff = (u32)symoff;
-		st.nsyms = (u32)order.count;
-		st.stroff = (u32)stroff;
-		st.strsize = (u32)strtab.count;
-		tgb_bytes(&cmds, &st, (isize)sizeof(st));
+		tgb_u32(&cmds, MACHO_LC_SYMTAB);
+		tgb_u32(&cmds, (u32)sizeof(tgMachoSymtabCommand));
+		tgb_u32(&cmds, (u32)symoff);
+		tgb_u32(&cmds, (u32)order.count);
+		tgb_u32(&cmds, (u32)stroff);
+		tgb_u32(&cmds, (u32)strtab.count);
 	}
 	{
-		tgMachoDysymtabCommand dt;
-		memset(&dt, 0, sizeof(dt));
-		dt.cmd = MACHO_LC_DYSYMTAB;
-		dt.cmdsize = (u32)sizeof(dt);
-		dt.ilocalsym = 0;
-		dt.nlocalsym = nlocal;
-		dt.iextdefsym = nlocal;
-		dt.nextdefsym = nextdef;
-		dt.iundefsym = nlocal + nextdef;
-		dt.nundefsym = nundef;
-		tgb_bytes(&cmds, &dt, (isize)sizeof(dt));
+		tgb_u32(&cmds, MACHO_LC_DYSYMTAB);
+		tgb_u32(&cmds, (u32)sizeof(tgMachoDysymtabCommand));
+		tgb_u32(&cmds, 0); // ilocalsym
+		tgb_u32(&cmds, nlocal);
+		tgb_u32(&cmds, nlocal); // iextdefsym
+		tgb_u32(&cmds, nextdef);
+		tgb_u32(&cmds, nlocal + nextdef); // iundefsym
+		tgb_u32(&cmds, nundef);
+		for (int z = 0; z < 12; z++) tgb_u32(&cmds, 0);
 	}
 	TG_ASSERT(cmds.count == (isize)sizeofcmds);
 
-	tgMachoHeader h;
-	memset(&h, 0, sizeof(h));
-	h.magic = MACHO_MH_MAGIC_64;
-	h.cputype = arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64;
-	h.cpusubtype = arm64 ? 0 : MACHO_CPU_SUBTYPE_X86_64_ALL;
-	h.filetype = MACHO_MH_OBJECT;
-	h.ncmds = 4;
-	h.sizeofcmds = sizeofcmds;
+	tg_put_u32(out->data + 0,  MACHO_MH_MAGIC_64);
+	tg_put_u32(out->data + 4,  arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64);
+	tg_put_u32(out->data + 8,  arm64 ? 0 : MACHO_CPU_SUBTYPE_X86_64_ALL);
+	tg_put_u32(out->data + 12, MACHO_MH_OBJECT);
+	tg_put_u32(out->data + 16, 4);
+	tg_put_u32(out->data + 20, sizeofcmds);
 	// the linker splits sections at symbols, so a weak duplicate drops only its own bytes
-	h.flags = MACHO_MH_SUBSECTIONS_VIA_SYMBOLS;
-	memmove(out->data, &h, sizeof(h));
-	memmove(out->data + sizeof(h), cmds.data, (usize)cmds.count);
+	tg_put_u32(out->data + 24, MACHO_MH_SUBSECTIONS_VIA_SYMBOLS);
+	tg_put_u32(out->data + 28, 0);
+	memmove(out->data + sizeof(tgMachoHeader), cmds.data, (usize)cmds.count);
 
 	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
 		tg_array_free(&sec[i]);

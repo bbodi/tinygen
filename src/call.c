@@ -96,7 +96,10 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 				tgInstr const *in = &p->curr->instrs.data[k];
 				if (in->dst == target_vreg && in->op == tgOp_Lea) {
 					if (in->mem.kind == tgMem_Sym && in->mem.offset == 0) {
-						direct_sym = (i32)in->mem.base;
+						u16 sf = p->m->symbols.data[in->mem.base].flags;
+						if (!(sf & tgSymbolFlag_TLS) && !(tg_is_c_output() && (sf & tgSymbolFlag_Declared))) {
+							direct_sym = (i32)in->mem.base;
+						}
 					}
 					break;
 				}
@@ -109,8 +112,8 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 	for (i = 0; i < count; i++) {
 		tyg_type const *t = i < sig->count ? sig->params[i] : vararg_types[i - sig->count];
 		tgType st;
-		if (t == NULL) {
-			tg_fail(p, "tyg_call: no vararg type");
+		if (t == NULL || tg_t_is_void(t)) {
+			tg_fail(p, "tyg_call: no vararg type or void vararg");
 			return rs != tgType_None ? tg_dummy(p, rs) : 0;
 		}
 		st = tg_t_scalar(t);
@@ -163,7 +166,7 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 		for (i = 0; i < count; i++) all->params[i] = values[i].type;
 		all->count = count;
 		all->flags = sig->flags & ~(u32)TYG_SIG_VARIADIC;
-		abi = tg_sig_abi(all, &reason);
+		abi = tg_abi_compute_call(all, NULL, 0, &reason);
 		if (abi == NULL) {
 			tg_fail(p, reason ? reason : "abi");
 			return rs != tgType_None ? tg_dummy(p, rs) : 0;
@@ -286,7 +289,8 @@ TG_INTERNAL u32 tg_a64_va_arg(tgProc *p, u32 ap, tyg_type const *t) {
 	if (tg_is_darwin()) {
 		u32 at = tg_load(p, tgType_I64, stack_m);
 		if (!indirect && t->align > 8) {
-			at = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, at, t->align-1), tg_iconst(p, tgType_I64, -t->align));
+			i64 align = tg_min(t->align, (i64)16); // matches tg_a64_varargs stack alignment cap
+			at = tg_binop(p, tgOp_And, tgType_I64, tg_ptr_add_const(p, at, align - 1), tg_iconst(p, tgType_I64, -align));
 		}
 		tg_store(p, tgType_I64, stack_m, tg_ptr_add_const(p, at, indirect ? 8 : tg_align_up(t->size, 8)));
 		if (indirect) return tg_load(p, tgType_I64, tg_mem(tgMem_Reg, at, 0));
@@ -409,8 +413,8 @@ tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
 
 	if (!tg_b_ok(p)) return tg_dummy(p, tgType_I64);
 	if (!tg_va_check(p, ap)) return tg_dummy(p, tgType_I64);
-	if (t == NULL) {
-		tg_fail(p, "tyg_va_arg: no type");
+	if (t == NULL || tg_t_is_void(t)) {
+		tg_fail(p, "tyg_va_arg: no type or void type");
 		return tg_dummy(p, tgType_I64);
 	}
 	if (tg_is_c_output()) {
@@ -436,7 +440,7 @@ tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
 	one->params[0] = t;
 	one->count = 1;
 	one->ret = tyg_type_scalar(p->m, TYG_VOID);
-	abi = tg_sig_abi(one, &reason);
+	abi = tg_abi_compute_call(one, NULL, 0, &reason);
 	if (abi == NULL) {
 		tg_fail(p, reason ? reason : "abi");
 		return tg_dummy(p, tgType_I64);

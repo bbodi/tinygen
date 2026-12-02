@@ -85,13 +85,11 @@ TG_INTERNAL void tg_codeview_emit(tgCoffWriter *w);
 TG_INTERNAL void tg_coff_write_addend(tgCoffWriter *w, tgCoffSec in, u32 offset, u16 type, i64 value) {
 	u8 *p = w->sec[in].data + offset;
 	if (type == TG_IMAGE_REL_AMD64_ADDR64) {
-		memmove(p, &value, 8);
+		tg_put_u64(p, (u64)value);
 	} else if (type == TG_IMAGE_REL_AMD64_SECTION) {
-		u16 v = (u16)value;
-		memmove(p, &v, 2);
+		tg_put_u16(p, (u16)value);
 	} else {
-		i32 v = (i32)value;
-		memmove(p, &v, 4);
+		tg_put_u32(p, (u32)(i32)value);
 	}
 }
 
@@ -195,15 +193,15 @@ TG_INTERNAL void tg_coff_unwind(tgCoffWriter *w) {
 		// the codes undo the prologue, so they are listed last operation first
 		tgUnwindCodes u;
 		memset(&u, 0, sizeof(u));
-		// the xmm saves are at rbp + 16*i, rbp being the frame base (frame offset 0)
-		for (i32 i = pd->win_xmm_count-1; i >= 0; i--) {
-			tg_uw_code(&u, pd->win_xmm_at[i], TG_UWOP_SAVE_XMM128, pd->win_xmm_reg[i]);
-			u.codes[u.n++] = (u16)i;
-		}
 		if (pd->win_alloc_at != 0) {
 			tg_uw_alloc(&u, pd->win_alloc_at, (u32)pd->win_alloc_size);
 		}
 		tg_uw_code(&u, pd->win_setfp_at, TG_UWOP_SET_FPREG, 0);
+		// after UWOP_SET_FPREG restores rsp = rbp, the saved XMMs are at [rsp + 16*i]
+		for (i32 i = pd->win_xmm_count-1; i >= 0; i--) {
+			tg_uw_code(&u, pd->win_xmm_at[i], TG_UWOP_SAVE_XMM128, pd->win_xmm_reg[i]);
+			u.codes[u.n++] = (u16)i;
+		}
 		if (pd->win_pad_at != 0) {
 			tg_uw_alloc(&u, pd->win_pad_at, (u32)pd->win_pad_size);
 		}
@@ -211,7 +209,6 @@ TG_INTERNAL void tg_coff_unwind(tgCoffWriter *w) {
 			tg_uw_code(&u, pd->win_push_at[i], TG_UWOP_PUSH_NONVOL, pd->win_push_reg[i]);
 		}
 		u8 prolog_size = pd->win_alloc_at != 0 ? pd->win_alloc_at : pd->win_setfp_at;
-		if (pd->win_xmm_count > 0) prolog_size = pd->win_xmm_at[pd->win_xmm_count-1];
 
 		tgb_u8(xdata, 1); // version 1, no flags
 		tgb_u8(xdata, prolog_size);
@@ -345,10 +342,16 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	static char const *const names[tgCoff_COUNT] = {".text", ".rdata", ".data", ".bss", ".tls$", ".pdata", ".xdata", ".drectve", ".debug$S", ".debug$T",
 		".debug_abbrev", ".debug_info", ".debug_line", ".debug_ranges"};
 	i16 number[tgCoff_COUNT];
+	bool keep[tgCoff_COUNT];
 	i16 section_count = 0;
 	memset(number, 0, sizeof(number));
+	memset(keep, 0, sizeof(keep));
+	for (isize i = 0; i < m->symbols.count; i++) {
+		tgSymbol const *s = &m->symbols.data[i];
+		if (s->section != tgSection_Undef) keep[tg_coff_section_of(s->section)] = true;
+	}
 	for (isize i = 0; i < tgCoff_COUNT; i++) {
-		bool present = i == tgCoff_Bss ? w.bss_size > 0 : w.sec[i].count > 0;
+		bool present = keep[i] || (i == tgCoff_Bss ? w.bss_size > 0 : w.sec[i].count > 0);
 		if (i == tgCoff_Text) present = true;
 		if (present) number[i] = ++section_count;
 	}
@@ -359,7 +362,9 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	tg_array_reserve(&syms, m->symbols.count + 64);
 	u32 sym_count = 0; // with aux records
 	u32 section_sym[tgCoff_COUNT];
+	isize section_sym_pos[tgCoff_COUNT];
 	memset(section_sym, 0, sizeof(section_sym));
+	for (isize i = 0; i < tgCoff_COUNT; i++) section_sym_pos[i] = -1;
 	for (isize i = 0; i < tgCoff_COUNT; i++) {
 		if (number[i] == 0) continue;
 		tgCoffSym s;
@@ -369,9 +374,10 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		s.storage_class = 3; // static
 		s.aux_count = 1;
 		u32 length = (u32)(i == tgCoff_Bss ? w.bss_size : w.sec[i].count);
-		memmove(s.aux + 0, &length, 4);
+		s.aux[0] = (u8)length; s.aux[1] = (u8)(length >> 8); s.aux[2] = (u8)(length >> 16); s.aux[3] = (u8)(length >> 24);
 		u16 num = (u16)number[i];
-		memmove(s.aux + 12, &num, 2);
+		s.aux[12] = (u8)num; s.aux[13] = (u8)(num >> 8);
+		section_sym_pos[i] = syms.count;
 		section_sym[i] = tg_coff_add_sym(&syms, &sym_count, &s);
 	}
 
@@ -415,9 +421,8 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 			weak.type = cs.type;
 			weak.storage_class = 105; // weak external
 			weak.aux_count = 1;
-			memmove(weak.aux + 0, &def_index, 4);
-			u32 search_alias = 3;
-			memmove(weak.aux + 4, &search_alias, 4);
+			tg_put_u32(weak.aux + 0, def_index);
+			tg_put_u32(weak.aux + 4, 3); // search_alias
 			sym_index[i] = tg_coff_add_sym(&syms, &sym_count, &weak);
 		} else {
 			sym_index[i] = tg_coff_add_sym(&syms, &sym_count, &cs);
@@ -427,6 +432,9 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	// relocations, with the addend written into the section's bytes
 	tgCoffOutRelocArray out_relocs[tgCoff_COUNT];
 	memset(out_relocs, 0, sizeof(out_relocs));
+	tgBytes strtab;
+	memset(&strtab, 0, sizeof(strtab));
+	bool ok = true;
 	for (isize i = 0; i < m->relocs.count; i++) {
 		tgReloc const *r = &m->relocs.data[i];
 		tgCoffSec in = tg_coff_section_of(r->section);
@@ -453,11 +461,8 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		case tgReloc_SecRel32: type = TG_IMAGE_REL_AMD64_SECREL; break;
 		default:
 			tg_set_error(m, "relocation kind %d has no COFF form", (int)r->kind);
-			free(referenced);
-			free(sym_index);
-			for (isize k = 0; k < tgCoff_COUNT; k++) { tg_array_free(&w.sec[k]); tg_array_free(&w.relocs[k]); tg_array_free(&out_relocs[k]); }
-			tg_array_free(&syms);
-			return false;
+			ok = false;
+			goto done;
 		}
 		u32 offset = (u32)r->offset;
 		if (r->section == tgSection_TBss) offset += (u32)w.tbss_base;
@@ -472,10 +477,9 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		if (number[i] == 0) continue;
 		// the section symbol's aux record carries the count
 		u16 nrel = (u16)tg_min(out_relocs[i].count + w.relocs[i].count, (isize)0xffff);
-		for (isize k = 0; k < syms.count; k++) {
-			tgCoffSym *cs = &syms.data[k];
-			if (cs->storage_class == 3 && cs->section == number[i]) memmove(cs->aux + 4, &nrel, 2);
-		}
+		tgCoffSym *cs = &syms.data[section_sym_pos[i]];
+		cs->aux[4] = (u8)nrel;
+		cs->aux[5] = (u8)(nrel >> 8);
 		for (isize k = 0; k < w.relocs[i].count; k++) {
 			tgCoffReloc const *r = &w.relocs[i].data[k];
 			u32 target = 0;
@@ -504,8 +508,6 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	tgCoffSecHdr headers[tgCoff_COUNT];
 	memset(headers, 0, sizeof(headers));
 	// the string table, of the section and symbol names longer than 8 bytes
-	tgBytes strtab;
-	memset(&strtab, 0, sizeof(strtab));
 	tgb_u32(&strtab, 0);
 	for (isize i = 0; i < tgCoff_COUNT; i++) {
 		if (number[i] == 0) continue;
@@ -569,7 +571,18 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	}
 	for (isize i = 0; i < tgCoff_COUNT; i++) {
 		if (number[i] == 0) continue;
-		memmove(out->data + sh_at + 40*(number[i]-1), &headers[i], 40);
+		u8 *p = out->data + sh_at + 40*(number[i]-1);
+		tgCoffSecHdr const *h = &headers[i];
+		memcpy(p + 0, h->name, 8);
+		tg_put_u32(p + 8,  h->virtual_size);
+		tg_put_u32(p + 12, h->virtual_address);
+		tg_put_u32(p + 16, h->size_of_raw_data);
+		tg_put_u32(p + 20, h->pointer_to_raw_data);
+		tg_put_u32(p + 24, h->pointer_to_relocations);
+		tg_put_u32(p + 28, h->pointer_to_linenumbers);
+		tg_put_u16(p + 32, h->number_of_relocations);
+		tg_put_u16(p + 34, h->number_of_linenumbers);
+		tg_put_u32(p + 36, h->characteristics);
 	}
 
 	// symbols, then the string table
@@ -585,29 +598,26 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 			u32 off = (u32)strtab.count;
 			tgb_bytes(&strtab, s->name.text, s->name.len);
 			tgb_u8(&strtab, 0);
-			memmove(rec + 4, &off, 4);
+			tg_put_u32(rec + 4, off);
 		}
-		memmove(rec + 8, &s->value, 4);
-		memmove(rec + 12, &s->section, 2);
-		memmove(rec + 14, &s->type, 2);
+		tg_put_u32(rec + 8, s->value);
+		tg_put_u16(rec + 12, (u16)s->section);
+		tg_put_u16(rec + 14, s->type);
 		rec[16] = s->storage_class;
 		rec[17] = s->aux_count;
 		tgb_bytes(out, rec, 18);
 		if (s->aux_count) tgb_bytes(out, s->aux, 18);
 	}
-	u32 strtab_size = (u32)strtab.count;
-	memmove(strtab.data, &strtab_size, 4);
+	tg_put_u32(strtab.data, (u32)strtab.count);
 	tgb_bytes(out, strtab.data, strtab.count);
 
-	u16 machine = 0x8664;
-	u16 nsec = (u16)section_count;
-	u32 zero = 0;
-	memmove(out->data + 0, &machine, 2);
-	memmove(out->data + 2, &nsec, 2);
-	memmove(out->data + 4, &zero, 4); // timestamp
-	memmove(out->data + 8, &symtab_at, 4);
-	memmove(out->data + 12, &sym_count, 4);
+	tg_put_u16(out->data + 0, 0x8664);
+	tg_put_u16(out->data + 2, (u16)section_count);
+	tg_put_u32(out->data + 4, 0); // timestamp
+	tg_put_u32(out->data + 8, symtab_at);
+	tg_put_u32(out->data + 12, sym_count);
 
+done:
 	tg_array_free(&strtab);
 	tg_array_free(&syms);
 	free(referenced);
@@ -617,5 +627,5 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		tg_array_free(&w.relocs[i]);
 		tg_array_free(&out_relocs[i]);
 	}
-	return true;
+	return ok;
 }

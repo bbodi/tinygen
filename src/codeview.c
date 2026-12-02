@@ -636,16 +636,18 @@ TG_INTERNAL i64 tg_cv_value_size(tyg_dtype const *t) {
 // without variables of its own, or whose code is interleaved with a sibling's, gets no
 // block: its variables and blocks go to the parent.
 typedef struct tgCvScopes {
-	isize        n;
+	isize        n, cap;
 	i32 *        lo;   // the hull of the scope's code, cold code left out
 	i32 *        hi;
 	i32 *        eff;  // the scope whose block holds the scope's variables
+	i32 *        own;  // own variables per scope
 	tgI32Array * kids; // the blocks directly inside a block
 } tgCvScopes;
 
 TG_INTERNAL void tg_cv_scopes_free(tgCvScopes *sc) {
-	for (isize s = 0; s < sc->n; s++) tg_array_free(&sc->kids[s]);
-	free(sc->lo); free(sc->hi); free(sc->eff); free(sc->kids);
+	for (isize s = 0; s < sc->cap; s++) tg_array_free(&sc->kids[s]);
+	free(sc->lo); free(sc->hi); free(sc->eff); free(sc->own); free(sc->kids);
+	memset(sc, 0, sizeof(*sc));
 }
 
 TG_INTERNAL i32 tg_cv_scope_parent(tgProcDebug const *pd, i32 s) {
@@ -660,15 +662,26 @@ TG_INTERNAL bool tg_cv_scope_inside(tgProcDebug const *pd, i32 t, i32 s) {
 
 TG_INTERNAL void tg_cv_scopes(tgCvScopes *sc, tgProcDebug const *pd, u32 len) {
 	isize n = tg_max(pd->scope_parent.count, (isize)1);
+	if (n > sc->cap) {
+		isize old_cap = sc->cap;
+		isize new_cap = old_cap ? old_cap * 2 : 16;
+		while (new_cap < n) new_cap *= 2;
+		sc->lo = (i32 *)realloc(sc->lo, (usize)new_cap * sizeof(i32));
+		sc->hi = (i32 *)realloc(sc->hi, (usize)new_cap * sizeof(i32));
+		sc->eff = (i32 *)realloc(sc->eff, (usize)new_cap * sizeof(i32));
+		sc->own = (i32 *)realloc(sc->own, (usize)new_cap * sizeof(i32));
+		sc->kids = (tgI32Array *)realloc(sc->kids, (usize)new_cap * sizeof(tgI32Array));
+		TG_ASSERT(sc->lo && sc->hi && sc->eff && sc->own && sc->kids);
+		memset(sc->kids + old_cap, 0, (usize)(new_cap - old_cap) * sizeof(tgI32Array));
+		sc->cap = new_cap;
+	}
 	sc->n = n;
-	sc->lo = (i32 *)calloc((usize)n, sizeof(i32));
-	sc->hi = (i32 *)calloc((usize)n, sizeof(i32));
-	sc->eff = (i32 *)calloc((usize)n, sizeof(i32));
-	sc->kids = (tgI32Array *)calloc((usize)n, sizeof(tgI32Array));
-	TG_ASSERT(sc->lo && sc->hi && sc->eff && sc->kids);
 	for (isize s = 0; s < n; s++) {
 		sc->lo[s] = INT32_MAX;
 		sc->hi[s] = 0;
+		sc->eff[s] = 0;
+		sc->own[s] = 0;
+		sc->kids[s].count = 0;
 	}
 	tgScopeMarkArray const *marks = &pd->scope_marks;
 	for (isize k = 0; k < marks->count; k++) {
@@ -680,28 +693,34 @@ TG_INTERNAL void tg_cv_scopes(tgCvScopes *sc, tgProcDebug const *pd, u32 len) {
 			sc->hi[s] = tg_max(sc->hi[s], hi);
 		}
 	}
-	i32 *own = (i32 *)calloc((usize)n, sizeof(i32));
-	TG_ASSERT(own != NULL);
 	for (isize i = 0; i < pd->vars.count; i++) {
 		i32 s = pd->vars.data[i].scope;
-		if (s >= 0 && s < n) own[s] += 1;
+		if (s >= 0 && s < n) sc->own[s] += 1;
 	}
-	// parents first, by the ids
+	// parents first, by the ids; marks are sorted by code_offset so binary-search the hull start
 	for (isize s = 0; s < n; s++) {
-		bool ok = s == 0 || (own[s] > 0 && sc->lo[s] < sc->hi[s]);
-		for (isize k = 0; k < marks->count; k++) {
-			if (!ok || s == 0) break;
-			i32 lo = marks->data[k].code_offset;
-			i32 hi = k+1 < marks->count ? marks->data[k+1].code_offset : (i32)len;
-			if (marks->data[k].cold || hi <= lo || hi <= sc->lo[s] || lo >= sc->hi[s]) continue;
-			i32 t = marks->data[k].scope;
-			if (!tg_cv_scope_inside(pd, t, (i32)s) && !tg_cv_scope_inside(pd, (i32)s, t)) ok = false;
+		bool ok = s == 0 || (sc->own[s] > 0 && sc->lo[s] < sc->hi[s]);
+		if (ok && s > 0 && marks->count > 0) {
+			isize l = 0, r = marks->count;
+			while (l < r) {
+				isize mid = l + (r - l) / 2;
+				i32 mhi = mid + 1 < marks->count ? marks->data[mid + 1].code_offset : (i32)len;
+				if (mhi <= sc->lo[s]) l = mid + 1;
+				else r = mid;
+			}
+			for (isize k = l; k < marks->count && ok; k++) {
+				i32 lo = marks->data[k].code_offset;
+				if (lo >= sc->hi[s]) break;
+				i32 hi = k+1 < marks->count ? marks->data[k+1].code_offset : (i32)len;
+				if (marks->data[k].cold || hi <= lo || hi <= sc->lo[s]) continue;
+				i32 t = marks->data[k].scope;
+				if (!tg_cv_scope_inside(pd, t, (i32)s) && !tg_cv_scope_inside(pd, (i32)s, t)) ok = false;
+			}
 		}
 		i32 parent = tg_cv_scope_parent(pd, (i32)s);
 		sc->eff[s] = ok || parent < 0 ? (i32)s : sc->eff[parent];
 		if (ok && s > 0 && parent >= 0) tg_array_add(&sc->kids[sc->eff[parent]], (i32)s);
 	}
-	free(own);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -713,7 +732,7 @@ typedef struct tgCvProc {
 	tgCv *              cv;
 	tgBytes *           b;
 	tgProcDebug const * pd;
-	tgCvScopes          sc;
+	tgCvScopes *        sc;
 	u32                 len;
 } tgCvProc;
 
@@ -766,10 +785,10 @@ TG_INTERNAL void tg_cv_emit_var(tgCvProc *cp, tgDebugVar const *v) {
 		// leaves its block. In ranges of at most 0xffff bytes.
 		u32 from = cp->pd->prologue_end > 0 ? (u32)cp->pd->prologue_end : 0;
 		u32 to = cp->len;
-		i32 s = cp->sc.eff[v->scope >= 0 && v->scope < cp->sc.n ? v->scope : 0];
+		i32 s = cp->sc->eff[v->scope >= 0 && v->scope < cp->sc->n ? v->scope : 0];
 		if (s > 0) {
-			from = tg_max(from, (u32)cp->sc.lo[s]);
-			to = tg_min(to, (u32)cp->sc.hi[s]);
+			from = tg_max(from, (u32)cp->sc->lo[s]);
+			to = tg_min(to, (u32)cp->sc->hi[s]);
 		}
 		for (u32 lo = from; lo < to; lo += 0xffff) {
 			at = tg_cv_sym_begin(b, TG_CV_S_DEFRANGE_REGISTER);
@@ -795,17 +814,17 @@ TG_INTERNAL void tg_cv_emit_scope(tgCvProc *cp, i32 s) {
 	tgProcDebug const *pd = cp->pd;
 	for (isize i = 0; i < pd->vars.count; i++) {
 		tgDebugVar const *v = &pd->vars.data[i];
-		i32 vs = v->scope >= 0 && v->scope < cp->sc.n ? v->scope : 0;
-		if (cp->sc.eff[vs] == s) tg_cv_emit_var(cp, v);
+		i32 vs = v->scope >= 0 && v->scope < cp->sc->n ? v->scope : 0;
+		if (cp->sc->eff[vs] == s) tg_cv_emit_var(cp, v);
 	}
-	tgI32Array const *kids = &cp->sc.kids[s];
+	tgI32Array const *kids = &cp->sc->kids[s];
 	for (isize k = 0; k < kids->count; k++) {
 		i32 c = kids->data[k];
 		isize at = tg_cv_sym_begin(b, TG_CV_S_BLOCK32);
 		tgb_u32(b, 0); // parent, end: the linker fills them in
 		tgb_u32(b, 0);
-		tgb_u32(b, (u32)(cp->sc.hi[c] - cp->sc.lo[c]));
-		tg_cv_code_addr(cp->cv->w, b, pd, cp->sc.lo[c]);
+		tgb_u32(b, (u32)(cp->sc->hi[c] - cp->sc->lo[c]));
+		tg_cv_code_addr(cp->cv->w, b, pd, cp->sc->lo[c]);
 		tg_cv_name(b, tg_str_lit(""));
 		tg_cv_sym_end(b, at);
 		tg_cv_emit_scope(cp, c);
@@ -896,6 +915,8 @@ TG_INTERNAL void tg_codeview_emit(tgCoffWriter *w) {
 	}
 
 	bool has_files = m->files.count > 0;
+	tgCvScopes sc;
+	memset(&sc, 0, sizeof(sc));
 	for (isize k = 0; k < m->proc_debug.count; k++) {
 		tgProcDebug const *pd = &m->proc_debug.data[k];
 		isize ss = tg_cv_subsection_begin(b, TG_CV_DEBUG_S_SYMBOLS);
@@ -937,10 +958,10 @@ TG_INTERNAL void tg_codeview_emit(tgCoffWriter *w) {
 		cp.cv = cv;
 		cp.b = b;
 		cp.pd = pd;
+		cp.sc = &sc;
 		cp.len = len;
-		tg_cv_scopes(&cp.sc, pd, len);
+		tg_cv_scopes(&sc, pd, len);
 		tg_cv_emit_scope(&cp, 0);
-		tg_cv_scopes_free(&cp.sc);
 		at = tg_cv_sym_begin(b, TG_CV_S_END);
 		tg_cv_sym_end(b, at);
 		tg_cv_subsection_end(b, ss);
@@ -983,6 +1004,7 @@ TG_INTERNAL void tg_codeview_emit(tgCoffWriter *w) {
 		tg_array_free(&l.lines);
 		tg_cv_subsection_end(b, ss);
 	}
+	tg_cv_scopes_free(&sc);
 
 	// globals and constants
 	if (m->global_debug.count > 0) {

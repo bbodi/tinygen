@@ -481,6 +481,25 @@ static void check_host(void) {
 	EQ(hd_inline(7), 21 + 14);
 }
 
+int32_t tg_fold_10char(int8_t);
+int32_t tg_fold_ternary(int32_t, int32_t);
+int32_t tg_fold_bool_var(int8_t);
+int32_t tg_fold_vol_sel(const void *, int8_t);
+int64_t tg_late_sig_call(int64_t);
+
+static void check_regressions(void) {
+	EQ(tg_fold_10char(5), 5 + 99);
+	EQ(tg_fold_10char(42), 42 + 99);
+	EQ(tg_fold_ternary(10, 25), 35);
+	EQ(tg_fold_ternary(-3, 100), 97);
+	EQ(tg_fold_bool_var(5), 6);
+	EQ(tg_fold_bool_var(2), 3);
+	int32_t v = 123;
+	EQ(tg_fold_vol_sel(&v, 1), 123);
+	EQ(tg_fold_vol_sel(&v, 0), 7);
+	EQ(tg_late_sig_call(30), 41);
+}
+
 int main(void) {
 	check_data();
 	check_ops();
@@ -492,6 +511,7 @@ int main(void) {
 	check_intrinsics();
 	check_debug();
 	check_host();
+	check_regressions();
 #ifdef HAVE_LD
 	check_long_double();
 #endif

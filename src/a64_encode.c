@@ -158,14 +158,15 @@ TG_INTERNAL void a64_cmp_imm32(tgAsm *a, u8 rn, u32 imm) {
 
 // rd = rn + imm, where rn and rd may be sp. Large values go through x17.
 TG_INTERNAL void a64_add_imm(tgAsm *a, u8 rd, u8 rn, i64 imm) {
-	if (imm >= 0 && imm < 4096) {
-		a64_emit(a, 0x91000000 | ((u32)imm << 10) | ((u32)rn << 5) | rd);
-	} else if (imm < 0 && -imm < 4096) {
-		a64_emit(a, 0xD1000000 | ((u32)(-imm) << 10) | ((u32)rn << 5) | rd);
-	} else if (imm > 0 && imm < (1<<24) && (imm & 0xfff) == 0) {
-		a64_emit(a, 0x91400000 | ((u32)(imm >> 12) << 10) | ((u32)rn << 5) | rd);
-	} else if (imm < 0 && -imm < (1<<24) && (-imm & 0xfff) == 0) {
-		a64_emit(a, 0xD1400000 | ((u32)((-imm) >> 12) << 10) | ((u32)rn << 5) | rd);
+	u64 mag = imm < 0 ? (u64)0 - (u64)imm : (u64)imm;
+	if (imm >= 0 && mag < 4096) {
+		a64_emit(a, 0x91000000 | ((u32)mag << 10) | ((u32)rn << 5) | rd);
+	} else if (imm < 0 && mag < 4096) {
+		a64_emit(a, 0xD1000000 | ((u32)mag << 10) | ((u32)rn << 5) | rd);
+	} else if (imm > 0 && mag < (1u << 24) && (mag & 0xfff) == 0) {
+		a64_emit(a, 0x91400000 | ((u32)(mag >> 12) << 10) | ((u32)rn << 5) | rd);
+	} else if (imm < 0 && mag < (1u << 24) && (mag & 0xfff) == 0) {
+		a64_emit(a, 0xD1400000 | ((u32)(mag >> 12) << 10) | ((u32)rn << 5) | rd);
 	} else {
 		TG_ASSERT(rd != X17 && rn != X17);
 		a64_mov_imm(a, X17, (u64)imm);
@@ -356,10 +357,10 @@ TG_INTERNAL void a64_ldst_raw(tgAsm *a, bool fp, a64MemOp op, i32 size, u8 rt, u
 
 // One load or store of `size` bytes at [rn + rm].
 TG_INTERNAL void a64_ldst_reg(tgAsm *a, bool fp, a64MemOp op, i32 size, u8 rt, u8 rn, u8 rm) {
-	u32 sz = a64_size_log2(size), opc = 0;
+	u32 sz = size == 16 ? 0 : a64_size_log2(size), opc = 0;
 	switch (op) {
-	case A64_STR:  opc = 0; break;
-	case A64_LDR:  opc = 1; break;
+	case A64_STR:  opc = size == 16 ? 2 : 0; break;
+	case A64_LDR:  opc = size == 16 ? 3 : 1; break;
 	case A64_LDRS: opc = size == 8 ? 1 : 2; break;
 	}
 	a64_emit(a, 0x38206800 | (sz << 30) | (fp ? 1u << 26 : 0) | (opc << 22) | ((u32)rm << 16) | ((u32)rn << 5) | rt);

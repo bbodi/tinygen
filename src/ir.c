@@ -631,6 +631,9 @@ TG_INTERNAL i32 tg_add_local_raw(tgProc *p, i64 size, i64 align) {
 // pointer arithmetic helpers
 TG_INTERNAL u32 tg_ptr_add_const(tgProc *p, u32 ptr, i64 offset) {
 	if (offset == 0) return ptr;
+	if (offset < INT32_MIN || offset > INT32_MAX) {
+		return tg_binop(p, tgOp_Add, tgType_I64, ptr, tg_iconst(p, tgType_I64, offset));
+	}
 	return tg_lea_mem(p, tg_mem(tgMem_Reg, ptr, (i32)offset));
 }
 
@@ -677,7 +680,7 @@ TG_INTERNAL tgMem tg_tls_mem(tgProc *p, i32 sym) {
 TG_INTERNAL void tg_set_debug_loc(tgProc *p, i32 file_id, i32 line, i32 column) {
 	tgInstr i;
 	if (line <= 0 || file_id <= 0) return;
-	if (line == p->last_line && file_id == p->file_id) return;
+	if (line == p->last_line && column == p->last_column && file_id == p->file_id) return;
 	p->last_line = line;
 	p->last_column = column;
 	p->file_id = file_id;
