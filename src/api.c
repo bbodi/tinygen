@@ -161,6 +161,8 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
 		return 1;
 	}
 	tg_array_clear(&m->output);
+	// no procedure is open, so its arena holds nothing: give it back before the output buffer grows
+	tg_arena_free(&m->proc_arena);
 	if (!tg_resolve_aliases(m)) return 1;
 	TG_STAGE(m, m->target.output == TYG_OUTPUT_C ? "tinygen: write C" : "tinygen: write object");
 	bool ok = m->target.output == TYG_OUTPUT_C ? tg_write_c(m, &m->output)     :
