@@ -46,6 +46,7 @@ cc -std=c99 -O2 -Iinclude -c src/tinygen.c -o tinygen.o
 ```
 
 Or `make` (builds `build/tinygen.o` and `build/libtinygen.a`), `make test`, `make bench`, `make clean`.
+On Windows, `make.bat` does the same with MSVC (`build\tinygen.obj`, `build\tinygen.lib`); `make.bat test clang-cl` picks the compiler.
 
 ```bat
 :: MSVC (Visual Studio 2019 16.8+)
