@@ -45,6 +45,8 @@ tinygen is a single translation unit:
 cc -std=c99 -O2 -Iinclude -c src/tinygen.c -o tinygen.o
 ```
 
+Or `make` (builds `build/tinygen.o` and `build/libtinygen.a`), `make test`, `make bench`, `make clean`.
+
 ```bat
 :: MSVC (Visual Studio 2019 16.8+)
 cl /std:c11 /O2 /W3 /Iinclude /c src\tinygen.c
