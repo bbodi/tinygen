@@ -104,6 +104,7 @@ void tyg_module_free(tyg_module *m) {
 	tg_map_free(&m->c_tag_ids);
 	tg_array_free(&m->c_tags);
 	tg_array_free(&m->c_procs);
+	tg_array_free(&m->c_fwd_calls);
 	tg_array_free(&m->c_header);
 	tg_array_free(&m->c_dts);
 	tg_array_free(&m->c_dtypes);

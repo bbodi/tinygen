@@ -11,12 +11,19 @@
 // Step 1: data
 extern const char cd_greeting[];
 extern unsigned char cd_blob[24], cd_zeros[64];
+// GCC's MinGW port has only emulated thread locals (__emutls), which cannot reach the native
+// Windows ones of a tinygen object: there cd_tls goes unchecked, as in abi_main.c
+#if defined(__MINGW32__) && !defined(__clang__)
+#define TLS_DIRECT 0
+#else
+#define TLS_DIRECT 1
 #ifdef _MSC_VER
 #define TLS __declspec(thread)
 #else
 #define TLS __thread
 #endif
 extern TLS unsigned char cd_tls[32];
+#endif
 extern int64_t cd_weak;
 extern void *const cd_ptrs[4];
 unsigned char cd_ext[4];
@@ -67,7 +74,7 @@ int64_t tg_t_path(struct Outer *, int64_t);
 struct P { int a, b; };
 struct M { long long a; double b; };
 struct B { long long a, b, c; };
-int cc_call_static(int); int cc_call_ind(int); long long cc_two_sigs(long long); int cc_fmt(char *, int);
+int cc_call_static(int); int cc_call_ind(int); int cc_call_ind_drop(int); long long cc_two_sigs(long long); int cc_fmt(char *, int);
 double cc_vmix(int, ...); double cc_call_vmix(void); struct M cc_mk_mix(long long, double); struct B cc_mk_big(long long);
 long long cc_sum_big(struct B, struct M); long long cc_use_structs(long long); long long cc_sj(long long);
 
@@ -124,9 +131,11 @@ static void check_data(void) {
 	CHECK(strcmp(cd_greeting, "hello, tinygen") == 0);
 	CHECK((uintptr_t)cd_blob % 8 == 0);
 	CHECK((uintptr_t)cd_zeros % 16 == 0 && cd_zeros[0] == 0 && cd_zeros[63] == 0);
+#if TLS_DIRECT
 	CHECK((uintptr_t)cd_tls % 8 == 0 && cd_tls[31] == 0);
 	cd_tls[31] = 9;
 	CHECK(cd_tls[31] == 9);
+#endif
 	CHECK(cd_weak == 7);
 	CHECK(*(const int *)cd_ptrs[0] == 42);
 	CHECK(((const unsigned char *)cd_ptrs[1])[-1] == 1 && ((const unsigned char *)cd_ptrs[1])[1] == 3);
@@ -337,6 +346,8 @@ static void check_calls(void) {
 	char buf[64];
 	EQ(cc_call_static(20), 41);
 	EQ(cc_call_ind(-4), -5);
+	EQ(cc_call_ind_drop(1), 4);
+	EQ(cc_call_ind_drop(0), 6);
 	EQ(cc_two_sigs(3), 300 + 5 + 300 + 7);
 	CHECK(cc_fmt(buf, 30) == 16 && strcmp(buf, "30 -5 2.50 60:ok") == 0);
 	CHECK(cc_fmt(buf, 4) == 14 && strcmp(buf, "4 -") == 0);

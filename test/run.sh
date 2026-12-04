@@ -28,10 +28,11 @@ done
 out=${TG_TEST_OUT:-build/test}
 mkdir -p "$out/obj"
 # Git Bash or MSYS2 with MinGW-w64: there is no cc, and gcc's long double is the x87 type where
-# tinygen's on Windows is MSVC's double, so the test mains are built with -mlong-double-64
+# tinygen's on Windows is MSVC's double, so the test mains are built with -mlong-double-64. They
+# use Windows threads there, not pthreads.
 case "$(uname -s)" in
-MINGW*|MSYS*) cc=${CC:-gcc}; mainflags="-mlong-double-64" ;;
-*) cc=${CC:-cc}; mainflags="" ;;
+MINGW*|MSYS*) cc=${CC:-gcc}; mainflags="-mlong-double-64"; libs="-lm" ;;
+*) cc=${CC:-cc}; mainflags=""; libs="-lpthread -lm" ;;
 esac
 failed=0
 ran=""
@@ -49,6 +50,8 @@ Darwin-arm64) host=macos-arm64 ;;
 Darwin-x86_64) host=macos-x64 ;;
 Linux-x86_64) host=linux-x64 ;;
 Linux-aarch64) host=linux-arm64 ;;
+# MinGW-w64's gcc and GNU ld link the COFF objects (test/WINDOWS.md); test\run.bat covers MSVC
+MINGW*-x86_64|MSYS*-x86_64) host=windows ;;
 *) host="" ;;
 esac
 
@@ -129,7 +132,7 @@ run_native() {
 		for o in -O0 -O2; do
 			bin="$out/$test-$t$o"
 			# shellcheck disable=SC2086
-			if ! $cc $o $flags $mainflags "test/${test}_main.c" "$out/obj/$test-$t.o" -o "$bin" -lpthread -lm > "$bin.log" 2>&1; then
+			if ! $cc $o $flags $mainflags "test/${test}_main.c" "$out/obj/$test-$t.o" -o "$bin" $libs > "$bin.log" 2>&1; then
 				cat "$bin.log"
 				fail "link $test $t $o"
 				continue
@@ -152,6 +155,7 @@ Darwin-arm64)
 Darwin-x86_64) run_native macos-x64 "" ;;
 Linux-x86_64) run_native linux-x64 "" ;;
 Linux-aarch64) run_native linux-arm64 "" ;;
+MINGW*-x86_64|MSYS*-x86_64) run_native windows "" ;;
 *) echo "no native target for $os-$arch" ;;
 esac
 case "$host" in
@@ -298,7 +302,7 @@ run_c_suite() {
 		fi
 		if [ -z "$2" ]; then echo "$1 c$o: compiled"; continue; fi
 		# shellcheck disable=SC2086
-		if ! $cc $o $3 $mainflags "$2" "$bin.o" -o "$bin" -lpthread -lm > "$bin.log" 2>&1; then
+		if ! $cc $o $3 $mainflags "$2" "$bin.o" -o "$bin" $libs > "$bin.log" 2>&1; then
 			cat "$bin.log"
 			fail "link $1 c$o"
 			continue
@@ -331,7 +335,7 @@ fi
 for t in linux-x64 linux-arm64; do
 	case "$ran" in *" $t"*) ;; *) skipped="$skipped $t" ;; esac
 done
-skipped="$skipped windows(see test/WINDOWS.md)"
+case "$ran" in *" windows"*) ;; *) skipped="$skipped windows(see test/WINDOWS.md)" ;; esac
 
 echo "ran:    $ran"
 echo "skipped:$skipped"

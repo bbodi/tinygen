@@ -363,6 +363,16 @@ typedef struct tgCTag {
 } tgCTag;
 TG_ARRAY(tgCTagArray, tgCTag);
 
+// A call of the C output to a symbol whose prototype may still change (not defined yet):
+// printed through a pointer (`len` bytes) after a marker, and made direct by tg_write_c
+// where the final prototype has the call's signature. See tg_c_call_expr.
+typedef struct tgCFwdCall {
+	tyg_sig const *sig;
+	i32            sym;
+	i32            len;
+} tgCFwdCall;
+TG_ARRAY(tgCFwdCallArray, tgCFwdCall);
+
 ////////////////////////////////////////////////////////////////
 // ABI
 ////////////////////////////////////////////////////////////////
@@ -998,6 +1008,7 @@ struct tyg_module {
 	tgMap              c_tag_ids;  // outer tyg_type -> the first of its tgMem tags, see tg_c_tag
 	tgCTagArray        c_tags;     // tag - 1 -> the type and field, see tg_c_tag
 	tgBytes            c_procs;    // the procedures' C text
+	tgCFwdCallArray    c_fwd_calls; // the calls c_procs marks, see tgCFwdCall
 	tgBytes            c_header;   // tyg_c_header: text printed before everything the module declares
 	u8                 c_uses;     // the tgCUse parts of the prelude the procedures use
 	tgCDtypeArray      c_dts;      // per debug type, see tgCDtype

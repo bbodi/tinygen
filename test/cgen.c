@@ -526,6 +526,24 @@ static void build_calls(void) {
 	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_call(p, s_ii, tyg_indirect(f), &a, 1, NULL, NULL), k32(p, 3)));
 	check(tyg_proc_end(p));
 
+	// int cc_bumped; static int cc_bump(int x) { return cc_bumped += x; }  int (*cc_fbump)(int) = cc_bump;
+	// int cc_call_ind_drop(int x) { cc_fbump(3); return cc_bumped + x; }: a call through a pointer
+	// whose result goes unread stays, for what it does
+	tyg_sym bumped = data("cc_bumped", TYG_SYM_GLOBAL, TYG_SECTION_DATA, zero8, 4, 4);
+	tyg_sym bump = tyg_symbol(m, "cc_bump", TYG_SYM_FUNC);
+	p = tyg_proc_begin(m, bump, s_ii);
+	tyg_val sum = tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(bumped, 0)), tyg_param(p, 0));
+	tyg_store(p, tyg_at_sym(bumped, 0), sum);
+	tyg_ret(p, sum);
+	check(tyg_proc_end(p));
+	tyg_sym fbump = data("cc_fbump", 0, TYG_SECTION_DATA, zero8, 8, 8);
+	check(tyg_data_reloc(m, fbump, 0, 8, bump, 0));
+	p = begin("cc_call_ind_drop", TYG_SYM_GLOBAL, s_ii);
+	a = V(k32(p, 3));
+	tyg_call(p, s_ii, tyg_indirect(tyg_load(p, TYG_PTR, tyg_at_sym(fbump, 0))), &a, 1, NULL, NULL);
+	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(bumped, 0)), tyg_param(p, 0)));
+	check(tyg_proc_end(p));
+
 	tyg_sym ext = tyg_symbol(m, "cc_ext", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
 	p = begin("cc_two_sigs", TYG_SYM_GLOBAL, sig(i64, i64, NULL, NULL, 0));
 	tyg_arg as[3] = {V(tyg_param(p, 0)), V(k64(p, 5)), V(0)};

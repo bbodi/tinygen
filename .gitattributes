@@ -1,0 +1,4 @@
+* text=auto
+# shell scripts also run in Linux containers (test/run.sh --docker) from a Windows checkout
+*.sh text eol=lf
+*.bat text eol=crlf

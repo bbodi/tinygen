@@ -184,10 +184,11 @@ Useful flags:
 On Windows (MSVC, clang-cl, MinGW):
 
 ```bat
-test\run.bat
+test\run.bat            :: MSVC
+test\run.bat clang-cl   :: clang-cl
 ```
 
-See [`test/WINDOWS.md`](test/WINDOWS.md) for Windows toolchain and debugger verification commands.
+With MinGW-w64, run `test/run.sh` from Git Bash or MSYS2. See [`test/WINDOWS.md`](test/WINDOWS.md) for Windows toolchain and debugger verification commands.
 
 ### Benchmark
 

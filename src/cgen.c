@@ -212,8 +212,17 @@ static char const tg_c_prelude_2[] =
 	"#endif\n"
 	// a function's address as an integer the compiler does not see through: gcc warns about a
 	// call through a cast of the function's own address to another function type
+	// gcc's alone: LLVM, which does not warn, inlines it only after it has formed the call graph
+	// from what it sees as indirect calls, and at -O3 can then inline recursive procedures into
+	// each other for minutes. The macro also keeps such a callee a call to tg_c_has_call.
+	"#if defined(__GNUC__) && !defined(__clang__)\n"
 	"static TYG_UNUSED uintptr_t tyg_fn_addr(uintptr_t a) { return a; }\n"
-	"#if defined(_MSC_VER)\n"
+	"#define TYG_FN_ADDR(a) tyg_fn_addr(a)\n"
+	"#else\n"
+	"#define TYG_FN_ADDR(a) (a)\n"
+	"#endif\n"
+	// MSVC's TYG_NOFOLD; clang-cl defines _MSC_VER too, and takes the GNU branch
+	"#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)\n"
 	"static __inline uint64_t tyg_nofold(uint64_t x) { return x; }\n"
 	"#endif\n"
 	"#if defined(TYG_TARGET_WINDOWS)\n"
@@ -1131,10 +1140,16 @@ TG_INTERNAL bool tg_c_sig_equal(tyg_sig const *a, tyg_sig const *b) {
 
 // Prints the prototype of a function symbol, without the semicolon, or with `def` the
 // header of its definition, whose parameters are named.
+// The signature sym's prototype has: its own, or for an alias without one its target's.
+TG_INTERNAL tyg_sig const *tg_c_proto_sig(tgModule *m, i32 sym) {
+	tyg_sig const *sig = tg_c_sym_sig(m, sym);
+	if (sig == NULL && m->symbols.data[sym].alias_of != 0) sig = tg_c_sym_sig(m, (i32)(tg_alias_target(m, sym) - m->symbols.data));
+	return sig;
+}
+
 TG_INTERNAL void tg_c_proto(tgModule *m, tgBytes *b, i32 sym, tgProc *def) {
 	tgSymbol const *s = &m->symbols.data[sym];
-	tyg_sig const *sig = tg_c_sym_sig(m, sym);
-	if (sig == NULL && s->alias_of != 0) sig = tg_c_sym_sig(m, (i32)(tg_alias_target(m, sym) - m->symbols.data));
+	tyg_sig const *sig = tg_c_proto_sig(m, sym);
 	if (sig != NULL && (sig->flags & TYG_SIG_NORETURN)) tg_c_puts(b, "TYG_NORETURN ");
 	if (sig != NULL && (sig->flags & TYG_SIG_RETURNS_TWICE)) tg_c_puts(b, "TYG_RETURNS_TWICE ");
 	char const *storage = tg_c_storage(s, s->section != tgSection_Undef);
@@ -1690,34 +1705,54 @@ TG_INTERNAL void tg_c_mem_set_begin(tgProc *p, tgBytes *b, tyg_type const *t, tg
 	tg_c_puts(b, ", ");
 }
 
+// Whether a call with signature sig may name the procedure sym itself: when sym's prototype
+// has the call's signature. While the module is built that is certain only of a prototype
+// that stays (the header's, a definition's, a foreign symbol's); `final` once it is written,
+// when every prototype is.
+TG_INTERNAL bool tg_c_call_direct(tgModule *m, i32 sym, tyg_sig const *sig, bool self, bool final) {
+	tgSymbol const *ts = &m->symbols.data[sym];
+	if (ts->flags & tgSymbolFlag_Declared) return true;
+	return (final || self || ts->section != tgSection_Undef || (ts->flags & tgSymbolFlag_Foreign)) &&
+	       tg_c_sig_equal(tg_c_proto_sig(m, sym), sig);
+}
+
 // Prints a call's expression: the callee by its name when its prototype has the call's
-// signature, else through a pointer to a function of the signature's type.
+// signature, else through a pointer to a function of the signature's type. A callee whose
+// prototype may still change (one not defined yet) is decided by tg_write_c, once it is
+// known: an indirect call keeps the C compiler from seeing the call graph until it has
+// simplified the code, and LLVM at -O3 can take minutes then on recursive procedures
+// (test/bench.c's). The pointer goes through TYG_FN_ADDR, see the prelude.
 TG_INTERNAL void tg_c_call_expr(tgProc *p, tgBytes *b, tgCall const *call) {
 	tgModule *m = p->m;
 	tyg_sig const *sig = call->c->sig;
 	tyg_type const *rt = sig->ret != NULL ? sig->ret : tyg_type_scalar(m, TYG_VOID);
-	bool direct = false;
-	if (call->target_sym >= 0) {
-		tgSymbol const *ts = &m->symbols.data[call->target_sym];
-		if (ts->flags & tgSymbolFlag_Declared) {
-			direct = true;
-		} else if ((call->target_sym == p->sym || ts->section != tgSection_Undef || (ts->flags & tgSymbolFlag_Foreign)) &&
-		           tg_c_sig_equal(tg_c_sym_sig(m, call->target_sym), sig)) {
-			direct = true;
-		}
-	}
+	bool direct = call->target_sym >= 0 && tg_c_call_direct(m, call->target_sym, sig, call->target_sym == p->sym, false);
 	if (direct) {
 		tg_c_puts(b, tg_c_sym_name(m, call->target_sym).text);
 	} else {
+		// a marker \1N\2 before the expression: the call is c_fwd_calls[N], see tg_c_write_procs.
+		// tg_c_fold moves the expression whole, if at all: it has no vN in it.
+		isize fwd = -1;
+		if (call->target_sym >= 0) {
+			tgCFwdCall f;
+			f.sig = sig;
+			f.sym = call->target_sym;
+			f.len = 0;
+			fwd = m->c_fwd_calls.count;
+			tg_array_add(&m->c_fwd_calls, f);
+			tg_c_printf(b, "\001%lld\002", (long long)fwd);
+		}
+		isize start = b->count;
 		tgBytes d;
 		memset(&d, 0, sizeof(d));
 		tg_c_puts(&d, "(*)");
 		tg_c_params(m, &d, sig, NULL);
 		tg_c_puts(b, "((");
 		tg_c_type_decl(m, b, rt, (char const *)d.data);
-		if (call->target_sym >= 0) tg_c_printf(b, ")tyg_fn_addr((uintptr_t)&%s))", tg_c_sym_name(m, call->target_sym).text);
-		else tg_c_printf(b, ")(uintptr_t)v%u)", call->target_vreg);
+		if (call->target_sym >= 0) tg_c_printf(b, ")TYG_FN_ADDR((uintptr_t)&%s))", tg_c_sym_name(m, call->target_sym).text);
+		else tg_c_printf(b, ")TYG_FN_ADDR((uintptr_t)v%u))", call->target_vreg);
 		tg_array_free(&d);
+		if (fwd >= 0) m->c_fwd_calls.data[fwd].len = (i32)(b->count - start);
 	}
 	tg_c_puts(b, "(");
 	for (isize i = 0; i < call->args.count; i++) {
@@ -3168,6 +3203,7 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	tgModule *m = p->m;
 	tgBytes b;
 	memset(&b, 0, sizeof(b));
+	isize fwd_calls = m->c_fwd_calls.count;   // on failure, the calls it marked go with it
 	tg_c_debug_names(p);
 	tg_c_pointers(p);
 	tg_c_proto(m, &b, p->sym, p);
@@ -3296,6 +3332,8 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	if (p->fail_reason == NULL) {
 		tg_array_add_elems(&m->c_procs, b.data, b.count);
 		m->c_uses |= p->c_uses;
+	} else {
+		m->c_fwd_calls.count = fwd_calls;
 	}
 	tg_array_free(&b);
 	return p->fail_reason == NULL;
@@ -3304,6 +3342,28 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 ////////////////////////////////////////////////////////////////
 // The translation unit
 ////////////////////////////////////////////////////////////////
+
+// Appends m->c_procs to out, deciding each call tg_c_call_expr marked: by the callee's name
+// where its prototype, final now, has the call's signature, else through the pointer printed
+// after the marker.
+TG_INTERNAL void tg_c_write_procs(tgModule *m, tgBytes *out) {
+	char const *s = (char const *)m->c_procs.data, *end = s + m->c_procs.count;
+	while (s < end) {
+		char const *mark = (char const *)memchr(s, '\001', (usize)(end - s));
+		if (mark == NULL) mark = end;
+		tg_array_add_elems(out, s, mark - s);
+		if (mark == end) break;
+		isize i = 0;
+		for (s = mark + 1; *s != '\002'; s++) i = i * 10 + (*s - '0');
+		s++;
+		TG_ASSERT(i < m->c_fwd_calls.count && s + m->c_fwd_calls.data[i].len <= end);
+		tgCFwdCall const *f = &m->c_fwd_calls.data[i];
+		if (tg_c_call_direct(m, f->sym, f->sig, false, true)) {
+			tg_c_puts(out, tg_c_sym_name(m, f->sym).text);
+			s += f->len;
+		}
+	}
+}
 
 TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 	tgBytes structs, decls, defs;
@@ -3391,7 +3451,7 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 		}
 		tg_array_add_elems(out, decls.data, decls.count);
 		tg_array_add_elems(out, defs.data, defs.count);
-		tg_array_add_elems(out, m->c_procs.data, m->c_procs.count);
+		tg_c_write_procs(m, out);
 	}
 	tg_array_free(&structs);
 	tg_array_free(&decls);
