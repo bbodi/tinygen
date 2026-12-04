@@ -214,7 +214,7 @@ static char const tg_c_prelude_2[] =
 	// call through a cast of the function's own address to another function type
 	// gcc's alone: LLVM, which does not warn, inlines it only after it has formed the call graph
 	// from what it sees as indirect calls, and at -O3 can then inline recursive procedures into
-	// each other for minutes. The macro also keeps such a callee a call to tg_c_has_call.
+	// each other for minutes.
 	"#if defined(__GNUC__) && !defined(__clang__)\n"
 	"static TYG_UNUSED uintptr_t tyg_fn_addr(uintptr_t a) { return a; }\n"
 	"#define TYG_FN_ADDR(a) tyg_fn_addr(a)\n"
@@ -1721,7 +1721,7 @@ TG_INTERNAL bool tg_c_call_direct(tgModule *m, i32 sym, tyg_sig const *sig, bool
 // prototype may still change (one not defined yet) is decided by tg_write_c, once it is
 // known: an indirect call keeps the C compiler from seeing the call graph until it has
 // simplified the code, and LLVM at -O3 can take minutes then on recursive procedures
-// (test/bench.c's). The pointer goes through TYG_FN_ADDR, see the prelude.
+// (test/bench.c's). A symbol's address goes through TYG_FN_ADDR, see the prelude.
 TG_INTERNAL void tg_c_call_expr(tgProc *p, tgBytes *b, tgCall const *call) {
 	tgModule *m = p->m;
 	tyg_sig const *sig = call->c->sig;
@@ -1750,7 +1750,7 @@ TG_INTERNAL void tg_c_call_expr(tgProc *p, tgBytes *b, tgCall const *call) {
 		tg_c_puts(b, "((");
 		tg_c_type_decl(m, b, rt, (char const *)d.data);
 		if (call->target_sym >= 0) tg_c_printf(b, ")TYG_FN_ADDR((uintptr_t)&%s))", tg_c_sym_name(m, call->target_sym).text);
-		else tg_c_printf(b, ")TYG_FN_ADDR((uintptr_t)v%u))", call->target_vreg);
+		else tg_c_printf(b, ")(uintptr_t)v%u)", call->target_vreg);   // a call to tg_c_has_call by its cast
 		tg_array_free(&d);
 		if (fwd >= 0) m->c_fwd_calls.data[fwd].len = (i32)(b->count - start);
 	}
@@ -2488,8 +2488,10 @@ TG_INTERNAL u32 tg_c_def_line(tgCLine const *l, char const **expr, isize *elen) 
 	return v;
 }
 
-// Calls a token is: an identifier followed by '(' other than these pure macros.
+// Calls a token is: an identifier followed by '(' other than these pure macros, or a cast to
+// a pointer to a function, `(*)(`, which tg_c_call_expr prints for a call through a pointer.
 TG_INTERNAL bool tg_c_has_call(char const *s, isize n) {
+	for (isize i = 0; i + 4 <= n; i++) if (!memcmp(s + i, "(*)(", 4)) return true;
 	for (isize i = 0; i < n; i++) {
 		if (!tg_c_idch(s[i]) || (i > 0 && tg_c_idch(s[i - 1]))) continue;
 		isize j = i;
