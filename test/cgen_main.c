@@ -10,6 +10,7 @@
 
 // Step 1: data
 extern const char cd_greeting[];
+extern const unsigned char cd_large[64000 + 8 + 4013];
 extern unsigned char cd_blob[24], cd_zeros[64];
 // GCC's MinGW port has only emulated thread locals (__emutls), which cannot reach the native
 // Windows ones of a tinygen object: there cd_tls goes unchecked, as in abi_main.c
@@ -129,6 +130,14 @@ static void check_data(void) {
 	CHECK(p2 == (void *)(cd_greeting + 3));
 	CHECK(cd_blob[8] == 0xa8 && cd_blob[15] == 0xaf);
 	CHECK(strcmp(cd_greeting, "hello, tinygen") == 0);
+	size_t i = 0;
+	while (i < 64000 && cd_large[i] == (unsigned char)i) i++;
+	CHECK(i == 64000);
+	memcpy(&p2, cd_large + 64000, 8);
+	CHECK(p2 == (void *)(cd_greeting + 2));
+	i = 64000 + 8;
+	while (i < sizeof(cd_large) && cd_large[i] == (unsigned char)i) i++;
+	CHECK(i == sizeof(cd_large));
 	CHECK((uintptr_t)cd_blob % 8 == 0);
 	CHECK((uintptr_t)cd_zeros % 16 == 0 && cd_zeros[0] == 0 && cd_zeros[63] == 0);
 #if TLS_DIRECT

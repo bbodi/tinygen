@@ -57,6 +57,11 @@ static void build_data(void) {
 	long long weak = 7;
 	for (int i = 0; i < 24; i++) blob[i] = (unsigned char)(0xa0 + i);
 	tyg_sym str = data("cd_greeting", TYG_SYM_GLOBAL, TYG_SECTION_RODATA, greeting, sizeof(greeting), 1);
+	// A full run of binary data, a pointer relocation, then a short final row.
+	static unsigned char image[64000 + 8 + 4013];
+	for (size_t i = 0; i < sizeof(image); i++) image[i] = (unsigned char)i;
+	tyg_sym large = data("cd_large", TYG_SYM_GLOBAL, TYG_SECTION_RODATA, image, sizeof(image), 8);
+	check(tyg_data_reloc(m, large, 64000, 8, str, 2));
 	tyg_sym bl = data("cd_blob", TYG_SYM_GLOBAL, TYG_SECTION_DATA, blob, sizeof(blob), 8);
 	check(tyg_data_reloc(m, bl, 0, 8, tyg_symbol(m, "puts", TYG_SYM_FUNC | TYG_SYM_FOREIGN | TYG_SYM_GLOBAL), 0));
 	check(tyg_data_reloc(m, bl, 16, 8, str, 3));

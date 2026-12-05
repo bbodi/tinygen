@@ -50,6 +50,9 @@ static char const tg_c_prelude_1[] =
 	"#endif\n"
 	"#define TYG_STR2(x) #x\n"
 	"#define TYG_STR(x) TYG_STR2(x)\n"
+	"#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)\n"
+	"#define TYG_NONSTRING __attribute__((nonstring))\n"
+	"#else\n#define TYG_NONSTRING\n#endif\n"
 	"#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4\n"
 	"#define TYG_PTR_PAD(k) unsigned char tyg_pad##k[4];\n"
 	"#define TYG_PTR_PAD_INIT ,{0}\n"
@@ -1209,13 +1212,60 @@ TG_INTERNAL int tg_c_reloc_cmp(void const *x, void const *y) {
 	return a->index < b->index ? -1 : a->index > b->index ? 1 : 0;
 }
 
+// Each field or row holds exactly its bytes, with no room for the C literal's terminator.
+// Even fully escaped, 4000 bytes stay under MSVC's 16380-character limit.
+enum { tgCBytesPerLiteral = 4000 };
+TG_INTERNAL void tg_c_byte_literal(tgBytes *init, u8 const *bytes, i32 n) {
+	tg_array_reserve(init, init->count + 4 * n + 2);
+	u8 *out = init->data + init->count;
+	*out++ = '"';
+	for (i32 i = 0; i < n; i++) {
+		u8 c = bytes[i];
+		*out++ = '\\';
+		if (c >= 64) *out++ = (u8)('0' + (c >> 6));
+		if (c >= 8) *out++ = (u8)('0' + ((c >> 3) & 7));
+		*out++ = (u8)('0' + (c & 7));
+	}
+	*out++ = '"';
+	init->count = out - init->data;
+}
+
+TG_INTERNAL void tg_c_data_run(tgBytes *types, tgBytes *init, i32 run, u8 const *bytes, i64 size) {
+	i64 i = 0;
+	while (i < size && bytes[i] == 0) i++;
+	if (i == size) {
+		tg_c_printf(types, "\tunsigned char b%d[%lld];\n", run, (long long)size);
+		tg_c_puts(init, "\n\t{0},");
+		return;
+	}
+	i64 rows = size / tgCBytesPerLiteral;
+	if (rows) {
+		tg_c_printf(types, "\tunsigned char b%d[%lld][%d] TYG_NONSTRING;\n", run, (long long)rows, tgCBytesPerLiteral);
+		tg_c_puts(init, "\n\t{");
+		for (i64 row = 0; row < rows; row++) {
+			tg_c_puts(init, "\n\t\t");
+			tg_c_byte_literal(init, bytes + row * tgCBytesPerLiteral, tgCBytesPerLiteral);
+			tg_c_puts(init, ",");
+		}
+		tg_c_puts(init, "\n\t},");
+	}
+	i32 tail = (i32)(size % tgCBytesPerLiteral);
+	if (tail) {
+		tg_c_printf(types, "\tunsigned char b%d_tail[%d] TYG_NONSTRING;\n", run, tail);
+		tg_c_puts(init, "\n\t");
+		tg_c_byte_literal(init, bytes + size - tail, tail);
+		tg_c_puts(init, ",");
+	}
+}
+
 // Prints the struct tyg_d<sym> of a symbol's initialized data and the data's initializer:
 // byte runs, and pointers at the relocations. `sorted` holds all module relocations sorted
 // by (section, offset).
 TG_INTERNAL bool tg_c_data_struct(tgModule *m, tgBytes *types, tgBytes *init, i32 sym,
                                   tgCRelocRef const *sorted, isize nsorted) {
 	tgSymbol const *s = &m->symbols.data[sym];
-	u8 const *bytes = tg_section_bytes(m, s->section)->data + s->offset;
+	// A zero-size symbol still occupies one byte in C.
+	u8 const *bytes = s->size ? tg_section_bytes(m, s->section)->data + s->offset : (u8 const *)"";
 	isize lo = 0, hi = nsorted;
 	while (lo < hi) {
 		isize mid = lo + (hi - lo) / 2;
@@ -1238,22 +1288,7 @@ TG_INTERNAL bool tg_c_data_struct(tgModule *m, tgBytes *types, tgBytes *init, i3
 			ok = false;
 			break;
 		}
-		if (next > at) {
-			tg_c_printf(types, "\tunsigned char b%d[%lld];\n", runs++, (long long)(next - at));
-			bool zero = true;
-			for (i64 i = at; i < next && i < s->size; i++) zero = zero && bytes[i] == 0;
-			tg_c_puts(init, zero ? "\n\t{0}," : "\n\t{");
-			for (i64 i = at; !zero && i < next; i++) {
-				u8 c = i < s->size ? bytes[i] : 0;
-				if ((i - at) % 16 == 0 && i > at) tg_c_puts(init, "\n\t ");
-				u8 hex[5] = {'0', 'x', (u8)"0123456789abcdef"[c >> 4], (u8)"0123456789abcdef"[c & 15], ','};
-				tg_array_add_elems(init, hex, 5);
-			}
-			if (!zero) {
-				init->count--;
-				tg_c_puts(init, "},");
-			}
-		}
+		if (next > at) tg_c_data_run(types, init, runs++, bytes + at, next - at);
 		if (r == NULL) break;
 		bool func = tg_c_is_func(m, r->sym);
 		char const *target = tg_c_sym_name(m, r->sym).text;
