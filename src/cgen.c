@@ -59,6 +59,13 @@ static char const tg_c_prelude_1[] =
 	"#define TYG_READ_ONLY(i) __attribute__((__access__(__read_only__, i)))\n"
 	"#endif\n#endif\n"
 	"#ifndef TYG_READ_ONLY\n#define TYG_READ_ONLY(i)\n#endif\n"
+	"#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L\n"
+	"#define TYG_RESTRICT restrict\n"
+	"#elif defined(__GNUC__) || defined(__clang__)\n"
+	"#define TYG_RESTRICT __restrict__\n"
+	"#elif defined(_MSC_VER)\n"
+	"#define TYG_RESTRICT __restrict\n"
+	"#else\n#define TYG_RESTRICT\n#endif\n"
 	"#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)\n"
 	"#define TYG_NONSTRING __attribute__((nonstring))\n"
 	"#else\n#define TYG_NONSTRING\n#endif\n"
@@ -562,6 +569,17 @@ TG_INTERNAL void tg_c_sym_sig_set(tgModule *m, i32 sym, tyg_sig const *sig, bool
 
 TG_INTERNAL tyg_sig const *tg_c_sym_sig(tgModule *m, i32 sym) {
 	return sym < m->c_sigs.count ? m->c_sigs.data[sym] : NULL;
+}
+
+int tyg_symbol_prototype(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
+	if (m == NULL) return 1;
+	if (sig == NULL || sig->m != m || sym < 0 || sym >= m->symbols.count ||
+	    !(m->symbols.data[sym].flags & tgSymbolFlag_Func)) {
+		tg_set_error(m, "tyg_symbol_prototype: invalid function or signature");
+		return 1;
+	}
+	if (m->target.output == TYG_OUTPUT_C) tg_c_sym_sig_set(m, sym, sig, false);
+	return 0;
 }
 
 ////////////////////////////////////////////////////////////////
@@ -1124,7 +1142,12 @@ TG_INTERNAL void tg_c_params(tgModule *m, tgBytes *b, tyg_sig const *sig, tgProc
 	for (i32 i = 0; sig != NULL && i < sig->count; i++) {
 		char buf[16];
 		if (i > 0) tg_c_puts(b, ", ");
-		tg_c_type_decl(m, b, sig->params[i], def != NULL ? tg_c_param_name(def, i, buf) : "");
+		if (sig->params[i]->kind == tgT_Ptr && sig->noalias && sig->noalias[i]) {
+			if (def != NULL) tg_c_printf(b, "void *TYG_RESTRICT %s", tg_c_param_name(def, i, buf));
+			else tg_c_puts(b, "void *TYG_RESTRICT");
+		} else {
+			tg_c_type_decl(m, b, sig->params[i], def != NULL ? tg_c_param_name(def, i, buf) : "");
+		}
 	}
 	if (sig != NULL && (sig->flags & TYG_SIG_VARIADIC) && sig->count > 0) tg_c_puts(b, ", ...");
 	tg_c_puts(b, ")");

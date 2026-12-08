@@ -345,6 +345,7 @@ struct tyg_sig {
 	i32               count;
 	u32               flags;   // TYG_SIG_*
 	u8 *              read_only; // per parameter: 1 read-only, 2 also guarantees valid storage
+	u8 *              noalias;   // per parameter: 1 if pointer parameter is restrict/noalias
 	tgAbiFunc *      abi;     // computed on first use
 	char const *      abi_reason; // why there is no abi
 	bool              abi_done;

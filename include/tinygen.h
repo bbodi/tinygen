@@ -289,6 +289,10 @@ tyg_sig *tyg_sig_new(tyg_module *m, const tyg_type *ret,
 /* No writes through pointer parameter index (zero-based). When valid_storage is
  * also guaranteed, C output can use GCC's stronger access(read_only) contract. */
 int tyg_sig_read_only(tyg_sig *sig, int index, int valid_storage);
+/* Pointer parameter index (zero-based) does not alias any conflicting access during the call. */
+int tyg_sig_noalias(tyg_sig *sig, int index);
+/* Supply a function symbol's C prototype before taking its address in this module. */
+int tyg_symbol_prototype(tyg_module *m, tyg_sym sym, const tyg_sig *sig);
 
 /* -------------------------------------------------------------------------
  * Procedures

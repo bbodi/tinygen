@@ -331,6 +331,17 @@ int tyg_sig_read_only(tyg_sig *sig, int index, int valid_storage) {
 	return 0;
 }
 
+int tyg_sig_noalias(tyg_sig *sig, int index) {
+	if (sig == NULL) return 1;
+	if (index < 0 || index >= sig->count || sig->params[index]->kind != tgT_Ptr) {
+		tg_set_error(sig->m, "tyg_sig_noalias: parameter %d is not a pointer", index);
+		return 1;
+	}
+	if (!sig->noalias) sig->noalias = tg_alloc_items(&sig->m->arena, u8, sig->count);
+	sig->noalias[index] = 1;
+	return 0;
+}
+
 ////////////////////////////////////////////////////////////////
 // Debug types
 ////////////////////////////////////////////////////////////////
