@@ -1164,11 +1164,11 @@ TG_INTERNAL void tg_c_proto(tgModule *m, tgBytes *b, i32 sym, tgProc *def) {
 	tyg_sig const *sig = tg_c_proto_sig(m, sym);
 	if (sig != NULL && (sig->flags & TYG_SIG_NORETURN)) tg_c_puts(b, "TYG_NORETURN ");
 	if (sig != NULL && (sig->flags & TYG_SIG_RETURNS_TWICE)) tg_c_puts(b, "TYG_RETURNS_TWICE ");
-	if (sig != NULL && (sig->flags & TYG_SIG_PURE)) tg_c_puts(b, "TYG_PURE ");
-	if (sig != NULL && (sig->flags & TYG_SIG_CONST)) tg_c_puts(b, "TYG_CONST ");
+	if (sig != NULL && !tg_t_is_void(sig->ret) && (sig->flags & TYG_SIG_PURE) == TYG_SIG_PURE)
+		tg_c_puts(b, sig->flags & TYG_SIG_VALUE_ONLY ? "TYG_CONST " : "TYG_PURE ");
 	if (sig != NULL && sig->read_only) {
 		for (i32 i = 0; i < sig->count; i++)
-			if (sig->read_only[i]) tg_c_printf(b, "TYG_READ_ONLY(%d) ", i + 1);
+			if (sig->read_only[i] == 2) tg_c_printf(b, "TYG_READ_ONLY(%d) ", i + 1);
 	}
 	char const *storage = tg_c_storage(s, s->section != tgSection_Undef);
 	tg_c_attrs(m, b, sym, def && strcmp(storage, "extern ") == 0 ? "" : storage);

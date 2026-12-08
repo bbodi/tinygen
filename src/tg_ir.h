@@ -344,7 +344,7 @@ struct tyg_sig {
 	tyg_type const ** params;
 	i32               count;
 	u32               flags;   // TYG_SIG_*
-	u8 *              read_only; // optional, one byte per parameter
+	u8 *              read_only; // per parameter: 1 read-only, 2 also guarantees valid storage
 	tgAbiFunc *      abi;     // computed on first use
 	char const *      abi_reason; // why there is no abi
 	bool              abi_done;

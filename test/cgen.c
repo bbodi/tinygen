@@ -1152,7 +1152,7 @@ static void build_typed(void) {
 	check(tyg_proc_end(p));
 
 	tyg_sig *reader = sig(i64, ptr, NULL, NULL, TYG_SIG_PURE);
-	check(tyg_sig_read_only(reader, 0));
+	check(tyg_sig_read_only(reader, 0, 1));
 	p = begin("tg_t_misfit", TYG_SYM_GLOBAL, reader);
 	n = tyg_param(p, 0);
 	tyg_val b32 = tyg_load(p, TYG_I32, tyg_at_field(tyg_at_val(n, 0), node, 3));

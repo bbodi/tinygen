@@ -275,17 +275,20 @@ enum {
 	TYG_SIG_VARIADIC      = 1 << 0,
 	TYG_SIG_RETURNS_TWICE = 1 << 1, /* setjmp and friends */
 	TYG_SIG_NORETURN      = 1 << 2,
-	/* C output: terminating, side-effect-free functions. PURE may read memory;
-	 * CONST depends only on argument values. Both require a non-void result. */
-	TYG_SIG_PURE          = 1 << 3,
-	TYG_SIG_CONST         = 1 << 4,
+	/* Independent guarantees. Local scratch memory does not count. A read-only
+	 * function may still trap or diverge. NO_WRITES also rules out I/O. */
+	TYG_SIG_NO_WRITES     = 1 << 3,
+	TYG_SIG_VALUE_ONLY    = 1 << 4, /* result depends only on argument values */
+	TYG_SIG_RETURNS_NORMALLY = 1 << 5, /* terminates without an observable trap */
+	TYG_SIG_PURE          = TYG_SIG_NO_WRITES | TYG_SIG_RETURNS_NORMALLY,
+	TYG_SIG_CONST         = TYG_SIG_PURE | TYG_SIG_VALUE_ONLY,
 };
 
 tyg_sig *tyg_sig_new(tyg_module *m, const tyg_type *ret,
                      const tyg_type *const *params, int count, unsigned flags);
-/* Marks a pointer parameter for GCC's access(read_only) on C declarations. The
- * caller guarantees suitable initialized storage. Index is zero-based. */
-int tyg_sig_read_only(tyg_sig *sig, int index);
+/* No writes through pointer parameter index (zero-based). When valid_storage is
+ * also guaranteed, C output can use GCC's stronger access(read_only) contract. */
+int tyg_sig_read_only(tyg_sig *sig, int index, int valid_storage);
 
 /* -------------------------------------------------------------------------
  * Procedures
