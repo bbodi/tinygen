@@ -2562,7 +2562,8 @@ TG_INTERNAL bool tg_c_pure(char const *s, isize n) {
 	static char const *const ok[] = { "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t",
 		"int64_t", "uintptr_t", "intptr_t", "char", "double", "float", "UINT64_C", "INT64_C", NULL };
 	// A scalar lvalue from tg_c_lvalue, (*(T *)(vN)), can contain only whitelisted names.
-	if (strstr(s, "(*(") != NULL) return false;
+	for (isize i = 0; i + 2 < n; i++)
+		if (s[i] == '(' && s[i + 1] == '*' && s[i + 2] == '(') return false;
 	for (isize i = 0; i < n; i++) {
 		if (!tg_c_idch(s[i]) || (i > 0 && tg_c_idch(s[i - 1]))) continue;
 		isize j = i;
@@ -3255,6 +3256,15 @@ TG_INTERNAL void tg_c_mark_local_reads(tgProc *p, u8 *read) {
 // leaves m->c_procs as it was. The symbol counts as defined, for the definition's storage.
 TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	tgModule *m = p->m;
+	// Local declarations precede all executable stores. Forward their known values
+	// in the IR so a loop can still initialize the same C object on every iteration.
+	if (p->has_local_aliasing) {
+		tgVregCounts counts;
+		tg_count_vregs(p, &counts);
+		tg_reuse_loads(p, &counts);
+		tg_vreg_counts_free(&counts);
+		TG_CHECK_IR_AFTER(p, "tg_reuse_loads");
+	}
 	tgBytes b;
 	memset(&b, 0, sizeof(b));
 	isize fwd_calls = m->c_fwd_calls.count;   // on failure, the calls it marked go with it

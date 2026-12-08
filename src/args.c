@@ -366,6 +366,7 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 	call.stack_size = stack_size;
 	call.sse_count = sse_count;
 	call.returns_twice = (flags & TYG_SIG_RETURNS_TWICE) != 0;
+	if (abi->has_sret) call.sret_local = result_mem.kind == tgMem_Local ? (i32)result_mem.base + 1 : -1;
 	tg_array_add(&p->calls, call);
 
 	ci = tg_instr(tgOp_Call);

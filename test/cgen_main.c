@@ -69,6 +69,8 @@ struct Node { int32_t a; float f; unsigned char *ptr; int64_t b; };
 int64_t tg_t_node(struct Node *, int32_t); void tg_t_copy(struct Node *, const struct Node *); int64_t tg_t_union(int64_t *, int64_t);
 int64_t tg_t_misfit(struct Node *); extern struct Node tg_t_glob; int64_t tg_t_global(int32_t);
 int64_t tg_t_before_store(int64_t *, int64_t *);
+int64_t tg_t_local_borrows(int64_t, int64_t *);
+void cc_increment_into(int64_t const *src, int64_t *dst) { *dst = *src + 1; }
 struct Outer { int32_t k; struct Node n; struct Node arr[2]; };
 int64_t tg_t_path(struct Outer *, int64_t);
 
@@ -319,6 +321,8 @@ static void check_pointers(void) {
 	int64_t slot = 23;
 	EQ(tg_t_before_store(&slot, &slot), 23);
 	EQ(slot, 42);
+	EQ(tg_t_local_borrows(23, &slot), 24 + 24 + 23 + 100);
+	EQ(slot, 24);
 	EQ(tg_t_glob.a, 1);
 	EQ(tg_t_global(2), 3 + 5);
 	EQ(tg_t_glob.a, 3);

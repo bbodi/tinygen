@@ -559,6 +559,16 @@ tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t, int64_t align) {
 	return (tyg_local)l;
 }
 
+void tyg_local_set_aliasing(tyg_proc *p, tyg_local l, unsigned guarantee) {
+	if (!tg_b_ok(p)) return;
+	if (l < 0 || l >= p->locals.count || (guarantee != TYG_LOCAL_IMMUTABLE && guarantee != TYG_LOCAL_CALL_BORROWED)) {
+		tg_fail(p, "tyg_local_set_aliasing: invalid local or guarantee");
+		return;
+	}
+	p->locals.data[l].aliasing = (u8)guarantee;
+	p->has_local_aliasing = true;
+}
+
 tyg_val tyg_param(tyg_proc *p, int index) {
 	if (p == NULL) return 0;
 	tg_b_ok(p);

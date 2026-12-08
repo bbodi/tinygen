@@ -498,6 +498,7 @@ typedef struct tgCall {
 	i32             sse_count;   // for C varargs: number of xmm registers used, else -1
 	u32             result_vreg; // for syscalls, and the scalar result of a C output call
 	bool            returns_twice; // setjmp: nothing stays in a register across the call
+	i32             sret_local; // hidden result: 1 + destination local, -1 for an indirect destination, 0 otherwise
 	tgCCall const * c;           // C output, else NULL; an aggregate result goes to rets[0].dst
 } tgCall;
 
@@ -564,6 +565,7 @@ typedef struct tgLocal {
 	i32 frame_offset;
 	i64 over_align; // > 16: frame_offset holds a pointer into an aligned spot of the raw area
 	i32 raw_offset;
+	u8 aliasing;
 	tyg_type const *type; // tyg_local_typed's, for the C output; NULL: bytes
 } tgLocal;
 
@@ -713,6 +715,7 @@ struct tyg_proc {
 	i32                sym;
 	tgAbiFunc *       abi;
 	bool               naked;   // no prologue, epilogue or stack slots
+	bool               has_local_aliasing;
 	u8                 code_section; // tyg_proc_section: the tgSection of the code, 0 for .text
 
 	tgBlockPtrArray   blocks;

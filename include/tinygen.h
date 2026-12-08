@@ -370,6 +370,13 @@ tyg_local tyg_local_new(tyg_proc *p, int64_t size, int64_t align);
  * plain assignment. `align`, a power of two, raises the alignment above t's own, for a type
  * whose alignment is lower than its use needs (a packed record's); 0 keeps t's. */
 tyg_local tyg_local_typed(tyg_proc *p, const tyg_type *t, int64_t align);
+/* Guarantees about this slot's bytes, not any memory reached through its contents.
+ * IMMUTABLE permits explicit initialization (including on each loop iteration),
+ * but no writes through aliases. CALL_BORROWED also permits a call to write through
+ * a direct tyg_addr_of of the local or a fixed offset into it. No callee may retain
+ * a writable alias. Set before proc_end, once all uses of the local are known. */
+enum { TYG_LOCAL_IMMUTABLE = 1, TYG_LOCAL_CALL_BORROWED = 2 };
+void tyg_local_set_aliasing(tyg_proc *p, tyg_local l, unsigned guarantee);
 
 /* A scalar parameter's value. For an aggregate parameter, the address of the
  * memory that holds it, which the procedure may write. */

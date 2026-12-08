@@ -990,11 +990,31 @@ TG_INTERNAL void tg_fold_const_locals(tgProc *p, tgVregCounts *counts) {
 typedef struct tgSeenLoad { tgMem mem; tgType type; u32 dst; } tgSeenLoad;
 TG_ARRAY(tgSeenLoadArray, tgSeenLoad);
 
+TG_INTERNAL bool tg_call_preserves_local(tgProc *p, tgVregCounts *counts, tgCall const *c, u32 l) {
+	if (c->returns_twice || c->sret_local < 0 || c->sret_local == (i32)l + 1) return false;
+	for (isize i = 0; i < c->rets.count; i++) {
+		tgMem dst = c->rets.data[i].dst;
+		if (dst.kind == tgMem_Reg || (dst.kind == tgMem_Local && dst.base == l)) return false;
+	}
+	if (p->locals.data[l].aliasing == TYG_LOCAL_IMMUTABLE) return true;
+	for (isize i = 0; i < c->args.count; i++) {
+		tgCallArg const *a = &c->args.data[i];
+		if (a->kind != tgCallArg_Gpr && a->kind != tgCallArg_Xmm && a->kind != tgCallArg_Stack) {
+			if (!c->c) return false; // a lowered ABI piece may carry a pointer
+			continue; // C aggregate argument passed by value
+		}
+		if ((counts->defs.data[a->vreg] != 1 || counts->lea_local.data[a->vreg] == (i32)l + 1) &&
+		    !(c->c && i < c->c->sig->count && c->c->sig->read_only && c->c->sig->read_only[i])) return false;
+	}
+	return true;
+}
+
 TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 	isize vn = p->vregs.count;
 	tgI32Array defs = counts->defs;
 	// the passes before change no instruction that takes a local's address
 	tgBoolArray escaped = counts->taken;
+	bool local_only = p->m->target.output == TYG_OUTPUT_C;
 	tgU32Array same; // vreg -> the vreg it copies, from a load made a copy, else itself
 	tg_array_make(tg_proc_arena(p), &same, vn);
 	for (isize v = 0; v < vn; v++) same.data[v] = (u32)v;
@@ -1008,6 +1028,7 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 			tgInstr *in = &b->instrs.data[ii];
 			if (in->op == tgOp_Load) {
 				tgMem m = in->mem;
+				if (local_only && (m.kind != tgMem_Local || !p->locals.data[m.base].aliasing)) continue;
 				if (m.kind == tgMem_Reg) m.base = same.data[m.base];
 				bool ok = !(in->flags & tgInstrFlag_Volatile) && in->type != tgType_V128 &&
 				          defs.data[in->dst] == 1 && (m.kind != tgMem_Reg || defs.data[m.base] <= 1);
@@ -1036,17 +1057,20 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 				}
 				continue;
 			}
-			if (in->op == tgOp_Store && in->mem.kind == tgMem_Local && !escaped.data[in->mem.base] && !(in->flags & tgInstrFlag_Volatile)) {
+			if (in->op == tgOp_Store && in->mem.kind == tgMem_Local && !(in->flags & tgInstrFlag_Volatile) &&
+			    (p->has_local_aliasing || !escaped.data[in->mem.base])) {
 				// forget what was read from this local, then remember the value now in it
 				isize n = 0;
 				for (isize k = 0; k < seen.count; k++) {
 					tgSeenLoad const *e = &seen.data[k];
-					if (!(e->mem.kind == tgMem_Local && e->mem.base == in->mem.base)) seen.data[n++] = *e;
+					if (e->mem.kind == tgMem_Local ? e->mem.base != in->mem.base : !escaped.data[in->mem.base])
+						seen.data[n++] = *e;
 				}
 				seen.count = n;
 				tgLocal const *l = &p->locals.data[in->mem.base];
 				// a value made in this block, so that tg_forward_copies can drop the copy
-				if (in->mem.offset == 0 && tg_type_size(in->type) == l->size && in->type != tgType_V128 && defs.data[in->a] == 1 &&
+				if ((l->aliasing || (!local_only && !escaped.data[in->mem.base])) &&
+				    in->mem.offset == 0 && tg_type_size(in->type) == l->size && in->type != tgType_V128 && defs.data[in->a] == 1 &&
 				    counts->def_block.data[in->a] == (i32)bi &&
 				    p->vregs.data[in->a] == in->type && seen.count < 64) {
 					tgSeenLoad sl;
@@ -1059,7 +1083,7 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 			}
 			if (in->op == tgOp_Store && in->mem.kind == tgMem_Reg && !(in->flags & tgInstrFlag_Volatile) && in->type != tgType_V128 &&
 			    defs.data[same.data[in->mem.base]] <= 1) {
-				// A pointer may reach any memory but a local whose address nothing takes. The same
+				// A pointer cannot write an unexposed or explicitly protected local. The same
 				// pointer at another offset reaches other bytes, so what was read there stays, and a
 				// later load of what this stores becomes a copy of the stored value.
 				tgMem m = in->mem;
@@ -1070,10 +1094,11 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 					tgSeenLoad const *e = &seen.data[k];
 					bool apart = e->mem.kind == tgMem_Reg && e->mem.base == m.base &&
 					             (e->mem.offset + tg_type_size(e->type) <= m.offset || m.offset + size <= e->mem.offset);
-					if ((e->mem.kind == tgMem_Local && !escaped.data[e->mem.base]) || apart) seen.data[n++] = *e;
+					if ((e->mem.kind == tgMem_Local && (!escaped.data[e->mem.base] || p->locals.data[e->mem.base].aliasing)) || apart)
+						seen.data[n++] = *e;
 				}
 				seen.count = n;
-				if (defs.data[in->a] == 1 && p->vregs.data[in->a] == in->type && seen.count < 64) {
+				if (!local_only && defs.data[in->a] == 1 && p->vregs.data[in->a] == in->type && seen.count < 64) {
 					tgSeenLoad sl;
 					sl.mem = m;
 					sl.type = in->type;
@@ -1092,6 +1117,17 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 				continue;
 			}
 			if (tg_op_is_pure(in->op)) continue;
+			if (p->has_local_aliasing && in->op == tgOp_Call) {
+				tgCall const *c = &p->calls.data[in->imm];
+				isize n = 0;
+				for (isize k = 0; k < seen.count; k++) {
+					tgMem m = seen.data[k].mem;
+					if (m.kind == tgMem_Local && p->locals.data[m.base].aliasing && tg_call_preserves_local(p, counts, c, m.base))
+						seen.data[n++] = seen.data[k];
+				}
+				seen.count = n;
+				continue;
+			}
 			seen.count = 0; // it may write memory
 		}
 	}
@@ -1222,6 +1258,10 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts *counts) {
 	tgI32Array copy_uses; // a vreg's reads as a memcopy's pointer
 	tg_array_make(tg_proc_arena(p), &copy_uses, vn);
 	tgI32Array lea_local = counts->lea_local; // a vreg that one lea makes of a local: the local, else -1
+	if (p->has_local_aliasing) { // reuse_loads needs the original addresses of call arguments
+		tg_array_make_uninit(tg_proc_arena(p), &lea_local, vn);
+		memcpy(lea_local.data, counts->lea_local.data, (usize)vn * sizeof(i32));
+	}
 	tgI32Array lea_off = counts->lea_off;
 	tgBoolArray escaped = counts->mc_escaped;  // a local whose address something but a memcopy takes
 	tgBoolArray dbg = counts->dbg;
@@ -1395,6 +1435,7 @@ TG_INTERNAL void tg_forward_mem_copies(tgProc *p, tgVregCounts *counts) {
 		tg__count_remove(p, counts, in);
 	}
 done:
+	if (p->has_local_aliasing) tg_array_free(&lea_local);
 	tg_array_free(&copy_uses);
 	tg_array_free(&fwd);
 }

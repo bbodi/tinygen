@@ -1151,6 +1151,30 @@ static void build_typed(void) {
 	tyg_ret(p, before);
 	check(tyg_proc_end(p));
 
+	p = begin("tg_t_local_borrows", TYG_SYM_GLOBAL, sig(i64, i64, ptr, NULL, 0));
+	tyg_local src = tyg_local_typed(p, i64, 0), dst = tyg_local_typed(p, i64, 0), other = tyg_local_typed(p, i64, 0);
+	tyg_local_set_aliasing(p, src, TYG_LOCAL_IMMUTABLE);
+	tyg_local_set_aliasing(p, dst, TYG_LOCAL_CALL_BORROWED);
+	tyg_store(p, tyg_at_local(src, 0), tyg_param(p, 0));
+	tyg_store(p, tyg_at_local(dst, 0), k64(p, 0));
+	tyg_callee inc = tyg_direct(tyg_symbol(m, "cc_increment_into", TYG_SYM_GLOBAL | TYG_SYM_FUNC));
+	tyg_sig *inc_sig = sig(ty(TYG_VOID), ptr, ptr, NULL, 0);
+	tyg_arg borrows[2];
+	borrows[0] = tyg_arg_val(tyg_addr_of(p, tyg_at_local(src, 0)));
+	borrows[1] = tyg_arg_val(tyg_addr_of(p, tyg_at_local(dst, 0)));
+	tyg_call(p, inc_sig, inc, borrows, 2, NULL, NULL);
+	tyg_val first = tyg_load(p, TYG_I64, tyg_at_local(dst, 0));
+	tyg_store(p, tyg_at_val(tyg_param(p, 1), 0), first);
+	borrows[1] = tyg_arg_val(tyg_addr_of(p, tyg_at_local(other, 0)));
+	tyg_call(p, inc_sig, inc, borrows, 2, NULL, NULL);
+	tyg_val second = tyg_load(p, TYG_I64, tyg_at_local(dst, 0));
+	tyg_val initial = tyg_load(p, TYG_I64, tyg_at_local(src, 0));
+	tyg_store(p, tyg_at_local(src, 0), k64(p, 100));
+	tyg_call(p, inc_sig, inc, borrows, 2, NULL, NULL);
+	tyg_val final = tyg_load(p, TYG_I64, tyg_at_local(src, 0));
+	tyg_ret(p, add(p, add(p, first, second), add(p, initial, final)));
+	check(tyg_proc_end(p));
+
 	tyg_sig *reader = sig(i64, ptr, NULL, NULL, TYG_SIG_PURE);
 	check(tyg_sig_read_only(reader, 0, 1));
 	p = begin("tg_t_misfit", TYG_SYM_GLOBAL, reader);
