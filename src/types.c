@@ -294,8 +294,14 @@ tyg_sig *tyg_sig_new(tyg_module *m, const tyg_type *ret,
 		tg_set_error(m, "tyg_sig_new: bad parameter count %d", count);
 		return NULL;
 	}
-	if (flags & ~(unsigned)(TYG_SIG_VARIADIC | TYG_SIG_RETURNS_TWICE | TYG_SIG_NORETURN)) {
+	if (flags & ~(unsigned)(TYG_SIG_VARIADIC | TYG_SIG_RETURNS_TWICE | TYG_SIG_NORETURN | TYG_SIG_PURE | TYG_SIG_CONST)) {
 		tg_set_error(m, "tyg_sig_new: unknown flags 0x%x", flags);
+		return NULL;
+	}
+	unsigned effect = flags & (TYG_SIG_PURE | TYG_SIG_CONST);
+	if (effect && (effect == (TYG_SIG_PURE | TYG_SIG_CONST) || ret == NULL || tg_t_is_void(ret) ||
+	               (flags & (TYG_SIG_NORETURN | TYG_SIG_RETURNS_TWICE)))) {
+		tg_set_error(m, "tyg_sig_new: pure/const needs a returning, non-void function");
 		return NULL;
 	}
 	for (i = 0; i < count; i++) {
@@ -314,6 +320,17 @@ tyg_sig *tyg_sig_new(tyg_module *m, const tyg_type *ret,
 		memcpy((void *)s->params, params, sizeof(tyg_type const *) * (usize)count);
 	}
 	return s;
+}
+
+int tyg_sig_read_only(tyg_sig *sig, int index) {
+	if (sig == NULL) return 1;
+	if (index < 0 || index >= sig->count || sig->params[index]->kind != tgT_Ptr) {
+		tg_set_error(sig->m, "tyg_sig_read_only: parameter %d is not a pointer", index);
+		return 1;
+	}
+	if (!sig->read_only) sig->read_only = tg_alloc_items(&sig->m->arena, u8, sig->count);
+	sig->read_only[index] = 1;
+	return 0;
 }
 
 ////////////////////////////////////////////////////////////////

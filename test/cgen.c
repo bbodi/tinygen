@@ -88,7 +88,7 @@ static void build_bin(const char *name, tyg_scalar s, tyg_binop op) {
 }
 
 static void build_un(const char *name, tyg_scalar s, tyg_unop op) {
-	tyg_proc *p = begin(name, TYG_SYM_GLOBAL, sig(ty(s), ty(s), NULL, NULL, 0));
+	tyg_proc *p = begin(name, TYG_SYM_GLOBAL, sig(ty(s), ty(s), NULL, NULL, TYG_SIG_CONST));
 	tyg_ret(p, tyg_un(p, op, tyg_param(p, 0)));
 	check(tyg_proc_end(p));
 }
@@ -1145,7 +1145,9 @@ static void build_typed(void) {
 	tyg_ret(p, tyg_bin(p, TYG_ADD, ui, tyg_bin(p, TYG_MUL, uf32, k64(p, 2))));
 	check(tyg_proc_end(p));
 
-	p = begin("tg_t_misfit", TYG_SYM_GLOBAL, sig(i64, ptr, NULL, NULL, 0));
+	tyg_sig *reader = sig(i64, ptr, NULL, NULL, TYG_SIG_PURE);
+	check(tyg_sig_read_only(reader, 0));
+	p = begin("tg_t_misfit", TYG_SYM_GLOBAL, reader);
 	n = tyg_param(p, 0);
 	tyg_val b32 = tyg_load(p, TYG_I32, tyg_at_field(tyg_at_val(n, 0), node, 3));
 	tyg_val fbits = tyg_load(p, TYG_I32, tyg_at_field(tyg_at_val(n, 0), node, 1));

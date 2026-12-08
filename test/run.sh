@@ -180,6 +180,8 @@ run_cgen() {
 # check_c_names file: the debug variables of cgen.c's build_debug are C variables of their
 # debug types, the bitfield and packed records stay byte arrays, and the C compiles with -g.
 check_c_names() {
+	[ "$(grep -c '^TYG_CONST .*tg_u64_not(' "$1")" = 2 ] || fail "const prototype and definition"
+	[ "$(grep -c '^TYG_PURE TYG_READ_ONLY(1) .*tg_t_misfit(' "$1")" = 2 ] || fail "pure reader prototype and definition"
 	for decl in '^	\(TYG_UNUSED \)\{0,1\}int64_t total;$' '^	\(TYG_UNUSED \)\{0,1\}int32_t int_1;$' '^	\(TYG_UNUSED \)\{0,1\}int64_t v1_1;$' '^	\(TYG_UNUSED \)\{0,1\}int64_t total_1;$' \
 		'^	\(TYG_UNUSED \)\{0,1\}_Bool flag;$' '^	\(TYG_UNUSED \)\{0,1\}i16 small;$' '^int64_t dbg_scalars(int64_t a, int32_t b) {$' '^	\(TYG_UNUSED \)\{0,1\}int64_t a_1;$' \
 		'^int64_t dbg_point(struct tyg_r[0-9]* pt) {$' '^	\(TYG_UNUSED \)\{0,1\}struct Node node;$' '^	\(TYG_UNUSED \)\{0,1\}struct Node \*next;$' \

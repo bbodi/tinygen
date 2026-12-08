@@ -275,10 +275,17 @@ enum {
 	TYG_SIG_VARIADIC      = 1 << 0,
 	TYG_SIG_RETURNS_TWICE = 1 << 1, /* setjmp and friends */
 	TYG_SIG_NORETURN      = 1 << 2,
+	/* C output: terminating, side-effect-free functions. PURE may read memory;
+	 * CONST depends only on argument values. Both require a non-void result. */
+	TYG_SIG_PURE          = 1 << 3,
+	TYG_SIG_CONST         = 1 << 4,
 };
 
 tyg_sig *tyg_sig_new(tyg_module *m, const tyg_type *ret,
                      const tyg_type *const *params, int count, unsigned flags);
+/* Marks a pointer parameter for GCC's access(read_only) on C declarations. The
+ * caller guarantees suitable initialized storage. Index is zero-based. */
+int tyg_sig_read_only(tyg_sig *sig, int index);
 
 /* -------------------------------------------------------------------------
  * Procedures
