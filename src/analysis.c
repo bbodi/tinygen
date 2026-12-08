@@ -1083,19 +1083,25 @@ TG_INTERNAL void tg_reuse_loads(tgProc *p, tgVregCounts *counts) {
 			}
 			if (in->op == tgOp_Store && in->mem.kind == tgMem_Reg && !(in->flags & tgInstrFlag_Volatile) && in->type != tgType_V128 &&
 			    defs.data[same.data[in->mem.base]] <= 1) {
-				// A pointer cannot write an unexposed or explicitly protected local. The same
-				// pointer at another offset reaches other bytes, so what was read there stays, and a
-				// later load of what this stores becomes a copy of the stored value.
+				// A direct address can write its borrowed local, at any offset. For reads
+				// through the same pointer, only overlapping bytes need to be forgotten.
 				tgMem m = in->mem;
 				m.base = same.data[m.base];
 				i32 size = tg_type_size(in->type);
 				isize n = 0;
 				for (isize k = 0; k < seen.count; k++) {
 					tgSeenLoad const *e = &seen.data[k];
-					bool apart = e->mem.kind == tgMem_Reg && e->mem.base == m.base &&
-					             (e->mem.offset + tg_type_size(e->type) <= m.offset || m.offset + size <= e->mem.offset);
-					if ((e->mem.kind == tgMem_Local && (!escaped.data[e->mem.base] || p->locals.data[e->mem.base].aliasing)) || apart)
-						seen.data[n++] = *e;
+					bool apart;
+					if (e->mem.kind == tgMem_Local) {
+						u32 l = e->mem.base;
+						u8 aliasing = p->locals.data[l].aliasing;
+						apart = !escaped.data[l] || aliasing == TYG_LOCAL_IMMUTABLE ||
+						        (aliasing == TYG_LOCAL_CALL_BORROWED && counts->lea_local.data[m.base] != (i32)l + 1);
+					} else {
+						apart = e->mem.kind == tgMem_Reg && e->mem.base == m.base &&
+						        (e->mem.offset + tg_type_size(e->type) <= m.offset || m.offset + size <= e->mem.offset);
+					}
+					if (apart) seen.data[n++] = *e;
 				}
 				seen.count = n;
 				if (!local_only && defs.data[in->a] == 1 && p->vregs.data[in->a] == in->type && seen.count < 64) {

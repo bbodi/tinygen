@@ -1175,6 +1175,16 @@ static void build_typed(void) {
 	tyg_ret(p, add(p, add(p, first, second), add(p, initial, final)));
 	check(tyg_proc_end(p));
 
+	p = begin("tg_t_borrowed_store", TYG_SYM_GLOBAL, sig(i64, i64, NULL, NULL, 0));
+	tyg_local pair = tyg_local_new(p, 16, 8);
+	tyg_local_set_aliasing(p, pair, TYG_LOCAL_CALL_BORROWED);
+	tyg_addr word = tyg_at_local(pair, 8);
+	tyg_zero(p, tyg_at_local(pair, 0), 16);
+	tyg_val old_word = tyg_load(p, TYG_I64, word);
+	tyg_store(p, tyg_at_val(tyg_addr_of(p, word), 0), tyg_param(p, 0));
+	tyg_ret(p, tyg_bin(p, TYG_XOR, old_word, tyg_load(p, TYG_I64, word)));
+	check(tyg_proc_end(p));
+
 	tyg_sig *reader = sig(i64, ptr, NULL, NULL, TYG_SIG_PURE);
 	check(tyg_sig_read_only(reader, 0, 1));
 	p = begin("tg_t_misfit", TYG_SYM_GLOBAL, reader);
