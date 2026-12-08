@@ -1145,6 +1145,12 @@ static void build_typed(void) {
 	tyg_ret(p, tyg_bin(p, TYG_ADD, ui, tyg_bin(p, TYG_MUL, uf32, k64(p, 2))));
 	check(tyg_proc_end(p));
 
+	p = begin("tg_t_before_store", TYG_SYM_GLOBAL, sig(i64, ptr, ptr, NULL, 0));
+	tyg_val before = tyg_load(p, TYG_I64, tyg_at_type(tyg_at_val(tyg_param(p, 0), 0), i64));
+	tyg_store(p, tyg_at_type(tyg_at_val(tyg_param(p, 1), 0), i64), k64(p, 42));
+	tyg_ret(p, before);
+	check(tyg_proc_end(p));
+
 	tyg_sig *reader = sig(i64, ptr, NULL, NULL, TYG_SIG_PURE);
 	check(tyg_sig_read_only(reader, 0));
 	p = begin("tg_t_misfit", TYG_SYM_GLOBAL, reader);

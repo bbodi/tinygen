@@ -68,6 +68,7 @@ int64_t tg_rec_sum(struct R, int32_t);
 struct Node { int32_t a; float f; unsigned char *ptr; int64_t b; };
 int64_t tg_t_node(struct Node *, int32_t); void tg_t_copy(struct Node *, const struct Node *); int64_t tg_t_union(int64_t *, int64_t);
 int64_t tg_t_misfit(struct Node *); extern struct Node tg_t_glob; int64_t tg_t_global(int32_t);
+int64_t tg_t_before_store(int64_t *, int64_t *);
 struct Outer { int32_t k; struct Node n; struct Node arr[2]; };
 int64_t tg_t_path(struct Outer *, int64_t);
 
@@ -315,6 +316,9 @@ static void check_pointers(void) {
 	EQ(tg_t_union(&u, 0x400000003F800000LL), 0x3F800000LL + 2);
 	EQ(u, 0x400000003F800000LL);
 	EQ(tg_t_misfit(&n), 40 + 0x40A00000LL);
+	int64_t slot = 23;
+	EQ(tg_t_before_store(&slot, &slot), 23);
+	EQ(slot, 42);
 	EQ(tg_t_glob.a, 1);
 	EQ(tg_t_global(2), 3 + 5);
 	EQ(tg_t_glob.a, 3);

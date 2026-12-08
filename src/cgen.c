@@ -2561,6 +2561,8 @@ TG_INTERNAL bool tg_c_has_call(char const *s, isize n) {
 TG_INTERNAL bool tg_c_pure(char const *s, isize n) {
 	static char const *const ok[] = { "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t",
 		"int64_t", "uintptr_t", "intptr_t", "char", "double", "float", "UINT64_C", "INT64_C", NULL };
+	// A scalar lvalue from tg_c_lvalue, (*(T *)(vN)), can contain only whitelisted names.
+	if (strstr(s, "(*(") != NULL) return false;
 	for (isize i = 0; i < n; i++) {
 		if (!tg_c_idch(s[i]) || (i > 0 && tg_c_idch(s[i - 1]))) continue;
 		isize j = i;
