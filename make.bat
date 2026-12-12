@@ -6,7 +6,11 @@ rem
 rem   make.bat              build\tinygen.obj and build\tinygen.lib
 rem   make.bat test         test\run.bat
 rem   make.bat bench        build and run the benchmark on the windows target
+rem   make.bat examples     build and run examples\hello.c and examples\add.c
 rem   make.bat clean        remove what make.bat and test\run.bat put in build
+rem
+rem /std:c11 is the lowest mode that gives MSVC the C99 the source uses: cl has no /std:c99,
+rem and without /std it compiles a C89 dialect. It needs Visual Studio 2019 16.8 or later.
 rem
 rem A second argument picks the compiler: make.bat test clang-cl. CFLAGS and BENCH_ARGS
 rem from the environment replace the defaults below.
@@ -24,15 +28,16 @@ if /i "%TARGET%"=="all"   goto lib
 if /i "%TARGET%"=="lib"   goto lib
 if /i "%TARGET%"=="test"  goto test
 if /i "%TARGET%"=="bench" goto bench
+if /i "%TARGET%"=="examples" goto examples
 if /i "%TARGET%"=="clean" goto clean
-echo usage: make.bat [all^|lib^|test^|bench^|clean] [cl^|clang-cl]
+echo usage: make.bat [all^|lib^|test^|bench^|examples^|clean] [cl^|clang-cl]
 exit /b 2
 
 :lib
 call :tools || exit /b 2
-if not exist %B% mkdir %B%
-%CC% /nologo /std:c11 %CFLAGS% /Iinclude /c src\tinygen.c /Fo%B%\tinygen.obj || exit /b 1
-lib /nologo /out:%B%\tinygen.lib %B%\tinygen.obj || exit /b 1
+if not exist "%B%" mkdir "%B%"
+%CC% /nologo /std:c11 %CFLAGS% /Iinclude /c src\tinygen.c "/Fo%B%\tinygen.obj" || exit /b 1
+lib /nologo "/out:%B%\tinygen.lib" "%B%\tinygen.obj" || exit /b 1
 exit /b 0
 
 :test
@@ -41,14 +46,29 @@ exit /b %errorlevel%
 
 :bench
 call :tools || exit /b 2
-if not exist %B%\obj mkdir %B%\obj
-%CC% /nologo /std:c11 %CFLAGS% /Iinclude test\bench.c src\tinygen.c /Fo%B%\obj\ /Fe:%B%\bench.exe || exit /b 1
-%B%\bench.exe %B%\bench.obj windows %BENCH_ARGS%
+if not exist "%B%\obj" mkdir "%B%\obj"
+%CC% /nologo /std:c11 %CFLAGS% /Iinclude test\bench.c src\tinygen.c "/Fo%B%\obj\\" "/Fe:%B%\bench.exe" || exit /b 1
+"%B%\bench.exe" "%B%\bench.obj" windows %BENCH_ARGS%
+exit /b %errorlevel%
+
+:examples
+call :lib || exit /b 1
+if not exist "%B%\examples" mkdir "%B%\examples"
+%CC% /nologo /std:c11 %CFLAGS% /Iinclude examples\hello.c "%B%\tinygen.lib" "/Fo%B%\examples\\" "/Fe:%B%\examples\hello_gen.exe" || exit /b 1
+pushd "%B%\examples"
+hello_gen.exe && move /y hello.o hello.obj >nul && %CC% /nologo hello.obj /Fe:hello.exe && hello.exe
+set rc=%errorlevel%
+popd
+if not "%rc%"=="0" exit /b 1
+%CC% /nologo /std:c11 %CFLAGS% /Iinclude examples\add.c "%B%\tinygen.lib" "/Fo%B%\examples\\" "/Fe:%B%\examples\add_gen.exe" || exit /b 1
+"%B%\examples\add_gen.exe" "%B%\examples\add.obj" || exit /b 1
+%CC% /nologo examples\add_main.c "%B%\examples\add.obj" "/Fo%B%\examples\\" "/Fe:%B%\examples\add.exe" || exit /b 1
+"%B%\examples\add.exe"
 exit /b %errorlevel%
 
 :clean
-for %%f in (tinygen.obj tinygen.lib bench.exe bench.obj) do if exist %B%\%%f del /q %B%\%%f
-for %%d in (obj msvc clang-cl) do if exist %B%\%%d rmdir /s /q %B%\%%d
+for %%f in (tinygen.obj tinygen.lib bench.exe bench.obj) do if exist "%B%\%%f" del /q "%B%\%%f"
+for %%d in (obj msvc clang-cl examples) do if exist "%B%\%%d" rmdir /s /q "%B%\%%d"
 exit /b 0
 
 rem puts the compiler on the path, through vcvars64.bat if cl is missing

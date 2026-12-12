@@ -140,6 +140,28 @@ TG_INTERNAL isize tg_named_section_get(tgModule *m, const char *section, unsigne
 	return found;
 }
 
+// The largest section, symbol size or offset the public calls accept: 2 GiB - 1. COFF section
+// sizes, symbol values and relocation offsets are 32 bits, Mach-O file offsets are too, and a
+// signed 32-bit bound keeps every sum of two of them clear of overflow in the writers.
+#define TG_MAX_SECTION_SIZE ((i64)0x7fffffff)
+
+// The size of a section so far: the zeros of a nobits section, else its bytes.
+TG_INTERNAL i64 tg_section_size(tgModule *m, tgSection sec) {
+	return tg_section_is_nobits(m, sec) ? *tg_section_nobits_ref(m, sec) : (i64)tg_section_bytes(m, sec)->count;
+}
+
+// Whether `size` bytes aligned to `align` still fit in the section under TG_MAX_SECTION_SIZE.
+// Sets the error and returns false if not. `size` and `align` are checked here first, so the
+// sums below cannot overflow.
+TG_INTERNAL bool tg_section_fits(tgModule *m, tgSection sec, i64 size, i64 align, char const *what) {
+	if (size < 0 || size > TG_MAX_SECTION_SIZE || align > TG_MAX_SECTION_SIZE ||
+	    tg_align_up(tg_section_size(m, sec), align) > TG_MAX_SECTION_SIZE - size) {
+		tg_set_error(m, "%s: size %lld does not fit in a section (the limit is %lld bytes)", what, (long long)size, (long long)TG_MAX_SECTION_SIZE);
+		return false;
+	}
+	return true;
+}
+
 // Reserves zeroed space in a section, aligned, and raises the section's alignment.
 // .bss and .tbss hold no bytes, only their size grows. Returns the offset.
 TG_INTERNAL i64 tg_section_reserve(tgModule *m, tgSection sec, i64 size, i64 align) {

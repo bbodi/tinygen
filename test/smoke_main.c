@@ -50,14 +50,29 @@ extern Point tg_origin;
 #ifndef _WIN32
 extern int tg_prot_var;
 int tg_prot_get(void);
-int tg_sec_fn(int x);
 #endif
+int tg_sec_fn(int x);
 #ifdef __linux__
 // the linker's bounds of the section tg_code
 extern char __start_tg_code[], __stop_tg_code[];
-extern _Thread_local int tg_tls_c;
-int tg_tls_alias_bump(void);
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+// MinGW's gcc would reach it through emulated TLS, which smoke's object does not have
+extern _Thread_local int tg_tls_c;
+#endif
+int tg_tls_alias_bump(void);
+extern int tg_named_rw;
+extern const int *tg_named_rw_ptr;
+extern const int tg_named_ro, tg_alias_ro;
+extern char tg_named_zero[32];
+int tg_add_alias(int a, int b);
+// tg_common_a and tg_common_big are only common in smoke's object; tg_common_b is defined here
+extern long long tg_common_a;
+extern char tg_common_big[16];
+int tg_common_b = 77;
+int tg_common_read(void);
+// smoke's object references tg_weak_missing weakly, and nothing defines it
+extern int *tg_weak_missing_ptr;
 
 long long tg_ext_value = 1234;
 long long tg_ext_plain = 4321;
@@ -223,12 +238,33 @@ int main(void) {
 	CHECK(tg_origin.x == 10 && tg_origin.y == 20);
 #ifndef _WIN32
 	CHECK(tg_prot_var == 41 && tg_prot_get() == 42);
-	CHECK(tg_sec_fn(5) == 11 && tg_sec_fn(-3) == -1);
 #endif
+	CHECK(tg_sec_fn(5) == 11 && tg_sec_fn(-3) == -1);
 #ifdef __linux__
 	CHECK((char *)tg_sec_fn >= __start_tg_code && (char *)tg_sec_fn < __stop_tg_code);
-	CHECK(tg_tls_alias_bump() == 6 && tg_tls_alias_bump() == 7 && tg_tls_c == 7);
 #endif
+	CHECK(tg_tls_alias_bump() == 6 && tg_tls_alias_bump() == 7);
+#if defined(__linux__) || defined(__APPLE__)
+	CHECK(tg_tls_c == 7);
+#endif
+	CHECK(tg_named_rw == 21 && tg_named_rw_ptr == &tg_named_ro && *tg_named_rw_ptr == 22);
+	{
+		// compilers take two declared objects to differ, and fold &a == &b to false
+		const int *volatile ro = &tg_named_ro;
+		CHECK(ro == &tg_alias_ro && tg_alias_ro == 22);
+	}
+	CHECK(((unsigned long long)(size_t)tg_named_zero & 15) == 0 && tg_named_zero[0] == 0 && tg_named_zero[31] == 0);
+	tg_named_zero[31] = 1;
+	CHECK(tg_add_alias(2, 3) == 5);
+	CHECK(tg_common_a == 0 && tg_common_read() == 77);
+	tg_common_a = 5;
+	CHECK(tg_common_read() == 82);
+#ifndef _MSC_VER
+	// link.exe skips -aligncomm: a common gets the alignment of its size, up to 32
+	CHECK(((unsigned long long)(size_t)tg_common_big & 63) == 0);
+#endif
+	CHECK(tg_common_big[15] == 0);
+	CHECK(tg_weak_missing_ptr == NULL);
 	struct Node n = {0};
 	n.color = GREEN;
 	n.flags.c = 100;

@@ -1,8 +1,9 @@
 # Provenance
 
-tinygen started as the debug backend of a compiler, written in C++. This page
-records where each part came from and what changed in the port. The comments in
-the source describe the current code only.
+tinygen is a port of the author's own compiler backend, written in C++. It
+contains no third-party code. This page records where each part came from and
+what changed in the port. The comments in the source describe the current code
+only.
 
 ## Files
 
@@ -23,8 +24,8 @@ the source describe the current code only.
 
 ## What changed
 
-- **Types.** The original ABI code classified LLVM-lowered types
-  (`lbAbiAmd64SysV`, `lbAbiArm64`). tinygen classifies `tyg_type` directly,
+- **Types.** The original ABI code classified the lowered types of its front
+  end. tinygen classifies `tyg_type` directly,
   following clang's `X86_64ABIInfo`, `AArch64ABIInfo` and `WinX86_64ABIInfo`
   for C. The debug info writers take `tyg_dtype` and write C types the way
   clang and MSVC do. The register assignment machinery is the original's.

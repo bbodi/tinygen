@@ -291,21 +291,32 @@ TG_INTERNAL void a64_lower_layout(a64Lower *L) {
 	tg_alloc_slots(p, &R, &cur);
 	L->slot = R.slot;
 
+	// the locals add up in 64 bits, so that a frame past TG_MAX_FRAME fails and does not wrap
+	i64 low = cur;
 	for (isize i = 0; i < p->locals.count; i++) {
 		tgLocal *l = &p->locals.data[i];
+		if (l->size > TG_MAX_FRAME || l->over_align > TG_MAX_FRAME || low > TG_MAX_FRAME) {
+			low = TG_MAX_FRAME + 1; // too large, the check below fails it
+			break;
+		}
 		if (l->over_align > 16) {
 			// the frame is only 16 byte aligned, the prologue picks an aligned spot in the raw area
-			cur = (i32)tg_round_up(cur + l->size + l->over_align - 16, 16);
-			l->raw_offset = -cur;
-			cur = (i32)tg_round_up(cur + 8, 8);
-			l->frame_offset = -cur;
+			low = tg_round_up(low + l->size + l->over_align - 16, 16);
+			l->raw_offset = (i32)-low;
+			low = tg_round_up(low + 8, 8);
+			l->frame_offset = (i32)-low;
 			continue;
 		}
-		cur = (i32)tg_round_up(cur + l->size, l->align);
-		l->frame_offset = -cur;
+		low = tg_round_up(low + l->size, l->align);
+		l->frame_offset = (i32)-low;
 	}
 
-	L->frame_size = (i32)tg_round_up(cur, 16) + (i32)tg_round_up(L->max_call_stack, 16);
+	i64 frame = tg_round_up(low, 16) + tg_round_up(L->max_call_stack, 16);
+	if (frame > TG_MAX_FRAME) {
+		tg_fail(p, "stack frame too large");
+		frame = 0;
+	}
+	L->frame_size = (i32)frame;
 }
 
 ////////////////////////////////////////////////////////////////
@@ -2081,6 +2092,7 @@ TG_INTERNAL void a64_lower_proc(tgProc *p, tgLowerOut *out) {
 	tg_array_make_cap(tg_proc_arena(p), &L.fixups, 0, 64);
 
 	a64_lower_layout(&L);
+	if (p->fail_reason != NULL) return;
 	if (!a64_lower_emit(&L, out, false)) {
 		// a conditional branch is out of range: start over with ones that reach anywhere
 		out->text.count = 0;

@@ -71,7 +71,7 @@ static void build_data(void) {
 	data("cd_tls_own", 0, TYG_SECTION_TBSS, NULL, 16, 8);
 	data("cd_tls_own_init", 0, TYG_SECTION_TDATA, &local, sizeof(local), 4);
 	data("cd_weak", TYG_SYM_GLOBAL | TYG_SYM_WEAK, TYG_SECTION_DATA, &weak, sizeof(weak), 8);
-	tyg_sym pt = data("cd_ptrs", TYG_SYM_GLOBAL, TYG_SECTION_RODATA, ptrs, sizeof(ptrs), 8);
+	tyg_sym pt = data("cd_ptrs", TYG_SYM_GLOBAL, TYG_SECTION_RODATA, ptrs, sizeof(ptrs), 16); // 16: the x86-64 ABI aligns an array of 16 bytes or more to 16, which UBSan checks in the main
 	check(tyg_data_reloc(m, pt, 0, 8, data("cd_local", 0, TYG_SECTION_DATA, &local, sizeof(local), 4), 0));
 	check(tyg_data_reloc(m, pt, 8, 8, data("cd.odd$name", TYG_SYM_GLOBAL, TYG_SECTION_DATA, odd, sizeof(odd), 1), 1));
 	check(tyg_data_reloc(m, pt, 16, 8, tyg_symbol(m, "tg.dot$name", TYG_SYM_FUNC | TYG_SYM_GLOBAL), 0));
@@ -1434,7 +1434,7 @@ static void check_api_errors(tyg_target t) {
 		tyg_sym cm = tyg_symbol(e, "dat_common", TYG_SYM_GLOBAL);
 		if (tyg_common(e, cm, 8, 8) != 0) { fprintf(stderr, "cgen.c: common failed\n"); exit(1); }
 		if (tyg_data(e, cm, TYG_SECTION_BSS, NULL, 8, 8) == 0) { fprintf(stderr, "cgen.c: double-def common via tyg_data should fail\n"); exit(1); }
-		if (tyg_type_array(e, tyg_type_base(e, "i64", TYG_DT_SIGNED, 8), INT64_MAX) != NULL) {
+		if (tyg_type_array(e, tyg_type_base(e, "i64", 8, TYG_DT_SIGNED), INT64_MAX) != NULL) {
 			fprintf(stderr, "cgen.c: tyg_type_array overflow should fail\n");
 			exit(1);
 		}

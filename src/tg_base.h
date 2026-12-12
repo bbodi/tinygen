@@ -1,4 +1,4 @@
-// Primitives the rest of tinygen is written in: sized integers, strings, the per-thread
+// Primitives the rest of tinygen is written in: sized integers, strings, the
 // arena, growable arrays, byte buffers and hash maps.
 //
 // tinygen is a unity build: tinygen.c includes every other .c file, so everything
@@ -55,9 +55,17 @@ typedef double    f64;
 	#endif
 #endif
 
+// Out of memory and broken internal limits abort: every malloc, calloc and realloc is checked
+// with TG_ASSERT, which ends here. An embedder that wants another policy (longjmp out, log and
+// exit) defines TG_ABORT before including tinygen.c. It must not return.
+#ifndef TG_ABORT
+#define TG_ABORT() abort()
+#endif
+
 TG_NORETURN TG_INTERNAL void tg_assert_fail(char const *file, int line, char const *cond, char const *msg) {
 	fprintf(stderr, "tinygen: %s:%d: assertion failed: %s%s%s\n", file, line, cond, msg ? ": " : "", msg ? msg : "");
-	abort();
+	TG_ABORT();
+	abort(); // a TG_ABORT that returns is a bug; this keeps the function noreturn
 }
 
 #define TG_ASSERT(c) do { if (!(c)) tg_assert_fail(__FILE__, __LINE__, #c, NULL); } while (0)
@@ -161,6 +169,8 @@ typedef struct tgArenaMark {
 
 TG_INTERNAL void *tg_arena_alloc_raw(tgArena *a, isize size, isize align) {
 	if (align < 1) align = 1;
+	// the chunk size below is size + align (and the in-chunk offsets add to size): keep them from overflowing
+	if (size < 0 || size > (isize)(((usize)-1 >> 2)) || align > (isize)(((usize)-1 >> 2))) TG_PANIC("allocation too large");
 	for (;;) {
 		if (a->curr < a->chunk_count) {
 			tgArenaChunk *c = &a->chunks[a->curr];
@@ -178,12 +188,12 @@ TG_INTERNAL void *tg_arena_alloc_raw(tgArena *a, isize size, isize align) {
 		if (a->chunk_count == a->chunk_cap) {
 			a->chunk_cap = a->chunk_cap ? 2*a->chunk_cap : 16;
 			a->chunks = (tgArenaChunk *)realloc(a->chunks, (usize)a->chunk_cap * sizeof(tgArenaChunk));
-			TG_ASSERT(a->chunks != NULL);
+			TG_ASSERT_MSG(a->chunks != NULL, "out of memory");
 		}
 		tgArenaChunk c;
 		c.size = tg_max(size + align, a->chunk_size ? a->chunk_size : (isize)(4 << 20));
 		c.base = (u8 *)malloc((usize)c.size);
-		TG_ASSERT(c.base != NULL);
+		TG_ASSERT_MSG(c.base != NULL, "out of memory");
 		a->chunks[a->chunk_count++] = c;
 	}
 }
@@ -202,7 +212,7 @@ TG_INTERNAL void *tg_arena_resize(tgArena *a, void *old_memory, isize old_size, 
 		uintptr_t om = (uintptr_t)old_memory, base = (uintptr_t)c->base;
 		if (om >= base && om <= base + (uintptr_t)c->size) {
 			isize start = (isize)(om - base);
-			if (start + old_size == a->used && start + size <= c->size) {
+			if (start + old_size == a->used && size >= 0 && size <= c->size - start) {
 				a->used = start + size;
 				return old_memory;
 			}
@@ -245,15 +255,23 @@ TG_INTERNAL tgString tg_str_dup_arena(tgArena *a, tgString s) {
 
 #define TG_ARRAY(Name, T) typedef struct Name { T *data; isize count; isize cap; tgArena *arena; } Name
 
+// The largest item count of an array of this item size, so that cap * elem_size fits an isize.
+TG_INTERNAL isize tg__array_max_cap(isize elem_size) {
+	return (isize)(((usize)-1 >> 1) / (usize)elem_size);
+}
+
 TG_INTERNAL void tg__array_grow(void **data, isize *cap, tgArena *arena, isize need, isize elem_size, isize elem_align) {
 	if (need <= *cap) return;
-	isize new_cap = *cap ? *cap * 2 : 8;
-	while (new_cap < need) new_cap *= 2;
+	isize max_cap = tg__array_max_cap(elem_size);
+	if (need > max_cap) TG_PANIC("array too large");
+	// double until it fits; never past max_cap, so the doubling cannot overflow
+	isize new_cap = *cap ? *cap : 8;
+	while (new_cap < need) new_cap = new_cap > max_cap / 2 ? max_cap : new_cap * 2;
 	if (arena) {
 		*data = tg_arena_resize(arena, *data, *cap * elem_size, new_cap * elem_size, elem_align);
 	} else {
 		void *p = realloc(*data, (usize)(new_cap * elem_size));
-		TG_ASSERT(p != NULL);
+		TG_ASSERT_MSG(p != NULL, "out of memory");
 		*data = p;
 	}
 	*cap = new_cap;
@@ -469,7 +487,7 @@ TG_INTERNAL void tg__map_grow(tgMap *m) {
 	isize old_cap = m->cap;
 	m->cap = old_cap ? old_cap * 2 : 16;
 	m->slots = (tgMapSlot *)calloc((usize)m->cap, sizeof(tgMapSlot));
-	TG_ASSERT(m->slots != NULL);
+	TG_ASSERT_MSG(m->slots != NULL, "out of memory");
 	m->count = 0;
 	for (isize i = 0; i < old_cap; i++) {
 		if (old[i].used) tg_map_set(m, old[i].key, old[i].value);
@@ -564,7 +582,7 @@ TG_INTERNAL void tg__strmap_set(tgStrMap *m, tgString key, u64 h, i64 value, boo
 		free(m->slots);
 		m->cap = m->cap ? m->cap * 2 : 16;
 		m->slots = (tgStrMapSlot *)calloc((usize)m->cap, sizeof(tgStrMapSlot));
-		TG_ASSERT(m->slots != NULL);
+		TG_ASSERT_MSG(m->slots != NULL, "out of memory");
 		for (isize i = 0; i < m->count; i++) tg__strmap_place(m, m->entries[i].hash, (u32)(i + 1));
 	}
 	u32 tag = (u32)(h >> 32);
@@ -583,7 +601,7 @@ TG_INTERNAL void tg__strmap_set(tgStrMap *m, tgString key, u64 h, i64 value, boo
 	if (m->count == m->entry_cap) {
 		m->entry_cap = m->entry_cap ? m->entry_cap * 2 : 16;
 		m->entries = (tgStrMapEntry *)realloc(m->entries, (usize)m->entry_cap * sizeof(tgStrMapEntry));
-		TG_ASSERT(m->entries != NULL);
+		TG_ASSERT_MSG(m->entries != NULL, "out of memory");
 	}
 	tgString stored = key;
 	if (copy_key) {

@@ -7,13 +7,17 @@
 // a64_abi.c
 ////////////////////////////////////////////////////////////////
 
+// The error of a long double on arm64 Linux, the one target without it: its IEEE binary128
+// is soft float there, which tinygen does not generate (C output has it).
+#define TG_LD_UNSUPPORTED "long double is not supported on arm64 Linux, where it is IEEE binary128 (C output supports it)"
+
 // long double fails here on the targets that do not support it, before their ABI code sees it.
 TG_INTERNAL bool tg_abi_check_ld(tyg_sig const *sig, tyg_type const *const *extra, i32 extra_count, char const **reason) {
 	i32 i;
 	bool bad = tg_t_unsupported_ld(sig->m, sig->ret);
 	for (i = 0; i < sig->count && !bad; i++) bad = tg_t_unsupported_ld(sig->m, sig->params[i]);
 	for (i = 0; i < extra_count && !bad; i++) bad = tg_t_unsupported_ld(sig->m, extra[i]);
-	if (bad) *reason = "long double is not supported on this target yet";
+	if (bad) *reason = TG_LD_UNSUPPORTED;
 	return !bad;
 }
 

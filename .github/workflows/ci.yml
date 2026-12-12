@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: linux (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make CC=${{ matrix.cc }}
+      - name: Test
+        run: make test CC=${{ matrix.cc }}
+      - name: Examples
+        run: make examples CC=${{ matrix.cc }}
+
+  sanitizers:
+    name: linux (gcc, ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # CC carries the flags: test/run.sh reads CC, not CFLAGS
+      - name: Test
+        run: make test CC="gcc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+      - name: Examples
+        run: make examples CC="gcc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make CC=clang
+      - name: Test
+        run: make test CC=clang
+      - name: Examples
+        run: make examples CC=clang
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        shell: cmd
+        run: make.bat
+      - name: Test
+        shell: cmd
+        run: make.bat test
+      - name: Examples
+        shell: cmd
+        run: make.bat examples

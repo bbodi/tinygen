@@ -441,7 +441,7 @@ tyg_val tyg_va_arg(tyg_proc *p, tyg_val ap, const tyg_type *t) {
 		return in.dst;
 	}
 	if (tg_t_unsupported_ld(p->m, t)) {
-		tg_fail(p, "long double is not supported on this target yet");
+		tg_fail(p, TG_LD_UNSUPPORTED);
 		u32 dv = tg_dummy(p, tgType_I64); tg_mark_ptr(p, dv); return dv;
 	}
 	if (tg_is_arm64(p->m)) { u32 r = tg_a64_va_arg(p, ap, t); tg_mark_ptr(p, r); return r; }

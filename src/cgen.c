@@ -30,6 +30,25 @@ TG_INTERNAL void tg_c_puts(tgBytes *b, char const *s) {
 	tg_array_add_elems(b, (u8 const *)s, (isize)strlen(s));
 }
 
+// The library aborts when memory runs out (see tg_base.h); these do the same for the C emitter's buffers.
+TG_INTERNAL void *tg_c_malloc(usize n) {
+	void *p = malloc(n ? n : 1);
+	if (p == NULL) TG_PANIC("out of memory");
+	return p;
+}
+
+TG_INTERNAL void *tg_c_calloc(usize n, usize size) {
+	void *p = calloc(n ? n : 1, size ? size : 1);
+	if (p == NULL) TG_PANIC("out of memory");
+	return p;
+}
+
+TG_INTERNAL void *tg_c_realloc(void *old, usize n) {
+	void *p = realloc(old, n ? n : 1);
+	if (p == NULL) TG_PANIC("out of memory");
+	return p;
+}
+
 static char const tg_c_prelude_1[] =
 	"#if defined(TYG_TARGET_X64) && !(defined(__x86_64__) || defined(_M_X64))\n"
 	"#error \"this file is for x86-64\"\n"
@@ -66,9 +85,14 @@ static char const tg_c_prelude_1[] =
 	"#elif defined(_MSC_VER)\n"
 	"#define TYG_RESTRICT __restrict\n"
 	"#else\n#define TYG_RESTRICT\n#endif\n"
+	// clang 21 warns about a char array filled to the last byte by a literal unless it is nonstring
+	"#define TYG_NONSTRING\n"
 	"#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)\n"
-	"#define TYG_NONSTRING __attribute__((nonstring))\n"
-	"#else\n#define TYG_NONSTRING\n#endif\n"
+	"#undef TYG_NONSTRING\n#define TYG_NONSTRING __attribute__((nonstring))\n"
+	"#elif defined(__clang__) && defined(__has_attribute)\n"
+	"#if __has_attribute(nonstring)\n"
+	"#undef TYG_NONSTRING\n#define TYG_NONSTRING __attribute__((nonstring))\n"
+	"#endif\n#endif\n"
 	"#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4\n"
 	"#define TYG_PTR_PAD(k) unsigned char tyg_pad##k[4];\n"
 	"#define TYG_PTR_PAD_INIT ,{0}\n"
@@ -100,7 +124,10 @@ static char const tg_c_prelude_1[] =
 	"#define TYG_DEBUG_TRAP() __asm__ volatile(\"brk #0xf000\")\n"
 	"#else\n"
 	"#define TYG_DEBUG_TRAP() __builtin_trap()\n"
-	"#endif\n"
+	"#endif\n";
+
+// a second literal: one literal over 4095 characters is not portable C
+static char const tg_c_prelude_1b[] =
 	"#if defined(_WIN32)\n"
 	"#define TYG_HIDDEN\n"
 	"#define TYG_PROTECTED\n"
@@ -679,7 +706,7 @@ TG_INTERNAL void tg_c_member(tgModule *m, tgBytes *b, tyg_type const *t, char co
 
 // The fields of a laid out record, in offset order.
 TG_INTERNAL i32 *tg_c_fields_by_offset(tyg_type const *t) {
-	i32 *order = (i32 *)malloc(sizeof(i32) * (usize)(t->field_count + 1));
+	i32 *order = (i32 *)tg_c_malloc(sizeof(i32) * (usize)(t->field_count + 1));
 	TG_ASSERT(order != NULL);
 	for (i32 i = 0; i < t->field_count; i++) {
 		i32 j = i;
@@ -707,8 +734,8 @@ TG_INTERNAL i32 tg_c_record(tgModule *m, tyg_type const *t) {
 		tg_c_puts(&b, "};\n");
 	} else {
 		i32 *order = tg_c_fields_by_offset(t);
-		i32 *lane = (i32 *)malloc(sizeof(i32) * (usize)(t->field_count + 1));
-		i64 *lane_end = (i64 *)malloc(sizeof(i64) * (usize)(t->field_count + 1));
+		i32 *lane = (i32 *)tg_c_malloc(sizeof(i32) * (usize)(t->field_count + 1));
+		i64 *lane_end = (i64 *)tg_c_malloc(sizeof(i64) * (usize)(t->field_count + 1));
 		TG_ASSERT(lane != NULL && lane_end != NULL);
 		bool natural = true;
 		i64 end = 0, max_align = 1;
@@ -2640,14 +2667,14 @@ TG_INTERNAL void tg_c_subst(tgCLine *l, u32 v, char const *by, isize blen, char 
 	isize k = tg_c_find_v(l->s, l->n, v, at, 64);
 	if (k == 0) return;
 	if (k > 64) {
-		at = (isize *)malloc((usize)k * sizeof(isize));
+		at = (isize *)tg_c_malloc((usize)k * sizeof(isize));
 		TG_ASSERT(at != NULL);
 		tg_c_find_v(l->s, l->n, v, at, k);
 	}
 	char name[16];
 	isize len = snprintf(name, sizeof(name), "v%u", v);
 	isize n = l->n + k * (blen - len);
-	char *s = (char *)malloc((usize)n + 1), *o = s;
+	char *s = (char *)tg_c_malloc((usize)n + 1), *o = s;
 	TG_ASSERT(s != NULL);
 	isize prev = 0, cl = cast ? (isize)strlen(cast) : 0;
 	for (isize i = 0; i < k; i++) {
@@ -2756,7 +2783,7 @@ TG_INTERNAL void tg_c_scan_taken_locals(tgProc *p, tgCLine const *ls, isize firs
 // the lines on to the end of the block read vN as name, up to and with the next assignment to
 // it: the C reads the variable as the source does (v = v ^ (v << 13)), not the value it holds.
 TG_INTERNAL void tg_c_forward_vars(tgProc *p, tgCLine *ls, isize first, isize nl) {
-	u8 *taken = (u8 *)calloc((usize)(p->locals.count + 1), 1);
+	u8 *taken = (u8 *)tg_c_calloc((usize)(p->locals.count + 1), 1);
 	TG_ASSERT(taken != NULL);
 	tg_c_scan_taken_locals(p, ls, first, nl, taken);
 	for (isize la = first; la < nl; la++) {
@@ -2818,7 +2845,7 @@ typedef struct tgCOcc { isize line, next; } tgCOcc;
 typedef struct tgCOccs { tgCOcc *e; isize n, cap; isize *head; } tgCOccs;
 TG_INTERNAL void tg_c_occ_add(tgCOccs *o, u32 v, isize line) {
 	if (o->head[v] >= 0 && o->e[o->head[v]].line == line) return;
-	if (o->n == o->cap) { o->cap = o->cap ? o->cap * 2 : 256; o->e = (tgCOcc *)realloc(o->e, (usize)o->cap * sizeof(tgCOcc)); }
+	if (o->n == o->cap) { o->cap = o->cap ? o->cap * 2 : 256; o->e = (tgCOcc *)tg_c_realloc(o->e, (usize)o->cap * sizeof(tgCOcc)); }
 	o->e[o->n].line = line; o->e[o->n].next = o->head[v]; o->head[v] = o->n++;
 }
 // Records line for every token vN in s.
@@ -2861,8 +2888,8 @@ TG_INTERNAL void tg_c_scan_unnamed_locals(tgProc *p, tgCLine const *ls, isize fi
 TG_INTERNAL void tg_c_fold_locals(tgProc *p, tgCLine *ls, isize first, isize nl, bool *changed) {
 	isize nloc = p->locals.count;
 	if (nloc == 0) return;
-	isize *luses = (isize *)malloc(sizeof(isize) * (usize)(nloc + 1));
-	u8 *lamp = (u8 *)malloc((usize)(nloc + 1));
+	isize *luses = (isize *)tg_c_malloc(sizeof(isize) * (usize)(nloc + 1));
+	u8 *lamp = (u8 *)tg_c_malloc((usize)(nloc + 1));
 	TG_ASSERT(luses != NULL && lamp != NULL);
 	tg_c_scan_unnamed_locals(p, ls, first, nl, luses, lamp);
 	for (isize li = first; li < nl; li++) {
@@ -2913,7 +2940,7 @@ TG_INTERNAL void tg_c_fold_locals(tgProc *p, tgCLine *ls, isize first, isize nl,
 			if (!memcmp(u->s + k, name, (usize)nlen) && (k == 0 || !tg_c_idch(u->s[k - 1])) && (k + nlen == u->n || !tg_c_idch(u->s[k + nlen]))) at = k;
 		if (at < 0 || (at + nlen + 2 < u->n && u->s[at + nlen] == ' ' && u->s[at + nlen + 1] == '=' && u->s[at + nlen + 2] != '=')) continue;   // written there
 		isize n = u->n - nlen + elen + 2;
-		char *ns = (char *)malloc((usize)n + 1);
+		char *ns = (char *)tg_c_malloc((usize)n + 1);
 		TG_ASSERT(ns != NULL);
 		memcpy(ns, u->s, (usize)at);
 		ns[at] = '(';
@@ -3041,7 +3068,7 @@ TG_INTERNAL void tg_c_labels(tgProc *p, tgCLine *ls, isize first, isize nl) {
 			l->dead = true;   // "\tgoto Bn;" before "Bn:;"
 	}
 	isize nb = p->blocks.count;
-	u8 *referenced = (u8 *)calloc((usize)(nb + 1), 1);
+	u8 *referenced = (u8 *)tg_c_calloc((usize)(nb + 1), 1);
 	TG_ASSERT(referenced != NULL);
 	for (isize li = first; li < nl; li++) {
 		if (ls[li].dead) continue;
@@ -3066,13 +3093,13 @@ TG_INTERNAL void tg_c_labels(tgProc *p, tgCLine *ls, isize first, isize nl) {
 // away, from `decl` to `body`), see above.
 TG_INTERNAL void tg_c_fold(tgProc *p, tgBytes *b, isize decl, isize body) {
 	isize nl = 0, cap = 256;
-	tgCLine *ls = (tgCLine *)malloc(sizeof(tgCLine) * (usize)cap);
+	tgCLine *ls = (tgCLine *)tg_c_malloc(sizeof(tgCLine) * (usize)cap);
 	for (isize i = decl; i < b->count;) {
 		isize j = i;
 		while (j < b->count && b->data[j] != '\n') j++;
-		if (nl == cap) ls = (tgCLine *)realloc(ls, sizeof(tgCLine) * (usize)(cap *= 2));
+		if (nl == cap) ls = (tgCLine *)tg_c_realloc(ls, sizeof(tgCLine) * (usize)(cap *= 2));
 		ls[nl].n = j - i;
-		ls[nl].s = (char *)malloc((usize)(j - i) + 1);
+		ls[nl].s = (char *)tg_c_malloc((usize)(j - i) + 1);
 		memcpy(ls[nl].s, b->data + i, (usize)(j - i));
 		ls[nl].s[j - i] = 0;
 		ls[nl].dead = false;
@@ -3084,10 +3111,10 @@ TG_INTERNAL void tg_c_fold(tgProc *p, tgBytes *b, isize decl, isize body) {
 	tg_c_known_ifs(ls, first, nl);
 	tg_c_forward_vars(p, ls, first, nl);
 	isize nv = p->vregs.count + 1;
-	isize *uses = (isize *)calloc((usize)nv, sizeof(isize));
-	u8 *amp = (u8 *)calloc((usize)nv, 1), *gone = (u8 *)calloc((usize)nv, 1);
+	isize *uses = (isize *)tg_c_calloc((usize)nv, sizeof(isize));
+	u8 *amp = (u8 *)tg_c_calloc((usize)nv, 1), *gone = (u8 *)tg_c_calloc((usize)nv, 1);
 	tgCOccs occ = {0};
-	occ.head = (isize *)malloc((usize)nv * sizeof(isize));
+	occ.head = (isize *)tg_c_malloc((usize)nv * sizeof(isize));
 	for (isize v = 0; v < nv; v++) occ.head[v] = -1;
 	for (isize li = first; li < nl; li++) {
 		char const *s = ls[li].s;
@@ -3116,7 +3143,7 @@ TG_INTERNAL void tg_c_fold(tgProc *p, tgBytes *b, isize decl, isize body) {
 		char const *T = p->c_ptr[v] ? "char *" : tg_c_utypes[t];
 		bool konst = tg_c_is_iconst(expr, elen);
 		// The expression with the value's C type, parenthesized.
-		char *by = (char *)malloc((usize)elen + 64);
+		char *by = (char *)tg_c_malloc((usize)elen + 64);
 		TG_ASSERT(by != NULL);
 		isize tl = (isize)strlen(T);
 		bool typed = elen > tl + 2 && expr[0] == '(' && !memcmp(expr + 1, T, (usize)tl) && expr[tl + 1] == ')';
@@ -3207,7 +3234,7 @@ TG_INTERNAL void tg_c_fold(tgProc *p, tgBytes *b, isize decl, isize body) {
 	}
 	// the declarations of the values folded away, and of the locals with no name the body names
 	// no more
-	isize *luses = (isize *)malloc(sizeof(isize) * (usize)(p->locals.count + 1));
+	isize *luses = (isize *)tg_c_malloc(sizeof(isize) * (usize)(p->locals.count + 1));
 	TG_ASSERT(luses != NULL);
 	tg_c_scan_unnamed_locals(p, ls, first, nl, luses, NULL);
 	for (isize li = 0; li < first; li++) {
@@ -3460,7 +3487,7 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 	tgCRelocRef *sorted_relocs = NULL;
 	isize nrelocs = m->relocs.count;
 	if (nrelocs > 0) {
-		sorted_relocs = (tgCRelocRef *)malloc((usize)nrelocs * sizeof(tgCRelocRef));
+		sorted_relocs = (tgCRelocRef *)tg_c_malloc((usize)nrelocs * sizeof(tgCRelocRef));
 		TG_ASSERT(sorted_relocs != NULL);
 		for (isize i = 0; i < nrelocs; i++) {
 			sorted_relocs[i].section = m->relocs.data[i].section;
@@ -3518,6 +3545,7 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 			tg_c_printf(out, "#define TYG_TARGET_%s 1\n", oses[m->target.os]);
 		}
 		tg_c_puts(out, tg_c_prelude_1);
+		tg_c_puts(out, tg_c_prelude_1b);
 		tg_c_puts(out, tg_c_prelude_2);
 		if (m->c_uses & tgCUse_Atomics) tg_c_atomics_prelude(out);
 		if (m->c_uses & tgCUse_Intrin) tg_c_puts(out, tg_c_intrin_prelude);

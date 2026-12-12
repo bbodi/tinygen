@@ -567,10 +567,10 @@ TG_INTERNAL void tg_cv_subsection_end(tgBytes *b, isize at) {
 	while (b->count % 4 != 0) tgb_u8(b, 0);
 }
 
-// secrel32 + section16 of a code offset (sym < 0), or of a symbol plus `addend`
-TG_INTERNAL void tg_cv_addr(tgCoffWriter *w, tgBytes *b, i32 sym, i64 offset) {
+// secrel32 + section16 of an offset in `code` (sym < 0), or of a symbol plus `offset`
+TG_INTERNAL void tg_cv_addr_in(tgCoffWriter *w, tgBytes *b, tgCoffSec code, i32 sym, i64 offset) {
 	tgModule *m = w->m;
-	tgCoffSec sec = tgCoff_Text;
+	tgCoffSec sec = code;
 	i64 off = offset;
 	i32 rsym = -1;
 	if (sym >= 0) {
@@ -596,13 +596,19 @@ TG_INTERNAL void tg_cv_addr(tgCoffWriter *w, tgBytes *b, i32 sym, i64 offset) {
 	tgb_u16(b, 0);
 }
 
+// secrel32 + section16 of an offset in .text (sym < 0), or of a symbol plus `offset`
+TG_INTERNAL void tg_cv_addr(tgCoffWriter *w, tgBytes *b, i32 sym, i64 offset) {
+	tg_cv_addr_in(w, b, tgCoff_Text, sym, offset);
+}
+
 // secrel32 + section16 of `offset` bytes into a procedure's code: relative to its symbol, like
-// clang, which tools such as llvm-readobj expect of line tables, or else to .text
+// clang, which tools such as llvm-readobj expect of line tables, or else to its section
 TG_INTERNAL void tg_cv_code_addr(tgCoffWriter *w, tgBytes *b, tgProcDebug const *pd, i64 offset) {
-	if (pd->sym >= 0 && w->m->symbols.data[pd->sym].section == tgSection_Text && w->m->symbols.data[pd->sym].offset == pd->start) {
+	tgSymbol const *s = pd->sym >= 0 ? &w->m->symbols.data[pd->sym] : NULL;
+	if (s != NULL && s->section == (tgSection)pd->section && s->offset == pd->start) {
 		tg_cv_addr(w, b, pd->sym, offset);
 	} else {
-		tg_cv_addr(w, b, -1, pd->start + offset);
+		tg_cv_addr_in(w, b, tg_coff_section_of((tgSection)pd->section), -1, pd->start + offset);
 	}
 }
 

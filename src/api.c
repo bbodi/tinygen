@@ -157,6 +157,11 @@ TG_INTERNAL bool tg_resolve_aliases(tgModule *m) {
 }
 
 int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
+	if (m == NULL) return 1;
+	if (bytes == NULL || size == NULL) {
+		tg_set_error(m, "tyg_module_emit: NULL bytes or size");
+		return 1;
+	}
 	if (m->proc != NULL) {
 		tg_set_error(m, "tyg_module_emit: procedure %s is still being built", m->proc->name.text);
 		return 1;
@@ -234,6 +239,7 @@ TG_INTERNAL u16 tg_sym_flags_from_public(unsigned flags) {
 }
 
 tyg_sym tyg_symbol(tyg_module *m, const char *name, unsigned flags) {
+	if (m == NULL) return TYG_NO_SYM;
 	if (name == NULL || name[0] == 0) {
 		tg_set_error(m, "tyg_symbol: empty name");
 		return TYG_NO_SYM;
@@ -285,6 +291,7 @@ int tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags) {
 }
 
 int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes, int64_t size, int64_t align) {
+	if (m == NULL) return 1;
 	if (sym < 0 || sym >= m->symbols.count) {
 		tg_set_error(m, "tyg_data: bad symbol %d", sym);
 		return 1;
@@ -315,11 +322,13 @@ int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes,
 		tg_set_error(m, "tyg_data: %s needs bytes", m->symbols.data[sym].name.text);
 		return 1;
 	}
+	if (!tg_section_fits(m, sec, size, align, "tyg_data")) return 1;
 	tg_define_data(m, sym, sec, nobits ? NULL : bytes, size, align);
 	return 0;
 }
 
 int tyg_data_reloc(tyg_module *m, tyg_sym sym, int64_t offset, int size, tyg_sym target, int64_t addend) {
+	if (m == NULL) return 1;
 	if (sym < 0 || sym >= m->symbols.count || target < 0 || target >= m->symbols.count) {
 		tg_set_error(m, "tyg_data_reloc: bad symbol");
 		return 1;
@@ -381,6 +390,11 @@ void tyg_data_bytes(tyg_module *m, const void *bytes, int64_t size) {
 		m->data_error = true;
 		return;
 	}
+	if (size > TG_MAX_SECTION_SIZE - (i64)m->data_bytes.count) {
+		tg_set_error(m, "tyg_data_bytes: the data does not fit in a section (the limit is %lld bytes)", (long long)TG_MAX_SECTION_SIZE);
+		m->data_error = true;
+		return;
+	}
 	if (size > 0) tg_array_add_elems(&m->data_bytes, (u8 const *)bytes, (isize)size);
 }
 
@@ -388,6 +402,11 @@ void tyg_data_zero(tyg_module *m, int64_t size) {
 	if (m == NULL || !m->data_building || m->data_error) return;
 	if (size < 0) {
 		tg_set_error(m, "tyg_data_zero: negative size");
+		m->data_error = true;
+		return;
+	}
+	if (size > TG_MAX_SECTION_SIZE - (i64)m->data_bytes.count) {
+		tg_set_error(m, "tyg_data_zero: the data does not fit in a section (the limit is %lld bytes)", (long long)TG_MAX_SECTION_SIZE);
 		m->data_error = true;
 		return;
 	}
@@ -432,13 +451,9 @@ int tyg_data_end(tyg_module *m) {
 	return 0;
 }
 
-// A symbol tyg_data_named, tyg_alias or tyg_common may define. Only the ELF writer
-// supports them so far; for C output the C compiler decides.
+// A symbol tyg_data_named, tyg_alias or tyg_common may define.
 TG_INTERNAL bool tg_check_definable(tyg_module *m, tyg_sym sym, char const *what) {
-	if (m->target.os != TYG_OS_LINUX && m->target.output != TYG_OUTPUT_C) {
-		tg_set_error(m, "%s: not supported on this target yet", what);
-		return false;
-	}
+	if (m == NULL) return false;
 	if (sym < 0 || sym >= m->symbols.count) {
 		tg_set_error(m, "%s: bad symbol %d", what, sym);
 		return false;
@@ -455,10 +470,7 @@ TG_INTERNAL bool tg_check_definable(tyg_module *m, tyg_sym sym, char const *what
 int tyg_data_named(tyg_module *m, tyg_sym sym, const char *section, unsigned flags,
                    const void *bytes, int64_t size, int64_t align) {
 	if (!tg_check_definable(m, sym, "tyg_data_named")) return 1;
-	if (section == NULL || section[0] == 0) {
-		tg_set_error(m, "tyg_data_named: no section name");
-		return 1;
-	}
+	if (!tg_check_section_name(m, section, flags, "tyg_data_named")) return 1;
 	if ((flags & ~(unsigned)(TYG_SECF_WRITE | TYG_SECF_TLS | TYG_SECF_ZERO | TYG_SECF_EXEC)) ||
 	    ((flags & TYG_SECF_EXEC) && (flags & (TYG_SECF_TLS | TYG_SECF_ZERO)))) {
 		tg_set_error(m, "tyg_data_named: bad flags 0x%x", flags);
@@ -475,16 +487,13 @@ int tyg_data_named(tyg_module *m, tyg_sym sym, const char *section, unsigned fla
 	}
 	isize found = tg_named_section_get(m, section, flags, "tyg_data_named");
 	if (found < 0) return 1;
+	if (!tg_section_fits(m, (tgSection)(tgSection_COUNT + found), size, align, "tyg_data_named")) return 1;
 	tg_define_data(m, sym, (tgSection)(tgSection_COUNT + found), nobits ? NULL : bytes, size, align);
 	return 0;
 }
 
 int tyg_alias(tyg_module *m, tyg_sym alias, tyg_sym target) {
 	if (!tg_check_definable(m, alias, "tyg_alias")) return 1;
-	if (m->target.os == TYG_OS_DARWIN) {
-		tg_set_error(m, "tyg_alias: aliases are not supported on macOS");
-		return 1;
-	}
 	if (target < 0 || target >= m->symbols.count || target == alias) {
 		tg_set_error(m, "tyg_alias: bad target %d", target);
 		return 1;
@@ -495,7 +504,7 @@ int tyg_alias(tyg_module *m, tyg_sym alias, tyg_sym target) {
 
 int tyg_common(tyg_module *m, tyg_sym sym, int64_t size, int64_t align) {
 	if (!tg_check_definable(m, sym, "tyg_common")) return 1;
-	if (size < 0 || align < 1 || !tg_is_pow2(align)) {
+	if (size < 0 || size > TG_MAX_SECTION_SIZE || align < 1 || align > TG_MAX_SECTION_SIZE || !tg_is_pow2(align)) {
 		tg_set_error(m, "tyg_common: bad size %lld or alignment %lld", (long long)size, (long long)align);
 		return 1;
 	}
@@ -513,7 +522,7 @@ int tyg_common(tyg_module *m, tyg_sym sym, int64_t size, int64_t align) {
 ////////////////////////////////////////////////////////////////
 
 tyg_file tyg_debug_file(tyg_module *m, const char *path) {
-	if (path == NULL || path[0] == 0) return 0;
+	if (m == NULL || path == NULL || path[0] == 0) return 0;
 	return tg_add_file(m, tg_str(path));
 }
 

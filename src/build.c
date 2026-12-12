@@ -436,8 +436,11 @@ int tyg_proc_end(tyg_proc *p) {
 	}
 
 	// the procedure counts as defined from here on, and calls to itself see that
-	m->symbols.data[p->sym].section = tgSection_Text;
-	m->symbols.data[p->sym].flags |= tgSymbolFlag_Func;
+	tgSymbol *sym = &m->symbols.data[p->sym];
+	tgSection was_section = sym->section;
+	u16 was_flags = sym->flags;
+	sym->section = tgSection_Text;
+	sym->flags |= tgSymbolFlag_Func;
 
 	// the procedure's arena holds the code and its records until they are appended
 	memset(&out, 0, sizeof(out));
@@ -513,6 +516,14 @@ int tyg_proc_end(tyg_proc *p) {
 		x64_lower_proc(p, &out);
 	}
 	TG_STAGE_END(p->m);
+	if (p->fail_reason != NULL) {
+		// the lowering refused the procedure and emitted nothing
+		sym->section = was_section;
+		sym->flags = was_flags;
+		tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
+		tg_proc_discard(m);
+		return 1;
+	}
 	out.section = p->code_section != 0 ? p->code_section : tgSection_Text;
 	TG_STAGE(p->m, "tinygen: append");
 	tg_append_lowered(m, &out);
@@ -521,17 +532,35 @@ int tyg_proc_end(tyg_proc *p) {
 	return 0;
 }
 
+// Whether the object format can hold a section of this name and flags (TYG_SECF_*): a
+// Mach-O name is "segment,section" or a section name, each part 1 to 16 bytes; thread
+// local named sections are ELF only.
+TG_INTERNAL bool tg_check_section_name(tgModule *m, const char *section, unsigned flags, char const *what) {
+	if (section == NULL || section[0] == 0) {
+		tg_set_error(m, "%s: no section name", what);
+		return false;
+	}
+	if (m->target.output == TYG_OUTPUT_C || m->target.os == TYG_OS_LINUX) return true;
+	if (flags & TYG_SECF_TLS) {
+		tg_set_error(m, "%s: thread local named sections are supported on Linux (ELF) only", what);
+		return false;
+	}
+	if (m->target.os == TYG_OS_DARWIN) {
+		char const *comma = strchr(section, ',');
+		usize seg = comma ? (usize)(comma - section) : 0;
+		usize sect = comma ? strlen(comma + 1) : strlen(section);
+		if ((comma && (seg == 0 || seg > 16 || strchr(comma + 1, ',') != NULL)) || sect == 0 || sect > 16) {
+			tg_set_error(m, "%s: the Mach-O section name %s is not \"segment,section\" or \"section\" with parts of 1 to 16 bytes", what, section);
+			return false;
+		}
+	}
+	return true;
+}
+
 int tyg_proc_section(tyg_proc *p, const char *section) {
 	if (p == NULL) return 1;
 	tgModule *m = p->m;
-	if (m->target.os != TYG_OS_LINUX && m->target.output != TYG_OUTPUT_C) {
-		tg_set_error(m, "tyg_proc_section: named sections are not supported on this target yet");
-		return 1;
-	}
-	if (section == NULL || section[0] == 0) {
-		tg_set_error(m, "tyg_proc_section: no section name");
-		return 1;
-	}
+	if (!tg_check_section_name(m, section, TYG_SECF_EXEC, "tyg_proc_section")) return 1;
 	isize i = tg_named_section_get(m, section, TYG_SECF_EXEC, "tyg_proc_section");
 	if (i < 0) return 1;
 	p->code_section = (u8)(tgSection_COUNT + i);
@@ -1071,7 +1100,7 @@ tyg_val tyg_select(tyg_proc *p, tyg_val cond, tyg_val a, tyg_val b) {
 TG_INTERNAL bool tg_ld_ok(tgProc *p) {
 	if (!tg_b_ok(p)) return false;
 	if (!tg_is_c_output(p->m) && !tg_ld_supported(p->m)) {
-		tg_fail(p, "long double is not supported on this target yet");
+		tg_fail(p, TG_LD_UNSUPPORTED);
 		return false;
 	}
 	return true;

@@ -10,6 +10,10 @@
 //
 // Thread locals follow the TLV scheme: the symbol names a descriptor in __thread_vars,
 // which points at `__tlv_bootstrap` and at the initial value, the `$tlv$init` symbol.
+//
+// A named section (tyg_data_named, tyg_proc_section) is "segment,section", as in clang's
+// section attribute. A name without a comma is the section's name, in __TEXT for code and
+// for read-only data without relocations, else in __DATA.
 
 ////////////////////////////////////////////////////////////////
 // The file format
@@ -30,6 +34,8 @@ enum {
 
 	MACHO_S_REGULAR                    = 0x0,
 	MACHO_S_ZEROFILL                   = 0x1,
+	MACHO_S_MOD_INIT_FUNC_POINTERS     = 0x9,
+	MACHO_S_MOD_TERM_FUNC_POINTERS     = 0xa,
 	MACHO_S_THREAD_LOCAL_REGULAR       = 0x11,
 	MACHO_S_THREAD_LOCAL_ZEROFILL      = 0x12,
 	MACHO_S_THREAD_LOCAL_VARIABLES     = 0x13,
@@ -206,7 +212,7 @@ typedef struct tgMachoOutSym {
 	u8       n_type;
 	u16      n_desc;
 	i32      out_section; // -1 if undefined
-	i64      offset;      // within the output section
+	i64      offset;      // within the output section; the size of a common symbol
 	u32      index;       // in the symbol table
 } tgMachoOutSym;
 
@@ -245,7 +251,9 @@ typedef struct tgMachoWriter {
 	tgMachoOutSymArray out_syms;
 } tgMachoWriter;
 
+// The output section of a module section: a named one is tgMachoOut_COUNT + its index.
 TG_INTERNAL i32 tg_macho_out_section_of(tgMachoWriter *w, tgSection s) {
+	if (s >= tgSection_COUNT) return (i32)(tgMachoOut_COUNT + (s - tgSection_COUNT));
 	switch (s) {
 	case tgSection_Text:   return tgMachoOut_Text;
 	case tgSection_Rodata: return w->rodata_out;
@@ -285,16 +293,50 @@ TG_INTERNAL tgMachoPendingReloc tg_macho_pending_reloc(i32 address, i32 sym, u32
 	return r;
 }
 
+// The segment and section of a named section, see the top of the file.
+typedef struct tgMachoSectInfo { char sect[17]; char seg[17]; u32 flags; bool zerofill; } tgMachoSectInfo;
+
+TG_INTERNAL tgMachoSectInfo tg_macho_named_info(tgNamedSection const *ns, bool has_relocs) {
+	tgMachoSectInfo info;
+	memset(&info, 0, sizeof(info));
+	isize comma = -1;
+	for (isize i = 0; i < ns->name.len && comma < 0; i++) if (ns->name.text[i] == ',') comma = i;
+	if (comma >= 0) {
+		memmove(info.seg, ns->name.text, (usize)tg_min(comma, (isize)16));
+		memmove(info.sect, ns->name.text + comma + 1, (usize)tg_min(ns->name.len - comma - 1, (isize)16));
+	} else {
+		bool text = (ns->flags & TYG_SECF_EXEC) || (!(ns->flags & (TYG_SECF_WRITE | TYG_SECF_ZERO)) && !has_relocs);
+		memmove(info.seg, text ? "__TEXT" : "__DATA", 6);
+		memmove(info.sect, ns->name.text, (usize)tg_min(ns->name.len, (isize)16));
+	}
+	info.flags = MACHO_S_REGULAR;
+	if (ns->flags & TYG_SECF_EXEC) info.flags |= MACHO_S_ATTR_SOME_INSTRUCTIONS; // like clang's
+	if (ns->flags & TYG_SECF_ZERO) {
+		info.flags = MACHO_S_ZEROFILL;
+		info.zerofill = true;
+	}
+	if (strcmp(info.sect, "__mod_init_func") == 0) info.flags = MACHO_S_MOD_INIT_FUNC_POINTERS;
+	if (strcmp(info.sect, "__mod_term_func") == 0) info.flags = MACHO_S_MOD_TERM_FUNC_POINTERS;
+	return info;
+}
+
 // Writes the module as a Mach-O relocatable object into `out`.
 TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
-	tgBytes sec[tgMachoOut_COUNT];
-	i64 sec_size[tgMachoOut_COUNT];
-	i64 sec_align[tgMachoOut_COUNT];
-	tgMachoPendingRelocArray sec_relocs[tgMachoOut_COUNT];
-	memset(sec, 0, sizeof(sec));
-	memset(sec_size, 0, sizeof(sec_size));
-	memset(sec_relocs, 0, sizeof(sec_relocs));
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) sec_align[i] = 1;
+	// the fixed output sections, then the named ones
+	isize named_count = m->named_sections.count;
+	isize nout = tgMachoOut_COUNT + named_count;
+	tgBytes *sec = (tgBytes *)calloc((usize)nout, sizeof(tgBytes));
+	i64 *sec_size = (i64 *)calloc((usize)nout, sizeof(i64));
+	i64 *sec_align = (i64 *)calloc((usize)nout, sizeof(i64));
+	tgMachoPendingRelocArray *sec_relocs = (tgMachoPendingRelocArray *)calloc((usize)nout, sizeof(tgMachoPendingRelocArray));
+	tgMachoSectInfo *infos = (tgMachoSectInfo *)calloc((usize)nout, sizeof(tgMachoSectInfo));
+	i32 *sect_number = (i32 *)calloc((usize)nout, sizeof(i32)); // 1 based, 0 if not written
+	i64 *sect_addr = (i64 *)calloc((usize)nout, sizeof(i64));
+	bool *keep = (bool *)calloc((usize)nout, sizeof(bool));
+	i64 *reloff = (i64 *)calloc((usize)nout, sizeof(i64));
+	i32 *layout = (i32 *)calloc((usize)nout, sizeof(i32)); // the output sections in file order
+	TG_ASSERT(sec && sec_size && sec_align && sec_relocs && infos && sect_number && sect_addr && keep && reloff && layout);
+	for (isize i = 0; i < nout; i++) sec_align[i] = 1;
 
 	bool arm64 = tg_is_arm64(m);
 	tgMachoWriter w;
@@ -302,10 +344,27 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	w.m = m;
 
 	bool rodata_has_relocs = false;
+	bool *named_has_relocs = (bool *)calloc((usize)tg_max(named_count, (isize)1), sizeof(bool));
+	TG_ASSERT(named_has_relocs != NULL);
 	for (isize i = 0; i < m->relocs.count; i++) {
-		if (m->relocs.data[i].section == tgSection_Rodata) rodata_has_relocs = true;
+		tgSection rs = m->relocs.data[i].section;
+		if (rs == tgSection_Rodata) rodata_has_relocs = true;
+		if (rs >= tgSection_COUNT) named_has_relocs[rs - tgSection_COUNT] = true;
 	}
 	w.rodata_out = rodata_has_relocs ? tgMachoOut_DataConst : tgMachoOut_Const;
+	for (isize k = 0; k < named_count; k++) {
+		tgNamedSection const *ns = &m->named_sections.data[k];
+		isize i = tgMachoOut_COUNT + k;
+		infos[i] = tg_macho_named_info(ns, named_has_relocs[k]);
+		sec_align[i] = tg_max(ns->align, (ns->flags & TYG_SECF_EXEC) ? (i64)4 : (i64)1);
+		if (ns->flags & TYG_SECF_ZERO) {
+			sec_size[i] = ns->nobits_size;
+		} else {
+			tgb_bytes(&sec[i], ns->bytes.data, ns->bytes.count);
+			sec_size[i] = ns->bytes.count;
+		}
+	}
+	free(named_has_relocs);
 
 	{
 		tgSection const take[4] = {tgSection_Text, tgSection_Rodata, tgSection_Data, tgSection_TData};
@@ -336,10 +395,21 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	}
 
 	i32 tlv_bootstrap = -1;
+	for (isize i = 0; i < m->symbols.count; i++) sym_out[i] = -1;
 	for (isize i = 0; i < m->symbols.count; i++) {
 		tgSymbol const *s = &m->symbols.data[i];
-		sym_out[i] = -1;
 		bool global = (s->flags & tgSymbolFlag_Global) != 0;
+		if (s->section == tgSection_Undef && s->common_align != 0) {
+			// undefined with a size and the log2 of the alignment: common
+			i32 o = tg_macho_add_sym(&w, s->name, "_", "");
+			u16 log = 0;
+			while (((i64)1 << log) < s->common_align) log++;
+			w.out_syms.data[o].n_type = MACHO_N_UNDF | MACHO_N_EXT;
+			w.out_syms.data[o].n_desc = (u16)(log << 8);
+			w.out_syms.data[o].offset = s->size;
+			sym_out[i] = o;
+			continue;
+		}
 		if (s->section == tgSection_Undef) {
 			if (!referenced[i]) continue;
 			i32 o = tg_macho_add_sym(&w, s->name, "_", "");
@@ -361,6 +431,9 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 			}
 		}
 
+		if ((s->flags & tgSymbolFlag_TLS) && s->alias_of != 0) {
+			continue; // names its target's descriptor, below
+		}
 		if (s->flags & tgSymbolFlag_TLS) {
 			// the initial value, then the descriptor that carries the symbol's own name
 			i32 init = tg_macho_add_sym(&w, s->name, "_", "$tlv$init");
@@ -396,6 +469,21 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		w.out_syms.data[o].n_desc = n_desc;
 		w.out_syms.data[o].out_section = tg_macho_out_section_of(&w, s->section);
 		w.out_syms.data[o].offset = s->offset;
+		sym_out[i] = o;
+	}
+	// an alias of a thread local is another name of the target's descriptor
+	for (isize i = 0; i < m->symbols.count; i++) {
+		tgSymbol const *s = &m->symbols.data[i];
+		if (!(s->flags & tgSymbolFlag_TLS) || s->alias_of == 0 || s->section == tgSection_Undef) continue;
+		i32 t = (i32)(tg_alias_target(m, (i32)i) - m->symbols.data);
+		TG_ASSERT(sym_out[t] >= 0);
+		tgMachoOutSym target = w.out_syms.data[sym_out[t]];
+		i32 o = tg_macho_add_sym(&w, s->name, "_", "");
+		w.out_syms.data[o].n_type = (s->flags & tgSymbolFlag_Global) ? (u8)(MACHO_N_SECT | MACHO_N_EXT) : (u8)MACHO_N_SECT;
+		if ((s->flags & tgSymbolFlag_Global) && (s->flags & tgSymbolFlag_Hidden) && !(s->flags & tgSymbolFlag_Export)) w.out_syms.data[o].n_type |= MACHO_N_PEXT;
+		if ((s->flags & tgSymbolFlag_Global) && (s->flags & tgSymbolFlag_Weak)) w.out_syms.data[o].n_desc |= MACHO_N_WEAK_DEF;
+		w.out_syms.data[o].out_section = target.out_section;
+		w.out_syms.data[o].offset = target.offset;
 		sym_out[i] = o;
 	}
 
@@ -516,7 +604,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 				tgMachoDwarfAddr da;
 				da.sect = sect;
 				da.offset = (i64)a->offset;
-				da.target = tgMachoOut_Text;
+				da.target = a->sym < 0 ? tg_macho_out_section_of(&w, a->section) : tgMachoOut_Text;
 				da.target_offset = a->addend;
 				da.ext_sym = -1;
 				if (a->sym >= 0) {
@@ -528,6 +616,17 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 				}
 				tg_array_add(&dwarf_addrs, da);
 			}
+		}
+		// the base addresses of the range lists of code in named sections
+		for (isize i = 0; i < d.ranges_addrs.count; i++) {
+			tgDwarfAddr const *a = &d.ranges_addrs.data[i];
+			tgMachoDwarfAddr da;
+			da.sect = tgMachoOut_DebugRanges;
+			da.offset = (i64)a->offset;
+			da.target = tg_macho_out_section_of(&w, a->section);
+			da.target_offset = a->addend;
+			da.ext_sym = -1;
+			tg_array_add(&dwarf_addrs, da);
 		}
 		// the section buffers moved to sec[]
 		memset(&d.abbrev, 0, sizeof(d.abbrev));
@@ -575,8 +674,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	}
 
 	// sections: the ones with contents, the zerofill ones last
-	typedef struct tgMachoSectInfo { char const *sect; char const *seg; u32 flags; bool zerofill; } tgMachoSectInfo;
-	tgMachoSectInfo const infos[tgMachoOut_COUNT] = {
+	static struct { char const *sect, *seg; u32 flags; bool zerofill; } const fixed[tgMachoOut_COUNT] = {
 		{"__text",        "__TEXT", MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTRUCTIONS | MACHO_S_ATTR_SOME_INSTRUCTIONS, false},
 		{"__const",       "__TEXT", MACHO_S_REGULAR, false},
 		{"__const",       "__DATA", MACHO_S_REGULAR, false},
@@ -591,14 +689,19 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		{"__bss",         "__DATA", MACHO_S_ZEROFILL, true},
 		{"__thread_bss",  "__DATA", MACHO_S_THREAD_LOCAL_ZEROFILL, true},
 	};
-	i32 sect_number[tgMachoOut_COUNT]; // 1 based, 0 if not written
-	i64 sect_addr[tgMachoOut_COUNT];
-	memset(sect_number, 0, sizeof(sect_number));
-	memset(sect_addr, 0, sizeof(sect_addr));
+	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+		memmove(infos[i].sect, fixed[i].sect, strlen(fixed[i].sect));
+		memmove(infos[i].seg, fixed[i].seg, strlen(fixed[i].seg));
+		infos[i].flags = fixed[i].flags;
+		infos[i].zerofill = fixed[i].zerofill;
+	}
+	// the fixed sections with contents, the named ones, then the zerofill ones of each
+	isize nlayout = 0;
+	for (i32 zerofill = 0; zerofill < 2; zerofill++) {
+		for (isize i = 0; i < nout; i++) if (infos[i].zerofill == (zerofill != 0)) layout[nlayout++] = (i32)i;
+	}
 	// An empty section stays when a symbol is defined in it. __text always stays, like
 	// clang's: the debug info's low_pc refers to it.
-	bool keep[tgMachoOut_COUNT];
-	memset(keep, 0, sizeof(keep));
 	keep[tgMachoOut_Text] = true;
 	for (isize i = 0; i < w.out_syms.count; i++) {
 		if (w.out_syms.data[i].out_section >= 0) keep[w.out_syms.data[i].out_section] = true;
@@ -606,7 +709,8 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	i32 nsects = 0;
 	i64 addr = 0;
 	i64 file_end_addr = 0;
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+	for (isize li = 0; li < nlayout; li++) {
+		i32 i = layout[li];
 		if (sec_size[i] == 0 && !keep[i]) continue;
 		addr = tg_align_up(addr, sec_align[i]);
 		sect_addr[i] = addr;
@@ -620,7 +724,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	                       sizeof(tgMachoBuildVersion) + sizeof(tgMachoSymtabCommand) + sizeof(tgMachoDysymtabCommand));
 	i64 data_start = tg_align_up((i64)(sizeof(tgMachoHeader) + sizeofcmds), 16);
 	i64 max_align = 16;
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+	for (isize i = 0; i < nout; i++) {
 		if (sect_number[i]) max_align = tg_max(max_align, sec_align[i]);
 	}
 	// section addresses only line up with file offsets when the data starts that aligned
@@ -642,22 +746,21 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 
 	// the whole size: section data, relocations, symbols and their names, with alignment
 	isize total = data_start + file_end_addr + 8 + (isize)order.count*16 + 8 + 2 + 8;
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) total += sec_relocs[i].count*8;
+	for (isize i = 0; i < nout; i++) total += sec_relocs[i].count*8;
 	for (isize i = 0; i < order.count; i++) total += w.out_syms.data[order.data[i]].name.len + 1;
 	tg_array_clear(out);
 	tg_array_reserve(out, total);
 	tg_array_resize(out, data_start + file_end_addr); // zeroed
 	memset(out->data, 0, (usize)out->count);
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+	for (isize i = 0; i < nout; i++) {
 		if (!sect_number[i] || infos[i].zerofill) continue;
 		if (sec[i].count) memmove(out->data + data_start + sect_addr[i], sec[i].data, (usize)sec[i].count);
 	}
 
-	// relocations, with the final symbol numbers
-	i64 reloff[tgMachoOut_COUNT];
-	memset(reloff, 0, sizeof(reloff));
+	// relocations, with the final symbol numbers, in the order of the sections
 	tgb_align(out, 8, 0);
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+	for (isize li = 0; li < nlayout; li++) {
+		i32 i = layout[li];
 		if (!sect_number[i]) continue;
 		reloff[i] = out->count;
 		for (isize k = 0; k < sec_relocs[i].count; k++) {
@@ -691,6 +794,8 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 			TG_ASSERT(sect_number[os->out_section] != 0);
 			n_sect = (u8)sect_number[os->out_section];
 			n_value = (u64)(sect_addr[os->out_section] + os->offset);
+		} else {
+			n_value = (u64)os->offset; // a common symbol's size, else 0
 		}
 		tgb_u32(out, n_strx);
 		tgb_u8(out, os->n_type);
@@ -720,7 +825,8 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		tgb_u32(&cmds, 7); // initprot
 		tgb_u32(&cmds, (u32)nsects);
 		tgb_u32(&cmds, 0); // flags
-		for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+		for (isize li = 0; li < nlayout; li++) {
+			i32 i = layout[li];
 			if (!sect_number[i]) continue;
 			char sname[16], gname[16];
 			memset(sname, 0, sizeof(sname));
@@ -784,10 +890,20 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	tg_put_u32(out->data + 28, 0);
 	memmove(out->data + sizeof(tgMachoHeader), cmds.data, (usize)cmds.count);
 
-	for (isize i = 0; i < tgMachoOut_COUNT; i++) {
+	for (isize i = 0; i < nout; i++) {
 		tg_array_free(&sec[i]);
 		tg_array_free(&sec_relocs[i]);
 	}
+	free(sec);
+	free(sec_size);
+	free(sec_align);
+	free(sec_relocs);
+	free(infos);
+	free(sect_number);
+	free(sect_addr);
+	free(keep);
+	free(reloff);
+	free(layout);
 	for (isize i = 0; i < w.out_syms.count; i++) free((void *)w.out_syms.data[i].name.text);
 	tg_array_free(&w.out_syms);
 	tg_array_free(&dwarf_addrs);

@@ -1,8 +1,8 @@
 # tinygen
 
-**A tiny, fast C99 compiler backend: native objects for instant debug builds, readable C99 for `-O2` release builds — from one single-file library.**
+**A tiny, fast C99 compiler backend: native objects for instant debug builds, readable C99 for `-O2` release builds — from one single-translation-unit library.**
 
-`tinygen` is a standalone, zero-dependency C99 library (`src/tinygen.c` + `include/tinygen.h`). Your compiler frontend builds procedures through a small, ergonomic IR, and tinygen emits either:
+`tinygen` is a standalone, zero-dependency C99 library: one translation unit (`src/tinygen.c`, which includes the other files in `src/`) and one public header (`include/tinygen.h`). Your compiler frontend builds procedures through a small, ergonomic IR, and tinygen emits either:
 
 - **Native object files** (ELF, Mach-O, COFF) for x86-64 and arm64 with **DWARF or CodeView** debug info — in milliseconds, for fast debug iteration.
 - **Idiomatic, optimizable C99** — from the exact same IR — to hand to GCC, Clang, MSVC, or TinyCC for `-O2`/`-O3` release builds or portable targets.
@@ -11,7 +11,7 @@
 
 ## Why tinygen?
 
-- **One file, zero dependencies**: Drop `src/tinygen.c` and `include/tinygen.h` into your project and compile as C99 (or MSVC C11).
+- **One translation unit, zero dependencies**: Copy `src/` and `include/` into your project and compile only `src/tinygen.c` with `-Iinclude`, as C99 (or MSVC C11). Or link `libtinygen.a`. The other `src/*.c` files are included by `tinygen.c`: do not compile them on their own.
 - **Dual-backend workflow**: Millisecond native debug builds during development; full optimizing C compiler performance for releases — no second backend to maintain.
 - **No SSA/phi boilerplate**: Address-not-taken scalar locals are automatically promoted to registers, so AST-walking frontends can emit straightforward code without building SSA.
 - **Full C ABI & varargs**: Classifies structs, unions, HFAs, `sret`, and `va_list` for System V x86-64, Win64, AAPCS64, and Apple arm64 — links seamlessly with any C compiler.
@@ -33,19 +33,31 @@
 
 - **Any host cross-compiles** objects for every supported target.
 - **Debuggers**: `gdb`, `lldb`, Visual Studio, WinDbg, RAD Debugger.
+- **Named sections, aliases, common and weak symbols** work on every object format. On Mach-O a section name is `"segment,section"`, as in clang's `section` attribute. Thread-local named sections are ELF only. See `tyg_data_named` in the header.
+- **Not supported**: `long double` on arm64 Linux, where it is IEEE binary128. A procedure that uses it fails with an error; the C output supports it.
 
 ---
 
 ## Build
 
-tinygen is a single translation unit:
+tinygen is a single translation unit. `src/tinygen.c` includes every other file in `src/`, so compile that one file and keep `src/` and `include/` together:
 
 ```sh
 # GCC / Clang
 cc -std=c99 -O2 -Iinclude -c src/tinygen.c -o tinygen.o
 ```
 
-Or `make` (builds `build/tinygen.o` and `build/libtinygen.a`), `make test`, `make bench`, `make clean`.
+Or `make` (builds `build/tinygen.o` and `build/libtinygen.a`), `make test`, `make bench`, `make examples`, `make clean`.
+
+To install the library, the header and a `tinygen.pc` file (`PREFIX` defaults to `/usr/local`; `DESTDIR` is honoured), then build against it with pkg-config:
+
+```sh
+make install PREFIX=$HOME/.local
+export PKG_CONFIG_PATH=$HOME/.local/lib/pkgconfig
+cc -std=c99 examples/hello.c $(pkg-config --cflags --libs tinygen) -o hello_gen
+```
+
+`make uninstall` removes them. The `examples/` folder has `hello.c` and `add.c`, which emits an object that `add_main.c` links.
 On Windows, `make.bat` does the same with MSVC (`build\tinygen.obj`, `build\tinygen.lib`); `make.bat test clang-cl` picks the compiler.
 
 ```bat
@@ -126,12 +138,12 @@ Everything lives in [`include/tinygen.h`](include/tinygen.h).
 | Area | Key APIs |
 |------|----------|
 | **Modules & Targets** | `tyg_host_target`, `tyg_c_target`, `tyg_module_new`, `tyg_module_language`, `tyg_module_write`, `tyg_module_emit`, `tyg_module_trace`, `tyg_module_free`, `tyg_target.opt` (`TYG_OPT_FAST`: quicker to compile, slower code) |
-| **Errors & Diagnostics** | `tyg_error`, `tyg_error_clear`, `tyg_proc_dump` (human-readable IR dump), `tyg_target.verify_ir` (runtime IR verification) |
-| **Symbols & Data** | `tyg_symbol`, `tyg_symbol_local` (unique private symbols), `tyg_data` + `tyg_data_reloc`, structured `tyg_data_begin` / `tyg_data_bytes` / `tyg_data_zero` / `tyg_data_ptr` / `tyg_data_end`, `tyg_data_named`, `tyg_alias`, `tyg_common` |
-| **Unified Types** | `tyg_type_scalar`, `tyg_type_int`, `tyg_type_ptr`, `tyg_type_ptr_to`, `tyg_type_array`, `tyg_type_record`, `tyg_type_record_begin`/`member`/`bitfield`/`record_complete`, `tyg_type_enum`/`enumerator`, `tyg_type_typedef`, `tyg_type_const`/`volatile`, `tyg_type_func`, `tyg_sig_new` |
-| **Values & Memory** | `tyg_iconst`, `tyg_fconst`, `tyg_null`, `tyg_addr_of`, `tyg_ptr_add`, `tyg_ptr_diff`, `tyg_load`/`tyg_load_volatile`, `tyg_store`/`tyg_store_volatile`, `tyg_copy`/`move`/`zero`, `tyg_alloca`, typed paths `tyg_at_type`/`field`/`elem`/`index` |
-| **Ops & Control Flow** | `tyg_bin`, `tyg_bin_ovf` (overflow-checked arithmetic), `tyg_un`, `tyg_cmp`, `tyg_convert`, `tyg_select`, `tyg_jump`/`branch`/`branch_table`, structured `tyg_if`/`else`/`endif`, `tyg_loop`/`break`/`continue`/`endloop`, `tyg_switch`/`case`/`default`/`endswitch`, `tyg_ret`/`ret_void`/`ret_mem` |
-| **Calls, Atomics, Intrinsics** | `tyg_call` (`tyg_direct`/`tyg_indirect`, `tyg_arg_val`/`tyg_arg_mem`), `tyg_va_start`/`va_arg`/`va_copy`, `tyg_fence`, `tyg_atomic_load`/`store`/`rmw`/`cas`, `tyg_intrin` (`TYG_SQRT`, `BSWAP`, `POPCOUNT`, `CTZ`, `CLZ`, etc.), `long double` (`tyg_ld_*`) |
+| **Errors & Diagnostics** | `tyg_error` (calls return nonzero or NULL on failure; `tyg_proc_end` reports a failure inside a procedure), `tyg_error_clear`, `tyg_proc_abort`, `tyg_proc_dump` (human-readable IR dump), `tyg_target.verify_ir` (runtime IR verification) |
+| **Symbols & Data** | `tyg_symbol`, `tyg_symbol_local` (unique private symbols), `tyg_data` + `tyg_data_reloc`, structured `tyg_data_begin` / `tyg_data_bytes` / `tyg_data_zero` / `tyg_data_ptr` / `tyg_data_end`, `tyg_data_named`, `tyg_alias`, `tyg_common`, `tyg_symbol_add_flags`, `tyg_symbol_prototype`, `tyg_c_header` |
+| **Unified Types** | `tyg_type_scalar`, `tyg_type_int`, `tyg_type_ptr`, `tyg_type_ptr_to`, `tyg_type_array`, `tyg_type_record`, `tyg_type_record_begin`/`member`/`bitfield`/`record_complete`, `tyg_type_enum`/`enumerator`, `tyg_type_typedef`, `tyg_type_const`/`volatile`, `tyg_type_func`, `tyg_type_void`, `tyg_type_base`, `tyg_type_name`, `tyg_type_size`/`align`, `tyg_va_list_size`/`align`, `tyg_sig_new`, `tyg_sig_read_only`, `tyg_sig_noalias` |
+| **Values & Memory** | `tyg_iconst`, `tyg_fconst`, `tyg_null`, `tyg_addr_of`, `tyg_ptr_add`, `tyg_ptr_diff`, `tyg_load`/`tyg_load_volatile`, `tyg_store`/`tyg_store_volatile`, `tyg_copy`/`move`/`zero`, `tyg_alloca`, `tyg_local_new`/`typed`/`set_aliasing`, `tyg_param`, `tyg_val_type`, `tyg_copy_dyn`/`move_dyn`/`set_dyn`, addresses `tyg_at_sym`/`local`/`val`, typed paths `tyg_at_type`/`field`/`elem`/`index` |
+| **Ops & Control Flow** | `tyg_bin`, `tyg_bin_ovf` (overflow-checked arithmetic), `tyg_un`, `tyg_cmp`, `tyg_convert`, `tyg_select`, `tyg_jump`/`branch`/`branch_table`, blocks `tyg_block_new`/`set`/`current`/`terminated`, structured `tyg_if`/`if_not`/`else`/`endif`, `tyg_loop`/`break`/`continue`/`endloop`, `tyg_switch`/`case`/`default`/`endswitch`, `tyg_ret`/`ret_void`/`ret_mem`, `tyg_trap`/`debug_trap`/`unreachable`, `tyg_proc_begin`/`proc_end`/`proc_section` |
+| **Calls, Atomics, Intrinsics** | `tyg_call` (`tyg_direct`/`tyg_indirect`, `tyg_arg_val`/`tyg_arg_mem`), `tyg_va_start`/`va_arg`/`va_copy`, `tyg_fence`, `tyg_atomic_load`/`store`/`rmw`/`cas`, `tyg_intrin` (`TYG_SQRT`, `BSWAP`, `POPCOUNT`, `CTZ`, `CLZ`, etc.), `long double` (`tyg_ld_bin`/`neg`/`cmp`/`from`/`to`) |
 | **Debug Info** | `tyg_debug_file`, `tyg_loc`, `tyg_debug_proc`, `tyg_scope_begin`/`end`, `tyg_debug_var`, `tyg_debug_param`, `tyg_debug_var_ref`, `tyg_debug_global` |
 
 See [`test/smoke.c`](test/smoke.c) and [`test/cgen.c`](test/cgen.c) for end-to-end examples of every feature.

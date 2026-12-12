@@ -450,7 +450,7 @@ static void build_tls(void) {
 	check(tyg_proc_end(p));
 }
 
-// ELF only: _Thread_local int tg_tls_c = 5; tg_tls_c_alias is an alias of it, made before
+// _Thread_local int tg_tls_c = 5; tg_tls_c_alias is an alias of it, made before
 // tg_tls_c is defined.
 // int tg_tls_alias_bump(void) { return ++tg_tls_c_alias; }
 static void build_tls_alias(void) {
@@ -509,7 +509,7 @@ static void build_protected(void) {
 	check(tyg_proc_end(p));
 }
 
-// Code in the section tg_code, on ELF; elsewhere tyg_proc_section fails and it stays in .text.
+// Code in the section tg_code (__TEXT,tg_code on Mach-O).
 //
 //   static int tg_sec_twice(int x) { return tg_add(x, x); }   // line 60, calls into .text
 //   int tg_sec_fn(int x) {                                    // 62
@@ -529,11 +529,7 @@ static void build_in_section(void) {
 
 	tyg_sym twice = tyg_symbol(m, "tg_sec_twice", TYG_SYM_FUNC);
 	tyg_proc *p = tyg_proc_begin(m, twice, sig);
-	int failed = tyg_proc_section(p, "tg_code");
-	if (failed != !is_elf) {
-		fprintf(stderr, "tyg_proc_section: %s\n", failed ? tyg_error(m) : "no error off ELF");
-		exit(1);
-	}
+	check(tyg_proc_section(p, "tg_code"));
 	tyg_debug_proc(p, "tg_sec_twice", fn_dt, file, 60);
 	tyg_loc(p, file, 60, 1);
 	tyg_arg args[2];
@@ -545,7 +541,7 @@ static void build_in_section(void) {
 	check(tyg_proc_end(p));
 
 	p = tyg_proc_begin(m, tyg_symbol(m, "tg_sec_fn", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
-	if (is_elf) check(tyg_proc_section(p, "tg_code"));
+	check(tyg_proc_section(p, "tg_code"));
 	tyg_debug_proc(p, "tg_sec_fn", fn_dt, file, 62);
 	tyg_loc(p, file, 62, 1);
 	tyg_local xl = tyg_local_new(p, 4, 4);
@@ -580,6 +576,50 @@ static void build_in_section(void) {
 	tyg_loc(p, file, 68, 5);
 	tyg_ret(p, tyg_load(p, TYG_I32, tyg_at_local(y, 0)));
 	check(tyg_proc_end(p));
+}
+
+// Named data sections, aliases, common symbols and a weak reference nothing defines:
+//
+//   __attribute__((section("tg_rw"))) int tg_named_rw = 21;      // "__DATA,tg_rw" on Mach-O
+//   __attribute__((section("tg_rw"))) const int *tg_named_rw_ptr = &tg_named_ro;
+//   __attribute__((section("tg_ro"))) const int tg_named_ro = 22;
+//   __attribute__((section("tg_zero"))) _Alignas(16) char tg_named_zero[32]; // zero filled
+//   extern const int tg_alias_ro __attribute__((alias("tg_named_ro")));
+//   int tg_add_alias(int, int) __attribute__((alias("tg_add")));
+//   long long tg_common_a; int tg_common_b; _Alignas(64) char tg_common_big[16]; // -fcommon
+//   int tg_common_read(void) { return tg_common_b + (int)tg_common_a; }
+//   extern int tg_weak_missing __attribute__((weak));
+//   int *tg_weak_missing_ptr = &tg_weak_missing;                 // NULL once linked
+static void build_named_alias_common(int darwin) {
+	static const int rw = 21, ro = 22;
+	static const long long zero = 0;
+	tyg_sym ro_sym = tyg_symbol(m, "tg_named_ro", TYG_SYM_GLOBAL);
+	tyg_sym alias_ro = tyg_symbol(m, "tg_alias_ro", TYG_SYM_GLOBAL);
+	check(tyg_alias(m, alias_ro, ro_sym)); // before its target is defined
+	char const *rw_name = darwin ? "__DATA,tg_rw" : "tg_rw";
+	check(tyg_data_named(m, tyg_symbol(m, "tg_named_rw", TYG_SYM_GLOBAL), rw_name, TYG_SECF_WRITE, &rw, 4, 4));
+	tyg_sym rw_ptr = tyg_symbol(m, "tg_named_rw_ptr", TYG_SYM_GLOBAL);
+	check(tyg_data_named(m, rw_ptr, rw_name, TYG_SECF_WRITE, &zero, 8, 8));
+	check(tyg_data_reloc(m, rw_ptr, 0, 8, ro_sym, 0));
+	check(tyg_data_named(m, ro_sym, "tg_ro", 0, &ro, 4, 4));
+	check(tyg_data_named(m, tyg_symbol(m, "tg_named_zero", TYG_SYM_GLOBAL), "tg_zero", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, 32, 16));
+	check(tyg_alias(m, tyg_symbol(m, "tg_add_alias", TYG_SYM_FUNC | TYG_SYM_GLOBAL), tyg_symbol(m, "tg_add", 0)));
+
+	tyg_sym ca = tyg_symbol(m, "tg_common_a", TYG_SYM_GLOBAL);
+	tyg_sym cb = tyg_symbol(m, "tg_common_b", TYG_SYM_GLOBAL);
+	check(tyg_common(m, ca, 8, 8));
+	check(tyg_common(m, cb, 4, 4));
+	check(tyg_common(m, tyg_symbol(m, "tg_common_big", TYG_SYM_GLOBAL), 16, 64));
+	tyg_sig *sig = tyg_sig_new(m, i32t(), NULL, 0, 0);
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_common_read", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
+	tyg_val a = tyg_convert(p, TYG_TRUNC, TYG_I32, tyg_load(p, TYG_I64, tyg_at_sym(ca, 0)));
+	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(cb, 0)), a));
+	check(tyg_proc_end(p));
+
+	tyg_sym missing = tyg_symbol(m, "tg_weak_missing", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN | TYG_SYM_WEAK);
+	tyg_sym mptr = tyg_symbol(m, "tg_weak_missing_ptr", TYG_SYM_GLOBAL);
+	check(tyg_data(m, mptr, TYG_SECTION_DATA, &zero, 8, 8));
+	check(tyg_data_reloc(m, mptr, 0, 8, missing, 0));
 }
 
 // On macOS, whose linker takes no 4 byte address in data, tyg_data_reloc fails for one
@@ -931,9 +971,10 @@ int main(int argc, char **argv) {
 	build_bigalloca();
 	build_tls();
 	build_ext_weak();
-	if (is_elf) build_tls_alias();
+	build_tls_alias();
 	if (!windows) build_protected();
-	if (!windows) build_in_section();
+	build_in_section();
+	build_named_alias_common(t.os == TYG_OS_DARWIN);
 	build_node_sum();
 	build_copy_fwd();
 	build_pair();

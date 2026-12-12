@@ -2,8 +2,12 @@
 // CodeView debug info (codeview.c).
 //
 // The object goes into a byte buffer, which api.c writes to the file.
+//
+// A named section (tyg_data_named, tyg_proc_section) keeps its name as it is, so the
+// linker's $ grouping applies: ".CRT$XCU" holds constructors, sorted after ".CRT$XCA".
 
-typedef u8 tgCoffSec;
+// one of the fixed sections below, or tgCoff_COUNT + the index of a named section
+typedef u16 tgCoffSec;
 enum {
 	tgCoff_Text,
 	tgCoff_Rdata,
@@ -42,15 +46,17 @@ typedef struct tgCoffReloc {
 TG_ARRAY(tgCoffRelocArray, tgCoffReloc);
 
 typedef struct tgCoffWriter {
-	tgModule *       m;
-	tgBytes          sec[tgCoff_COUNT];
-	tgCoffRelocArray relocs[tgCoff_COUNT];
-	i64              bss_size;
-	i64              tbss_base;   // .tbss follows .tdata in .tls$
-	i64              align[tgCoff_COUNT];
+	tgModule *         m;
+	isize              nsec;        // tgCoff_COUNT and the named sections
+	tgBytes *          sec;         // nsec of each
+	tgCoffRelocArray * relocs;
+	i64 *              align;
+	i64                bss_size;
+	i64                tbss_base;   // .tbss follows .tdata in .tls$
 } tgCoffWriter;
 
 TG_INTERNAL tgCoffSec tg_coff_section_of(tgSection s) {
+	if (s >= tgSection_COUNT) return (tgCoffSec)(tgCoff_COUNT + (s - tgSection_COUNT));
 	switch (s) {
 	case tgSection_Text:   return tgCoff_Text;
 	case tgSection_Rodata: return tgCoff_Rdata;
@@ -119,7 +125,7 @@ TG_INTERNAL void tg_coff_dwarf(tgCoffWriter *w) {
 			tgCoffReloc r;
 			r.offset = (u32)a->offset;
 			r.sym = -1;
-			r.sym_section = tgCoff_Text;
+			r.sym_section = a->sym < 0 ? tg_coff_section_of(a->section) : tgCoff_Text;
 			r.type = TG_IMAGE_REL_AMD64_ADDR64;
 			i64 addend = a->addend;
 			if (a->sym >= 0) {
@@ -136,6 +142,12 @@ TG_INTERNAL void tg_coff_dwarf(tgCoffWriter *w) {
 			tg_coff_write_addend(w, in, r.offset, r.type, addend);
 			tg_array_add(&w->relocs[in], r);
 		}
+	}
+	// the base addresses of the range lists of code in named sections
+	for (isize i = 0; i < d.ranges_addrs.count; i++) {
+		tgDwarfAddr const *a = &d.ranges_addrs.data[i];
+		tg_coff_write_addend(w, tgCoff_DebugRanges, (u32)a->offset, TG_IMAGE_REL_AMD64_ADDR64, a->addend);
+		tg_coff_add_reloc(w, tgCoff_DebugRanges, (u32)a->offset, tg_coff_section_of(a->section), TG_IMAGE_REL_AMD64_ADDR64);
 	}
 	// the section buffers moved to w->sec
 	memset(&d.abbrev, 0, sizeof(d.abbrev));
@@ -221,8 +233,9 @@ TG_INTERNAL void tg_coff_unwind(tgCoffWriter *w) {
 		tgb_u32(pdata, (u32)pd->start);
 		tgb_u32(pdata, (u32)pd->end);
 		tgb_u32(pdata, info_at);
-		tg_coff_add_reloc(w, tgCoff_Pdata, at + 0, tgCoff_Text, TG_IMAGE_REL_AMD64_ADDR32NB);
-		tg_coff_add_reloc(w, tgCoff_Pdata, at + 4, tgCoff_Text, TG_IMAGE_REL_AMD64_ADDR32NB);
+		tgCoffSec code = tg_coff_section_of((tgSection)pd->section);
+		tg_coff_add_reloc(w, tgCoff_Pdata, at + 0, code, TG_IMAGE_REL_AMD64_ADDR32NB);
+		tg_coff_add_reloc(w, tgCoff_Pdata, at + 4, code, TG_IMAGE_REL_AMD64_ADDR32NB);
 		tg_coff_add_reloc(w, tgCoff_Pdata, at + 8, tgCoff_Xdata, TG_IMAGE_REL_AMD64_ADDR32NB);
 	}
 }
@@ -289,11 +302,58 @@ typedef struct tgCoffSecHdr {
 
 typedef char tg_coff_sechdr_is_40_bytes[sizeof(tgCoffSecHdr) == 40 ? 1 : -1];
 
+// The flags (characteristics) of a section, but for its alignment.
+TG_INTERNAL u32 tg_coff_section_flags(tgModule *m, isize i) {
+	u32 const CNT_CODE = 0x20, CNT_INIT = 0x40, CNT_UNINIT = 0x80, LNK_INFO = 0x200, LNK_REMOVE = 0x800;
+	u32 const DISCARDABLE = 0x02000000, MEM_EXEC = 0x20000000, MEM_READ = 0x40000000, MEM_WRITE = 0x80000000;
+	if (i >= tgCoff_COUNT) {
+		u32 f = m->named_sections.data[i - tgCoff_COUNT].flags;
+		if (f & TYG_SECF_EXEC) return CNT_CODE | MEM_EXEC | MEM_READ;
+		return ((f & TYG_SECF_ZERO) ? CNT_UNINIT : CNT_INIT) | MEM_READ | ((f & TYG_SECF_WRITE) ? MEM_WRITE : 0);
+	}
+	switch (i) {
+	case tgCoff_Text:    return CNT_CODE | MEM_EXEC | MEM_READ;
+	case tgCoff_Rdata:   return CNT_INIT | MEM_READ;
+	case tgCoff_Data:    return CNT_INIT | MEM_READ | MEM_WRITE;
+	case tgCoff_Bss:     return CNT_UNINIT | MEM_READ | MEM_WRITE;
+	case tgCoff_Tls:     return CNT_INIT | MEM_READ | MEM_WRITE;
+	case tgCoff_Pdata:   return CNT_INIT | MEM_READ;
+	case tgCoff_Xdata:   return CNT_INIT | MEM_READ;
+	case tgCoff_Drectve: return LNK_INFO | LNK_REMOVE;
+	default:             return CNT_INIT | MEM_READ | DISCARDABLE; // CodeView and DWARF
+	}
+}
+
+// Adds a directive to .drectve, with the name in quotes when it needs them.
+TG_INTERNAL void tg_coff_directive(tgBytes *d, char const *option, tgString name) {
+	tgb_bytes(d, option, (isize)strlen(option));
+	if (tg_coff_needs_quotes(name)) {
+		tgb_u8(d, '"'); tgb_bytes(d, name.text, name.len); tgb_u8(d, '"');
+	} else {
+		tgb_bytes(d, name.text, name.len);
+	}
+}
+
 TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	tgCoffWriter w;
 	memset(&w, 0, sizeof(w));
 	w.m = m;
-	for (isize i = 0; i < tgCoff_COUNT; i++) w.align[i] = 1;
+	isize named_count = m->named_sections.count;
+	isize nsec = tgCoff_COUNT + named_count;
+	w.nsec = nsec;
+	w.sec = (tgBytes *)calloc((usize)nsec, sizeof(tgBytes));
+	w.relocs = (tgCoffRelocArray *)calloc((usize)nsec, sizeof(tgCoffRelocArray));
+	w.align = (i64 *)calloc((usize)nsec, sizeof(i64));
+	tgCoffOutRelocArray *out_relocs = (tgCoffOutRelocArray *)calloc((usize)nsec, sizeof(tgCoffOutRelocArray));
+	tgString *names = (tgString *)calloc((usize)nsec, sizeof(tgString));
+	i16 *number = (i16 *)calloc((usize)nsec, sizeof(i16));
+	bool *keep = (bool *)calloc((usize)nsec, sizeof(bool));
+	i64 *raw_size = (i64 *)calloc((usize)nsec, sizeof(i64)); // the size of the zero filled ones
+	u32 *section_sym = (u32 *)calloc((usize)nsec, sizeof(u32));
+	isize *section_sym_pos = (isize *)calloc((usize)nsec, sizeof(isize));
+	tgCoffSecHdr *headers = (tgCoffSecHdr *)calloc((usize)nsec, sizeof(tgCoffSecHdr));
+	TG_ASSERT(w.sec && w.relocs && w.align && out_relocs && names && number && keep && raw_size && section_sym && section_sym_pos && headers);
+	for (isize i = 0; i < nsec; i++) w.align[i] = 1;
 	{
 		static tgSection const from[4] = {tgSection_Text, tgSection_Rodata, tgSection_Data, tgSection_TData};
 		static tgCoffSec const to[4] = {tgCoff_Text, tgCoff_Rdata, tgCoff_Data, tgCoff_Tls};
@@ -316,6 +376,19 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	w.align[tgCoff_Xdata] = 4;
 	w.align[tgCoff_DebugS] = 4;
 	w.align[tgCoff_DebugT] = 4;
+	raw_size[tgCoff_Bss] = w.bss_size;
+	// the named sections; code is aligned like .text
+	for (isize k = 0; k < named_count; k++) {
+		tgNamedSection const *ns = &m->named_sections.data[k];
+		isize i = tgCoff_COUNT + k;
+		names[i] = ns->name;
+		w.align[i] = tg_max(ns->align, (ns->flags & TYG_SECF_EXEC) ? (i64)16 : (i64)1);
+		if (ns->flags & TYG_SECF_ZERO) {
+			raw_size[i] = ns->nobits_size;
+		} else {
+			tgb_bytes(&w.sec[i], ns->bytes.data, ns->bytes.count);
+		}
+	}
 
 	tg_coff_unwind(&w);
 	if (tg_debug_codeview(m)) {
@@ -329,29 +402,34 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		tgSymbol const *s = &m->symbols.data[i];
 		if ((s->flags & tgSymbolFlag_Export) == 0 || s->section == tgSection_Undef) continue;
 		tgBytes *d = &w.sec[tgCoff_Drectve];
-		tgb_bytes(d, " -export:", 9); // the MinGW spelling, which link and lld also take
-		if (tg_coff_needs_quotes(s->name)) {
-			tgb_u8(d, '"'); tgb_bytes(d, s->name.text, s->name.len); tgb_u8(d, '"');
-		} else {
-			tgb_bytes(d, s->name.text, s->name.len);
-		}
+		tg_coff_directive(d, " -export:", s->name); // the MinGW spelling, which link and lld also take
 		if ((s->flags & tgSymbolFlag_Func) == 0) tgb_bytes(d, ",data", 5);
+	}
+	// A common symbol gets the alignment of its size, up to 32 bytes, from link and lld-link;
+	// a larger one needs -aligncomm, which lld-link and GNU ld take, like clang's for MinGW.
+	for (isize i = 0; i < m->symbols.count; i++) {
+		tgSymbol const *s = &m->symbols.data[i];
+		if (s->common_align == 0 || s->common_align <= tg_min(tg_next_pow2(s->size), (i64)32)) continue;
+		tgBytes *d = &w.sec[tgCoff_Drectve];
+		tg_coff_directive(d, " -aligncomm:", s->name);
+		char buf[8];
+		u32 log = 0;
+		while (((i64)1 << log) < s->common_align) log++;
+		snprintf(buf, sizeof(buf), ",%u", (unsigned)log);
+		tgb_bytes(d, buf, (isize)strlen(buf));
 	}
 
 	// which sections exist, numbered from 1
-	static char const *const names[tgCoff_COUNT] = {".text", ".rdata", ".data", ".bss", ".tls$", ".pdata", ".xdata", ".drectve", ".debug$S", ".debug$T",
+	static char const *const fixed_names[tgCoff_COUNT] = {".text", ".rdata", ".data", ".bss", ".tls$", ".pdata", ".xdata", ".drectve", ".debug$S", ".debug$T",
 		".debug_abbrev", ".debug_info", ".debug_line", ".debug_ranges"};
-	i16 number[tgCoff_COUNT];
-	bool keep[tgCoff_COUNT];
+	for (isize i = 0; i < tgCoff_COUNT; i++) names[i] = tg_str(fixed_names[i]);
 	i16 section_count = 0;
-	memset(number, 0, sizeof(number));
-	memset(keep, 0, sizeof(keep));
 	for (isize i = 0; i < m->symbols.count; i++) {
 		tgSymbol const *s = &m->symbols.data[i];
 		if (s->section != tgSection_Undef) keep[tg_coff_section_of(s->section)] = true;
 	}
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
-		bool present = keep[i] || (i == tgCoff_Bss ? w.bss_size > 0 : w.sec[i].count > 0);
+	for (isize i = 0; i < nsec; i++) {
+		bool present = keep[i] || w.sec[i].count > 0 || raw_size[i] > 0;
 		if (i == tgCoff_Text) present = true;
 		if (present) number[i] = ++section_count;
 	}
@@ -359,21 +437,18 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	// symbols: section symbols, then the module's
 	tgCoffSymArray syms;
 	memset(&syms, 0, sizeof(syms));
-	tg_array_reserve(&syms, m->symbols.count + 64);
+	tg_array_reserve(&syms, m->symbols.count + nsec + 64);
 	u32 sym_count = 0; // with aux records
-	u32 section_sym[tgCoff_COUNT];
-	isize section_sym_pos[tgCoff_COUNT];
-	memset(section_sym, 0, sizeof(section_sym));
-	for (isize i = 0; i < tgCoff_COUNT; i++) section_sym_pos[i] = -1;
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
+	for (isize i = 0; i < nsec; i++) section_sym_pos[i] = -1;
+	for (isize i = 0; i < nsec; i++) {
 		if (number[i] == 0) continue;
 		tgCoffSym s;
 		memset(&s, 0, sizeof(s));
-		s.name = tg_str(names[i]);
+		s.name = names[i];
 		s.section = number[i];
 		s.storage_class = 3; // static
 		s.aux_count = 1;
-		u32 length = (u32)(i == tgCoff_Bss ? w.bss_size : w.sec[i].count);
+		u32 length = (u32)(raw_size[i] > 0 ? raw_size[i] : w.sec[i].count);
 		s.aux[0] = (u8)length; s.aux[1] = (u8)(length >> 8); s.aux[2] = (u8)(length >> 16); s.aux[3] = (u8)(length >> 24);
 		u16 num = (u16)number[i];
 		s.aux[12] = (u8)num; s.aux[13] = (u8)(num >> 8);
@@ -386,7 +461,7 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	i64 *sym_index = (i64 *)calloc((usize)tg_max(m->symbols.count, (isize)1), sizeof(i64));
 	TG_ASSERT(referenced != NULL && sym_index != NULL);
 	for (isize i = 0; i < m->relocs.count; i++) referenced[m->relocs.data[i].sym] = true;
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
+	for (isize i = 0; i < nsec; i++) {
 		for (isize k = 0; k < w.relocs[i].count; k++) if (w.relocs[i].data[k].sym >= 0) referenced[w.relocs[i].data[k].sym] = true;
 	}
 
@@ -395,43 +470,54 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		tgSymbol const *s = &m->symbols.data[i];
 		sym_index[i] = -1;
 		bool undef = s->section == tgSection_Undef;
+		bool common = undef && s->common_align != 0;
 		// a local is referenced through its section symbol; an undefined symbol is external anyway
 		if ((s->flags & tgSymbolFlag_Global) == 0 && !undef) continue;
-		if (undef && !referenced[i]) continue;
+		if (undef && !common && !referenced[i]) continue;
 		tgCoffSym cs;
 		memset(&cs, 0, sizeof(cs));
 		cs.name = s->name;
 		cs.type = (s->flags & tgSymbolFlag_Func) ? 0x20 : 0;
 		cs.storage_class = 2; // external
-		if (!undef) {
+		if (common) {
+			cs.value = (u32)s->size; // undefined with a size: common
+		} else if (!undef) {
 			cs.section = number[tg_coff_section_of(s->section)];
 			cs.value = (u32)tg_coff_symbol_offset(&w, s);
 		}
-		if (!undef && (s->flags & tgSymbolFlag_Weak)) {
-			// a weak definition: a weak external that falls back to a uniquely named default, like LLVM's
-			tgCoffSym def = cs;
-			isize len = 6 + s->name.len + 9 + weak_suffix.len;
-			char *name = (char *)tg_arena_alloc(&m->arena, len + 1, 1);
-			snprintf(name, (usize)len + 1, ".weak.%.*s.default.%.*s", (int)s->name.len, s->name.text, (int)weak_suffix.len, weak_suffix.text);
-			def.name = tg_str_make(name, len);
-			u32 def_index = tg_coff_add_sym(&syms, &sym_count, &def);
-			tgCoffSym weak;
-			memset(&weak, 0, sizeof(weak));
-			weak.name = s->name;
-			weak.type = cs.type;
-			weak.storage_class = 105; // weak external
-			weak.aux_count = 1;
-			tg_put_u32(weak.aux + 0, def_index);
-			tg_put_u32(weak.aux + 4, 3); // search_alias
-			sym_index[i] = tg_coff_add_sym(&syms, &sym_count, &weak);
-		} else {
+		if (common || !(s->flags & tgSymbolFlag_Weak)) {
 			sym_index[i] = tg_coff_add_sym(&syms, &sym_count, &cs);
+			continue;
+		}
+		// A weak symbol is a weak external that falls back to a uniquely named default, like
+		// LLVM's: the definition, or for a weak reference the absolute address 0.
+		tgCoffSym def = cs;
+		isize len = 6 + s->name.len + 9 + weak_suffix.len;
+		char *name = (char *)tg_arena_alloc(&m->arena, len + 1, 1);
+		snprintf(name, (usize)len + 1, ".weak.%.*s.default.%.*s", (int)s->name.len, s->name.text, (int)weak_suffix.len, weak_suffix.text);
+		def.name = tg_str_make(name, len);
+		tgCoffSym weak;
+		memset(&weak, 0, sizeof(weak));
+		weak.name = s->name;
+		weak.type = cs.type;
+		weak.storage_class = 105; // weak external
+		weak.aux_count = 1;
+		tg_put_u32(weak.aux + 4, 3); // search_alias
+		if (undef) {
+			// the weak external, then its default, as clang orders them
+			def.section = -1; // IMAGE_SYM_ABSOLUTE
+			def.value = 0;
+			def.type = 0;
+			tg_put_u32(weak.aux + 0, sym_count + 2);
+			sym_index[i] = tg_coff_add_sym(&syms, &sym_count, &weak);
+			tg_coff_add_sym(&syms, &sym_count, &def);
+		} else {
+			tg_put_u32(weak.aux + 0, tg_coff_add_sym(&syms, &sym_count, &def));
+			sym_index[i] = tg_coff_add_sym(&syms, &sym_count, &weak);
 		}
 	}
 
 	// relocations, with the addend written into the section's bytes
-	tgCoffOutRelocArray out_relocs[tgCoff_COUNT];
-	memset(out_relocs, 0, sizeof(out_relocs));
 	tgBytes strtab;
 	memset(&strtab, 0, sizeof(strtab));
 	bool ok = true;
@@ -473,7 +559,7 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		o.type = type;
 		tg_array_add(&out_relocs[in], o);
 	}
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
+	for (isize i = 0; i < nsec; i++) {
 		if (number[i] == 0) continue;
 		// the section symbol's aux record carries the count
 		u16 nrel = (u16)tg_min(out_relocs[i].count + w.relocs[i].count, (isize)0xffff);
@@ -502,55 +588,37 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	{
 		// the whole size: sections with their padding and relocations, symbols, strings
 		isize total = header_size + 4 + (isize)sym_count*18 + 4;
-		for (isize i = 0; i < tgCoff_COUNT; i++) {
-			if (number[i] != 0) total += w.sec[i].count + 16 + (out_relocs[i].count + 1)*10 + 2;
+		for (isize i = 0; i < nsec; i++) {
+			if (number[i] != 0) total += w.sec[i].count + 16 + (out_relocs[i].count + 1)*10 + 2 + names[i].len + 1;
 		}
 		for (isize k = 0; k < syms.count; k++) {
 			if (syms.data[k].name.len > 8) total += syms.data[k].name.len + 1;
 		}
-		for (isize i = 0; i < tgCoff_COUNT; i++) total += (isize)strlen(names[i]) + 1;
 		tg_array_reserve(out, total);
 	}
 	tg_array_resize(out, header_size);
 
 	isize sh_at = 20;
-	u32 const CNT_CODE = 0x20, CNT_INIT = 0x40, CNT_UNINIT = 0x80, LNK_INFO = 0x200, LNK_REMOVE = 0x800;
-	u32 const NRELOC_OVFL = 0x01000000, DISCARDABLE = 0x02000000, MEM_EXEC = 0x20000000, MEM_READ = 0x40000000, MEM_WRITE = 0x80000000;
-	tgCoffSecHdr headers[tgCoff_COUNT];
-	memset(headers, 0, sizeof(headers));
+	u32 const NRELOC_OVFL = 0x01000000;
 	// the string table, of the section and symbol names longer than 8 bytes
 	tgb_u32(&strtab, 0);
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
+	for (isize i = 0; i < nsec; i++) {
 		if (number[i] == 0) continue;
 		tgCoffSecHdr *h = &headers[i];
-		tgString n = tg_str(names[i]);
+		tgString n = names[i];
 		if (n.len <= 8) {
 			memmove(h->name, n.text, (usize)n.len);
 		} else {
 			// "/" and the offset in decimal, like .debug_info in MinGW's objects
-			char buf[9];
+			char buf[16];
 			snprintf(buf, sizeof(buf), "/%u", (unsigned)strtab.count);
-			memmove(h->name, buf, strlen(buf));
+			memmove(h->name, buf, tg_min((isize)strlen(buf), (isize)8));
 			tgb_bytes(&strtab, n.text, n.len);
 			tgb_u8(&strtab, 0);
 		}
-		u32 flags = 0;
-		switch (i) {
-		case tgCoff_Text:    flags = CNT_CODE | MEM_EXEC | MEM_READ; break;
-		case tgCoff_Rdata:   flags = CNT_INIT | MEM_READ; break;
-		case tgCoff_Data:    flags = CNT_INIT | MEM_READ | MEM_WRITE; break;
-		case tgCoff_Bss:     flags = CNT_UNINIT | MEM_READ | MEM_WRITE; break;
-		case tgCoff_Tls:     flags = CNT_INIT | MEM_READ | MEM_WRITE; break;
-		case tgCoff_Pdata:   flags = CNT_INIT | MEM_READ; break;
-		case tgCoff_Xdata:   flags = CNT_INIT | MEM_READ; break;
-		case tgCoff_Drectve: flags = LNK_INFO | LNK_REMOVE; break;
-		case tgCoff_DebugS:  flags = CNT_INIT | MEM_READ | DISCARDABLE; break;
-		case tgCoff_DebugT:  flags = CNT_INIT | MEM_READ | DISCARDABLE; break;
-		default:             flags = CNT_INIT | MEM_READ | DISCARDABLE; break; // DWARF
-		}
-		flags |= tg_coff_align_flag(w.align[i]);
-		if (i == tgCoff_Bss) {
-			h->size_of_raw_data = (u32)w.bss_size;
+		u32 flags = tg_coff_section_flags(m, i) | tg_coff_align_flag(w.align[i]);
+		if (raw_size[i] > 0 || i == tgCoff_Bss) {
+			h->size_of_raw_data = (u32)raw_size[i];
 		} else {
 			tgb_align(out, 16, 0);
 			h->pointer_to_raw_data = w.sec[i].count > 0 ? (u32)out->count : 0;
@@ -580,7 +648,7 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		}
 		h->characteristics = flags;
 	}
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
+	for (isize i = 0; i < nsec; i++) {
 		if (number[i] == 0) continue;
 		u8 *p = out->data + sh_at + 40*(number[i]-1);
 		tgCoffSecHdr const *h = &headers[i];
@@ -633,10 +701,21 @@ done:
 	tg_array_free(&syms);
 	free(referenced);
 	free(sym_index);
-	for (isize i = 0; i < tgCoff_COUNT; i++) {
+	for (isize i = 0; i < nsec; i++) {
 		tg_array_free(&w.sec[i]);
 		tg_array_free(&w.relocs[i]);
 		tg_array_free(&out_relocs[i]);
 	}
+	free(w.sec);
+	free(w.relocs);
+	free(w.align);
+	free(out_relocs);
+	free(names);
+	free(number);
+	free(keep);
+	free(raw_size);
+	free(section_sym);
+	free(section_sym_pos);
+	free(headers);
 	return ok;
 }

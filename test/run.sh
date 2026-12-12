@@ -34,6 +34,10 @@ case "$(uname -s)" in
 MINGW*|MSYS*) cc=${CC:-gcc}; mainflags="-mlong-double-64"; libs="-lm" ;;
 *) cc=${CC:-cc}; mainflags=""; libs="-lpthread -lm" ;;
 esac
+# smoke's object refers weakly to tg_weak_missing, which nothing defines: ld64 wants it allowed
+case "$(uname -s)" in
+Darwin) libs="$libs -Wl,-U,_tg_weak_missing" ;;
+esac
 failed=0
 ran=""
 skipped=""
@@ -61,6 +65,22 @@ $cc -std=c99 -Wall -DTG_CHECK_IR -Iinclude test/smoke.c src/tinygen.c -o "$out/s
 $cc -std=c99 -Wall -DTG_CHECK_IR -Iinclude test/abi.c src/tinygen.c -o "$out/abi"
 $cc -std=c99 -O2 -Wall -DTG_CHECK_IR -Iinclude test/bench.c src/tinygen.c -o "$out/bench"
 $cc -std=c99 -Wall -DTG_CHECK_IR -Iinclude test/cgen.c src/tinygen.c -o "$out/cgen"
+$cc -std=c99 -Wall -DTG_CHECK_IR -Iinclude test/frame.c src/tinygen.c -o "$out/frame"
+$cc -std=c99 -Wall -Wextra -DTG_CHECK_IR -Iinclude test/coverage.c src/tinygen.c -o "$out/coverage"
+
+# Bad input must fail cleanly, not overflow or loop (the sanitizers catch those where the compiler has them).
+echo "running the limits tests"
+$cc -std=c99 -Wall -g -Iinclude test/limits.c src/tinygen.c -o "$out/limits"
+"$out/limits" || failed=1
+$cc -std=c99 -Wall -g -Iinclude test/unsupported.c src/tinygen.c -o "$out/unsupported"
+"$out/unsupported" || failed=1
+case "$(uname -s)" in
+MINGW*|MSYS*) ;;
+*)
+	$cc -std=c99 -Wall -g -D_POSIX_C_SOURCE=200809L test/grow.c -o "$out/grow"
+	"$out/grow" || failed=1
+	;;
+esac
 
 # Every object, written to a fixed path, since an object records the path it was written to.
 echo "emitting the objects"
@@ -79,13 +99,20 @@ done
 for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
 	emit "bench-$t" "$out/bench" "$out/obj/bench-$t.o" "$t" 2000 2000
 done
+for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
+	emit "coverage-$t" "$out/coverage" "$out/obj/coverage-$t.o" "$t"
+done
 # the host's objects once more with TYG_OPT_FAST, for the same mains
 if [ -n "$host" ]; then
-	for g in smoke abi cgen; do
+	for g in smoke abi cgen coverage; do
 		emit "$g-$host-fast" "$out/$g" "$out/obj/$g-$host-fast.o" "$host" fast
 	done
 	emit "bench-$host-fast" "$out/bench" "$out/obj/bench-$host-fast.o" "$host" 2000 2000 fast
 fi
+# frames: the refusals of every target run inside the generator, whose host object holds the large frames
+for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
+	emit "frame-$t" "$out/frame" "$out/obj/frame-$t.o" "$t"
+done
 # an undefined symbol nothing refers to stays out of the object, like a C compiler's unused extern
 for o in "$out"/obj/smoke-*.o; do
 	! grep -a -q tg_unused_extern "$o" || fail "$(basename "$o") lists an unused extern"
@@ -98,6 +125,7 @@ emit cgen-c "$out/cgen" "$out/obj/cgen-c.c" c
 emit smoke-c "$out/smoke" "$out/obj/smoke-c.c" c
 emit abi-c "$out/abi" "$out/obj/abi-c.c" c
 emit bench-c "$out/bench" "$out/obj/bench-c.c" c 2000 2000
+emit coverage-c "$out/coverage" "$out/obj/coverage-c.c" c
 # x86-64 C, for its x87 long double, when arm64 macOS can run it under Rosetta
 if [ "$host" = macos-arm64 ] && arch -x86_64 /usr/bin/true 2> /dev/null; then
 	emit cgen-c-macos-x64 "$out/cgen" "$out/obj/cgen-c-macos-x64.c" c-macos-x64
@@ -127,8 +155,8 @@ fi
 run_native() {
 	t=$1
 	flags=$2
-	echo "linking and running smoke and abi for $t at -O0 and -O2"
-	for test in smoke abi; do
+	echo "linking and running smoke, abi and coverage for $t at -O0 and -O2"
+	for test in smoke abi coverage; do
 		for o in -O0 -O2; do
 			bin="$out/$test-$t$o"
 			# shellcheck disable=SC2086
@@ -140,6 +168,23 @@ run_native() {
 			"$bin" > "$bin.log" 2>&1 || { cat "$bin.log"; fail "run $test $t $o"; }
 		done
 	done
+	case "$t" in
+	windows) ;; # frame_main.c uses pthreads
+	*-fast) ;;
+	*)
+		echo "linking and running frame for $t"
+		for o in -O0 -O2; do
+			bin="$out/frame-$t$o"
+			# shellcheck disable=SC2086
+			if ! $cc $o $flags test/frame_main.c "$out/obj/frame-$t.o" -o "$bin" $libs > "$bin.log" 2>&1; then
+				cat "$bin.log"
+				fail "link frame $t $o"
+				continue
+			fi
+			"$bin" > "$bin.log" 2>&1 || { cat "$bin.log"; fail "run frame $t $o"; }
+		done
+		;;
+	esac
 	ran="$ran $t"
 }
 
@@ -268,6 +313,12 @@ if [ -f "$out/obj/cgen-c.c" ]; then
 	run_cgen c-O2 -O2 "$out/obj/cgen-c.c"
 	ubsan="-O1 -fsanitize=undefined -fno-sanitize-recover=undefined"
 	echo "int main(void) { return 0; }" > "$out/ubsan-probe.c"
+	# cc_two_sigs calls one symbol as two signatures on purpose; clang 21's function check refuses that
+	echo "int main(void) { return 0; }" > "$out/ubsan-fn-probe.c"
+	# shellcheck disable=SC2086
+	if $cc $ubsan -fno-sanitize=function "$out/ubsan-fn-probe.c" -o "$out/ubsan-fn-probe" > /dev/null 2>&1; then
+		ubsan="$ubsan -fno-sanitize=function"
+	fi
 	# shellcheck disable=SC2086
 	if $cc $ubsan "$out/ubsan-probe.c" -o "$out/ubsan-probe" > /dev/null 2>&1; then
 		run_cgen c-ubsan "$ubsan" "$out/obj/cgen-c.c"
@@ -290,14 +341,14 @@ fi
 
 # run_c_suite name main extra_flags: compiles the generator's C output, where a warning fails
 # it, at -O0 and -O2, links it with its main like run_native does, and runs it. bench has no
-# main: its C is compiled only.
+# main: its C is compiled only. $4 is for the compile alone.
 run_c_suite() {
 	src="$out/obj/$1-c.c"
 	[ -f "$src" ] || return 0
 	for o in -O0 -O2; do
 		bin="$out/$1-c$o"
 		# shellcheck disable=SC2086
-		if ! $cc -std=c99 -Wall -Wextra $o -c "$src" -o "$bin.o" > "$bin.log" 2>&1 || [ -s "$bin.log" ]; then
+		if ! $cc -std=c99 -Wall -Wextra $o ${4:-} -c "$src" -o "$bin.o" > "$bin.log" 2>&1 || [ -s "$bin.log" ]; then
 			cat "$bin.log"
 			fail "compile $1 c$o"
 			continue
@@ -314,11 +365,200 @@ run_c_suite() {
 }
 if [ -f "$out/obj/smoke-c.c" ]; then
 	echo "compiling and running smoke, abi and bench from their C output at -O0 and -O2"
-	run_c_suite smoke test/smoke_main.c ""
+	# smoke names a data symbol .Lmsg, an assembler local: clang's AddressSanitizer renames a global it
+	# instruments to .Lmsg.<hash> and the assembler then reports an undefined temporary symbol
+	run_c_suite smoke test/smoke_main.c "" -fno-sanitize=address
 	run_c_suite abi test/abi_main.c -DTG_FAR_COUNT=2500 # see build_far in abi.c
-	run_c_suite bench "" ""
+	run_c_suite coverage test/coverage_main.c ""
+	# bench's 2000 procedures call each other in cycles: clang's inliner needs minutes and gigabytes
+	# for them at -O2 (gcc takes seconds), and a compile that only checks for warnings needs no inlining
+	run_c_suite bench "" "" -fno-inline
 fi
 echo "the C checks took $(($(date +%s) - c_start)) s"
+
+# llvm_tool name: the path of llvm-<name>, from PATH or an LLVM install directory
+llvm_tool() {
+	command -v "llvm-$1" 2> /dev/null && return 0
+	found=""
+	for d in /usr/lib/llvm-*/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+		[ -x "$d/llvm-$1" ] && found="$d/llvm-$1" # the glob is sorted: the last is the newest
+	done
+	[ -n "$found" ] && echo "$found"
+}
+
+# Every object of every target, read back by LLVM's tools: the object parses with no error, has its
+# symbols and relocations, its DWARF verifies and its CodeView reads, and the visibilities and section
+# flags are the ones coverage.c asked for. A missing tool skips its checks with a message.
+readobj=$(llvm_tool readobj) || readobj=""
+objdump=$(llvm_tool objdump) || objdump=""
+dwarfdump=$(llvm_tool dwarfdump) || dwarfdump=""
+pdbutil=$(llvm_tool pdbutil) || pdbutil=""
+objcopy=$(llvm_tool objcopy) || objcopy=""
+v="$out/validate"
+mkdir -p "$v"
+
+# expect label actual expected
+expect() {
+	[ "$2" = "$3" ] || fail "$1: got '$2', want '$3'"
+}
+
+# check_object file prefix symbols...: readobj and objdump accept it, and each symbol is in it
+check_object() {
+	obj=$1
+	prefix=$2
+	shift 2
+	b=$(basename "$obj")
+	if ! "$readobj" --file-headers --sections --symbols --relocations "$obj" > "$v/$b.readobj" 2>&1 ||
+		grep -qiE 'error|warning' "$v/$b.readobj"; then
+		fail "llvm-readobj on $b"
+		grep -iE 'error|warning' "$v/$b.readobj" | head -n 3
+		return 0
+	fi
+	if ! "$objdump" -d -r "$obj" > "$v/$b.objdump" 2>&1 || grep -qiE 'error|warning' "$v/$b.objdump" || [ ! -s "$v/$b.objdump" ]; then
+		fail "llvm-objdump on $b"
+		grep -iE 'error|warning' "$v/$b.objdump" | head -n 3
+		return 0
+	fi
+	for sym in "$@"; do
+		grep -qE "^ +Name: $prefix$sym( |\$)" "$v/$b.readobj" || fail "$b: no symbol $sym"
+	done
+	relocs=$(grep -cE 'R_X86_64_|R_AARCH64_|IMAGE_REL_|ARM64_RELOC_|X86_64_RELOC_' "$v/$b.readobj" || true)
+	[ "$relocs" -gt 0 ] || fail "$b: no relocations"
+}
+
+# elf_sections file: "name type flags" of the tg_ sections, from readelf
+elf_sections() {
+	readelf -SW "$1" | sed 's/^ *\[ *[0-9]*\] *//' | awk '$1 ~ /^\.tg_/ { print $1, $2, $7 }'
+}
+# elf_symbols file: "name bind visibility" of the tg_vis symbols
+elf_symbols() {
+	readelf -sW "$1" | awk '$8 ~ /^tg_vis_/ { print $8, $5, $6 }'
+}
+# macho_symbols file: "name private-extern" of the tg_vis symbols
+macho_symbols() {
+	"$readobj" --symbols "$1" | awk '/^  Symbol \{/ { name = ""; priv = "no" } $1 == "Name:" { name = $2 } /PrivateExtern/ { priv = "yes" }
+		/^  \}/ { if (name ~ /^_tg_vis_/) print name, priv }'
+}
+# macho_sections file: "name segment type attributes" of the tg_ sections
+macho_sections() {
+	"$readobj" --sections "$1" | awk '/^  Section \{/ { n = ""; seg = ""; t = ""; a = "" } $1 == "Name:" { n = $2 } $1 == "Segment:" { seg = $2 }
+		$1 == "Type:" { t = $2 } $1 == "Attributes" { a = $3 } /^  \}/ { if (n ~ /^tg_/) print n, seg, t, a }'
+}
+# coff_sections file: "name characteristics" of the tg_ sections
+coff_sections() {
+	"$readobj" --sections "$1" | awk '$1 == "Name:" { n = $2 } $1 == "Characteristics" { print n, $3 }' | grep '^tg_'
+}
+
+check_flags() {
+	c="$out/obj/coverage-$1.o"
+	case "$1" in
+	linux-*)
+		if command -v readelf > /dev/null 2>&1; then
+			expect "$1 section flags" "$(elf_sections "$c" | LC_ALL=C sort | tr '\n' ';')" \
+				".tg_ro PROGBITS A;.tg_rw PROGBITS WA;.tg_rwtls PROGBITS WAT;.tg_rwzero NOBITS WA;.tg_tls PROGBITS AT;.tg_tlszero NOBITS WAT;.tg_x PROGBITS AX;.tg_zero NOBITS A;"
+			expect "$1 symbol visibility" "$(elf_symbols "$c" | LC_ALL=C sort | tr '\n' ';')" \
+				"tg_vis_data_default GLOBAL DEFAULT;tg_vis_data_hidden GLOBAL HIDDEN;tg_vis_default GLOBAL DEFAULT;tg_vis_hidden GLOBAL HIDDEN;tg_vis_hidden_protected GLOBAL HIDDEN;tg_vis_local LOCAL DEFAULT;tg_vis_protected GLOBAL PROTECTED;tg_vis_read GLOBAL DEFAULT;"
+		else
+			echo "flags $1: skipped, no readelf"
+			skipped="$skipped flags-$1"
+		fi
+		;;
+	macos-*)
+		# Mach-O has no thread local named sections here, no protected visibility, and no read-only zero fill
+		expect "$1 section flags" "$(macho_sections "$c" | awk '{ $4 = ($1 == "tg_x" && $4 != "(0x0)") ? "code" : $4; print }' | LC_ALL=C sort | tr '\n' ';')" \
+			"tg_ro __TEXT Regular (0x0);tg_rw __DATA Regular (0x0);tg_rwzero __DATA ZeroFill (0x0);tg_x __TEXT Regular code;tg_zero __DATA ZeroFill (0x0);"
+		expect "$1 symbol visibility" "$(macho_symbols "$c" | LC_ALL=C sort | tr '\n' ';')" \
+			"_tg_vis_data_default no;_tg_vis_data_hidden yes;_tg_vis_default no;_tg_vis_hidden yes;_tg_vis_hidden_protected yes;_tg_vis_local no;_tg_vis_protected no;_tg_vis_read no;"
+		;;
+	windows)
+		# COFF has no visibilities: every global is External
+		expect "$1 section flags" "$(coff_sections "$c" | LC_ALL=C sort | tr '\n' ';')" \
+			"tg_ro (0x40300040);tg_rw (0xC0300040);tg_rwzero (0xC0300080);tg_x (0x60500020);tg_zero (0x40300080);"
+		for sym in tg_vis_default tg_vis_hidden tg_vis_protected tg_vis_data_hidden; do
+			expect "$1 $sym class" "$("$readobj" --symbols "$c" | grep -A7 "Name: $sym\$" | grep -m1 StorageClass | awk '{ print $2 }')" External
+		done
+		;;
+	esac
+}
+
+if [ -z "$readobj" ] || [ -z "$objdump" ]; then
+	echo "object checks: skipped, no llvm-readobj or llvm-objdump"
+	skipped="$skipped object-checks"
+else
+	echo "checking the objects with $readobj"
+	for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
+		p=""
+		case "$t" in macos-*) p="_" ;; esac
+		check_object "$out/obj/smoke-$t.o" "$p" tg_add tg_fib tg_sum tg_call_cb
+		check_object "$out/obj/abi-$t.o" "$p" tg_a16_sum tg_call_c tg_call_vread
+		check_object "$out/obj/coverage-$t.o" "$p" tg_move_dyn tg_noalias_add tg_proto_callee tg_proto_addr tg_blocks tg_volatile tg_vis_hidden tg_vis_read tg_in_x
+		check_flags "$t"
+	done
+	check_object "$out/obj/smoke-windows-dwarf.o" "" tg_add tg_fib
+	echo "object checks done"
+fi
+
+if [ -z "$dwarfdump" ]; then
+	echo "DWARF checks: skipped, no llvm-dwarfdump"
+	skipped="$skipped dwarf"
+else
+	for o in smoke-linux-x64 smoke-linux-arm64 smoke-macos-arm64 smoke-macos-x64 smoke-windows-dwarf coverage-linux-x64 coverage-linux-arm64 coverage-macos-arm64 coverage-macos-x64; do
+		"$dwarfdump" --verify "$out/obj/$o.o" > "$v/$o.dwarf" 2>&1 && grep -q '^No errors' "$v/$o.dwarf" || { tail -n 5 "$v/$o.dwarf"; fail "llvm-dwarfdump --verify $o"; }
+	done
+	# coverage.c declares a variable of tyg_type_volatile's type
+	for o in coverage-linux-x64 coverage-linux-arm64 coverage-macos-arm64 coverage-macos-x64; do
+		"$dwarfdump" "$out/obj/$o.o" 2> /dev/null | grep -q DW_TAG_volatile_type || fail "$o: no DW_TAG_volatile_type"
+	done
+	echo "DWARF verified"
+fi
+
+if [ -z "$readobj" ]; then
+	skipped="$skipped codeview"
+else
+	for o in smoke-windows coverage-windows abi-windows; do
+		if ! "$readobj" --codeview "$out/obj/$o.o" > "$v/$o.codeview" 2>&1 || ! grep -q CodeViewTypes "$v/$o.codeview" || grep -qiE 'error|warning' "$v/$o.codeview"; then
+			fail "llvm-readobj --codeview $o"
+		fi
+	done
+	if [ -n "$pdbutil" ]; then
+		for o in smoke-windows coverage-windows; do
+			"$pdbutil" dump --symbols --types "$out/obj/$o.o" > "$v/$o.pdbutil" 2>&1 || fail "llvm-pdbutil dump $o"
+		done
+		grep -q 'S_GPROC32.*tg_add' "$v/smoke-windows.pdbutil" || fail "llvm-pdbutil: no S_GPROC32 for tg_add"
+		grep -q 'S_GPROC32.*tg_move_dyn' "$v/coverage-windows.pdbutil" || fail "llvm-pdbutil: no S_GPROC32 for tg_move_dyn"
+	else
+		echo "llvm-pdbutil: skipped, not found"
+		skipped="$skipped pdbutil"
+	fi
+	echo "CodeView read"
+fi
+
+# arm64 Linux, run under qemu-aarch64. A host with no arm64 libc cannot link smoke_main.c, so
+# coverage_main.c runs free standing: it has no libc and its own _start. The read-only zero section
+# stays out: lld puts it in a read-only segment with a bss, which qemu refuses to load.
+if [ "$host" = linux-arm64 ]; then
+	: # run_native has run it
+elif command -v qemu-aarch64 > /dev/null 2>&1 && command -v clang > /dev/null 2>&1 && command -v ld.lld > /dev/null 2>&1 && [ -n "$objcopy" ]; then
+	a="$out/arm64"
+	mkdir -p "$a"
+	if clang --target=aarch64-linux-gnu -ffreestanding -fno-builtin -fno-stack-protector -O1 -DCOV_FREESTANDING -c test/coverage_main.c -o "$a/main.o" > "$a/log" 2>&1 &&
+		"$objcopy" --remove-section .tg_zero "$out/obj/coverage-linux-arm64.o" "$a/cov.o" >> "$a/log" 2>&1 &&
+		ld.lld -static -nostdlib -e _start "$a/main.o" "$a/cov.o" -o "$a/cov" >> "$a/log" 2>&1; then
+		if qemu-aarch64 "$a/cov" > "$a/run.log" 2>&1; then
+			echo "arm64 coverage under qemu: $(tail -n 1 "$a/run.log")"
+			ran="$ran arm64-coverage(qemu)"
+		else
+			cat "$a/run.log"
+			fail "run arm64 coverage under qemu"
+		fi
+	else
+		cat "$a/log"
+		fail "build arm64 coverage"
+	fi
+else
+	echo "arm64 under qemu: skipped, needs qemu-aarch64, clang, ld.lld and llvm-objcopy"
+	skipped="$skipped linux-arm64(qemu)"
+fi
 
 if [ $docker -eq 1 ]; then
 	for t in linux-arm64 linux-x64; do

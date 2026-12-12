@@ -763,6 +763,12 @@ struct tyg_proc {
 
 TG_INTERNAL i32 tg_vreg_count(tgProc *p) { return (i32)p->vregs.count; }
 
+// The largest frame the lowerings lay out. Offsets, the frame size and the prologue's immediates
+// are 32 bit; 1 GiB leaves the other half of INT32_MAX for what comes on top of the locals:
+// the spill slots, the outgoing arguments, the saved registers and the alignment.
+#define TG_MAX_FRAME ((i64)1 << 30)
+TG_INTERNAL void tg_fail(tgProc *p, char const *reason); // ir.c, which comes after the lowerings
+
 ////////////////////////////////////////////////////////////////
 // Module
 ////////////////////////////////////////////////////////////////
@@ -857,9 +863,8 @@ enum {
 	tgSectionSym_COUNT,
 };
 
-// A symbol that lowering needs and that may not exist yet. Lowering may run on worker
-// threads and must not add symbols, so it refers to these as TG_PENDING_SYM + index
-// until its code is appended.
+// A symbol that lowering needs and that may not exist yet. Lowering does not add symbols
+// to the module, so it refers to these as TG_PENDING_SYM + index until its code is appended.
 typedef struct tgPendingSym {
 	tgString name;
 	u32       flags;
@@ -872,7 +877,7 @@ TG_ARRAY(tgPendingSymArray, tgPendingSym);
 enum { TG_PENDING_SYM = 1<<30 };
 
 // What lowering one procedure produces, with code offsets from the procedure's start.
-// The module appends it in a fixed order, so the object does not depend on threads.
+// The module appends it in a fixed order, so the object is the same on every run.
 typedef struct tgLowerOut {
 	tgBytes           text;
 	tgRelocArray      relocs;

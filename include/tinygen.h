@@ -5,7 +5,8 @@
  * A front end builds procedures in a small IR through this API. tinygen lowers
  * them to x86-64 or arm64 machine code and writes an ELF, COFF or Mach-O
  * object with DWARF or CodeView debug info. The object follows the platform's
- * C ABI, so it links with objects from any C compiler.
+ * C ABI, so it links with objects from any C compiler. With TYG_OUTPUT_C the
+ * same IR becomes a C99 source file instead, for a C compiler to optimize.
  *
  * tinygen exists to make debug builds fast. It only optimizes where that is cheap and
  * local: it folds constants, reuses repeated loads, forwards copies and removes dead
@@ -19,6 +20,26 @@
  *
  * Every handle is owned by its module and lives until tyg_module_free.
  * A module is not thread safe: build it from one thread.
+ *
+ * Errors
+ * ------
+ * A call that can fail returns 0 on success and nonzero on failure, or NULL for
+ * a pointer. tyg_error(m) then says why, until tyg_error_clear. While a procedure
+ * is open, a failing builder call records the first failure and goes on;
+ * tyg_proc_end returns it, and the procedure is discarded.
+ *
+ * A call given a NULL module does nothing and fails the same way: it returns nonzero, NULL,
+ * TYG_NO_SYM or 0 (a file id), and records no error, as there is no module to hold it.
+ * Data and symbol sizes, offsets and alignments are limited to 2^31 - 1 bytes (the 32-bit
+ * fields of COFF and Mach-O); a larger one is an ordinary error.
+ *
+ * Memory
+ * ------
+ * Running out of memory aborts the process, and so does a size no machine could hold (an
+ * array of more than 2^63 bytes). tinygen prints "tinygen: file:line: assertion failed" to
+ * stderr and calls abort(). An embedder that wants another policy defines TG_ABORT while
+ * compiling src/tinygen.c, for example -DTG_ABORT()=my_oom_handler(); it must not return.
+ * tyg_module_new is the one exception: it returns NULL when it cannot allocate the module.
  */
 #ifndef TINYGEN_H
 #define TINYGEN_H
@@ -94,7 +115,6 @@ typedef enum tyg_language {
 	TYG_LANG_SWIFT       = 0x1e,
 	TYG_LANG_ZIG         = 0x27,
 	TYG_LANG_C17         = 0x2c,
-	TYG_LANG_ODIN        = 0x36,
 	TYG_LANG_C23         = 0x3e,
 } tyg_language;
 int tyg_module_language(tyg_module *m, uint16_t language);
@@ -105,7 +125,9 @@ int tyg_module_language(tyg_module *m, uint16_t language);
  * visibilities become attributes of the C compiler, which decides whether the
  * platform has them. */
 int tyg_module_write(tyg_module *m, const char *path);
-/* The object file (or C source) in memory, valid until tyg_module_free. */
+/* The object file (or C source) in memory. Every tyg_module_emit and tyg_module_write
+ * rewrites this buffer, so the bytes are valid until the next of those calls or
+ * tyg_module_free. */
 int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size);
 
 /* Per-module timing hooks, for a host that measures where the time goes. tinygen calls `begin`
@@ -194,8 +216,14 @@ void tyg_data_zero(tyg_module *m, int64_t size);
 void tyg_data_ptr(tyg_module *m, tyg_sym target, int64_t addend);
 int  tyg_data_end(tyg_module *m);
 
-/* Named sections, aliases and common symbols work on Linux (ELF) and with C output
- * only so far; on the other targets these calls fail.
+/* Named sections, aliases and common symbols, on every target.
+ *
+ * A section name is used as it is. On COFF the linker's $ grouping applies: for example
+ * ".CRT$XCU" holds constructors. On Mach-O a name is "segment,section" as in clang's
+ * section attribute, each part 1 to 16 bytes; a name without a comma is the section, in
+ * __TEXT for code and read-only data without relocations, else in __DATA. Mach-O's
+ * "__mod_init_func" and "__mod_term_func" get their section types. Thread local named
+ * sections (TYG_SECF_TLS) are ELF only: elsewhere the call fails.
  *
  * Flags of a named section. It is always allocated (loaded). */
 enum {
@@ -218,7 +246,9 @@ int tyg_data_named(tyg_module *m, tyg_sym sym, const char *section, unsigned fla
 int tyg_alias(tyg_module *m, tyg_sym alias, tyg_sym target);
 
 /* Makes `sym`, a global data symbol, a common symbol: zero filled data the
- * linker merges with the other objects' common symbols and definitions. */
+ * linker merges with the other objects' common symbols and definitions. On COFF
+ * link.exe aligns it to its size, up to 32 bytes; a larger alignment is a
+ * -aligncomm directive, which lld-link and GNU ld honour and link.exe does not. */
 int tyg_common(tyg_module *m, tyg_sym sym, int64_t size, int64_t align);
 
 /* -------------------------------------------------------------------------
@@ -352,7 +382,7 @@ tyg_addr tyg_at_index(tyg_proc *p, tyg_addr a, const tyg_type *array, tyg_val in
 tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig);
 /* Lowers the procedure to machine code. Returns 0 on success. On failure the
  * procedure is discarded and tyg_error says why, for example an operation
- * this target does not support yet. */
+ * this target does not support. */
 int tyg_proc_end(tyg_proc *p);
 /* Abandons the procedure being built: nothing of it reaches the object. A front
  * end that finds halfway through that it cannot compile a procedure calls this
@@ -363,9 +393,8 @@ const char *tyg_proc_dump(tyg_proc *p);
 
 /* Puts the procedure's code in the section called `section` instead of .text, for
  * example a name from the source. The section is made on first use with
- * TYG_SECF_EXEC, which tyg_data_named must also give for it. ELF only, like the
- * other named sections: on the other targets it fails, and the code stays in .text.
- * Returns 0 on success. */
+ * TYG_SECF_EXEC, which tyg_data_named must also give for it. The names follow
+ * tyg_data_named's rules. Returns 0 on success; on failure the code stays in .text. */
 int tyg_proc_section(tyg_proc *p, const char *section);
 
 tyg_local tyg_local_new(tyg_proc *p, int64_t size, int64_t align);
@@ -547,9 +576,10 @@ void tyg_va_copy(tyg_proc *p, tyg_val dst, tyg_val src);
  * - arm64 macOS: a double, 8 bytes.
  * - Windows x64: MSVC's double, 8 bytes, passed like a double (MinGW's gcc has the x87
  *   type unless it builds with -mlong-double-64).
- * - arm64 Linux (IEEE binary128): not supported yet; the type exists for layouts, but a
- *   signature, call or operation that uses it fails. The C output has it: there long
- *   double is the C compiler's on every target, laid out as above.
+ * - arm64 Linux (IEEE binary128): not supported, and not planned. The type exists for
+ *   layouts, but a signature, call, va_arg or operation that uses it fails the procedure
+ *   (tyg_proc_end returns non-zero, tyg_error says why); the module stays usable. The C
+ *   output has it: there long double is the C compiler's on every target, laid out as above.
  *
  * There is no constant call: the front end stores a constant's bytes in the target's
  * format, with tyg_store or as data. `dst` may be the same memory as an operand. */
