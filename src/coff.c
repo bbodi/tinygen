@@ -6,7 +6,8 @@
 // A named section (tyg_data_named, tyg_proc_section) keeps its name as it is, so the
 // linker's $ grouping applies: ".CRT$XCU" holds constructors, sorted after ".CRT$XCA".
 
-// one of the fixed sections below, or tgCoff_COUNT + the index of a named section
+// one of the fixed sections below, or tgCoff_COUNT + the index of a named section. After the
+// named sections come the .pdata of each of them (see tg_coff_pdata_of).
 typedef u16 tgCoffSec;
 enum {
 	tgCoff_Text,
@@ -47,7 +48,7 @@ TG_ARRAY(tgCoffRelocArray, tgCoffReloc);
 
 typedef struct tgCoffWriter {
 	tgModule *         m;
-	isize              nsec;        // tgCoff_COUNT and the named sections
+	isize              nsec;        // tgCoff_COUNT, the named sections and their .pdata
 	tgBytes *          sec;         // nsec of each
 	tgCoffRelocArray * relocs;
 	i64 *              align;
@@ -191,9 +192,15 @@ TG_INTERNAL void tg_uw_alloc(tgUnwindCodes *u, u8 at, u32 size) {
 	}
 }
 
+// link.exe wants the .pdata of a code section to cover just that section, so every executable
+// section has its own, with .text using the fixed one.
+TG_INTERNAL tgCoffSec tg_coff_pdata_of(tgCoffWriter *w, tgCoffSec code) {
+	if (code < tgCoff_COUNT) return tgCoff_Pdata;
+	return (tgCoffSec)(code + w->m->named_sections.count);
+}
+
 TG_INTERNAL void tg_coff_unwind(tgCoffWriter *w) {
 	tgModule *m = w->m;
-	tgBytes *pdata = &w->sec[tgCoff_Pdata];
 	tgBytes *xdata = &w->sec[tgCoff_Xdata];
 	for (isize k = 0; k < m->proc_debug.count; k++) {
 		tgProcDebug const *pd = &m->proc_debug.data[k];
@@ -229,14 +236,16 @@ TG_INTERNAL void tg_coff_unwind(tgCoffWriter *w) {
 		for (i32 i = 0; i < u.n; i++) tgb_u16(xdata, u.codes[i]);
 		if (u.n % 2) tgb_u16(xdata, 0);
 
+		tgCoffSec code = tg_coff_section_of((tgSection)pd->section);
+		tgCoffSec pd_sec = tg_coff_pdata_of(w, code);
+		tgBytes *pdata = &w->sec[pd_sec];
 		u32 at = (u32)pdata->count;
 		tgb_u32(pdata, (u32)pd->start);
 		tgb_u32(pdata, (u32)pd->end);
 		tgb_u32(pdata, info_at);
-		tgCoffSec code = tg_coff_section_of((tgSection)pd->section);
-		tg_coff_add_reloc(w, tgCoff_Pdata, at + 0, code, TG_IMAGE_REL_AMD64_ADDR32NB);
-		tg_coff_add_reloc(w, tgCoff_Pdata, at + 4, code, TG_IMAGE_REL_AMD64_ADDR32NB);
-		tg_coff_add_reloc(w, tgCoff_Pdata, at + 8, tgCoff_Xdata, TG_IMAGE_REL_AMD64_ADDR32NB);
+		tg_coff_add_reloc(w, pd_sec, at + 0, code, TG_IMAGE_REL_AMD64_ADDR32NB);
+		tg_coff_add_reloc(w, pd_sec, at + 4, code, TG_IMAGE_REL_AMD64_ADDR32NB);
+		tg_coff_add_reloc(w, pd_sec, at + 8, tgCoff_Xdata, TG_IMAGE_REL_AMD64_ADDR32NB);
 	}
 }
 
@@ -307,6 +316,7 @@ typedef char tg_coff_sechdr_is_40_bytes[sizeof(tgCoffSecHdr) == 40 ? 1 : -1];
 TG_INTERNAL u32 tg_coff_section_flags(tgModule *m, isize i) {
 	u32 const CNT_CODE = 0x20, CNT_INIT = 0x40, CNT_UNINIT = 0x80, LNK_INFO = 0x200, LNK_REMOVE = 0x800;
 	u32 const DISCARDABLE = 0x02000000, MEM_EXEC = 0x20000000, MEM_READ = 0x40000000, MEM_WRITE = 0x80000000;
+	if (i >= tgCoff_COUNT + m->named_sections.count) return CNT_INIT | MEM_READ; // a named section's .pdata
 	if (i >= tgCoff_COUNT) {
 		u32 f = m->named_sections.data[i - tgCoff_COUNT].flags;
 		if (f & TYG_SECF_EXEC) return CNT_CODE | MEM_EXEC | MEM_READ;
@@ -340,7 +350,7 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	memset(&w, 0, sizeof(w));
 	w.m = m;
 	isize named_count = m->named_sections.count;
-	isize nsec = tgCoff_COUNT + named_count;
+	isize nsec = tgCoff_COUNT + 2*named_count;
 	w.nsec = nsec;
 	w.sec = (tgBytes *)calloc((usize)nsec, sizeof(tgBytes));
 	w.relocs = (tgCoffRelocArray *)calloc((usize)nsec, sizeof(tgCoffRelocArray));
@@ -382,7 +392,10 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 	for (isize k = 0; k < named_count; k++) {
 		tgNamedSection const *ns = &m->named_sections.data[k];
 		isize i = tgCoff_COUNT + k;
+		isize pdata = i + named_count;
 		names[i] = ns->name;
+		names[pdata] = tg_str(".pdata");
+		w.align[pdata] = 4;
 		w.align[i] = tg_max(ns->align, (ns->flags & TYG_SECF_EXEC) ? (i64)16 : (i64)1);
 		if (ns->flags & TYG_SECF_ZERO) {
 			raw_size[i] = ns->nobits_size;

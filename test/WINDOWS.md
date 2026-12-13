@@ -9,13 +9,21 @@ Run every command from the repository root, in an **x64 Native Tools Command
 Prompt for VS** (so `cl`, `link` and `dumpbin` are on the path and target x64).
 Use either MSVC (`cl` + `link`) or LLVM (`clang-cl` + `lld-link`).
 
-`test\run.bat` runs the whole suite with MSVC in one go: it builds the
-generators, emits the objects and the C, and links and runs the smoke, ABI and
-cgen tests against both. It calls `vcvars64.bat` itself when `cl` is not on
-the path; `test\run.bat clang-cl` runs it with clang-cl instead (outputs in
-`build\clang-cl`). The steps below do the same by hand, and add the debugger
-checks. `test/run.sh` also runs from Git Bash or MSYS2 with MinGW-w64 on the
-path: it links the `windows` objects with gcc and GNU ld and checks the C
+`test\run.bat` runs the whole suite with MSVC in one go. It builds the
+generators with `/WX`, so a compiler warning in `src\tinygen.c`, a test or the
+generated C fails the run (the linker's LNK4217 below stays a warning). It runs
+`limits` and `unsupported`, emits the `windows` objects of `smoke`, `abi`,
+`cgen` and `coverage` (also with `fast`, and `smoke` as `windows-dwarf`),
+`frame` and `bench`, and the C output. It also emits the `linux-x64`,
+`linux-arm64`, `macos-x64` and `macos-arm64` objects of `smoke`, `abi`,
+`coverage`, `frame` and `bench`; those are only generated, not linked or run.
+It links and runs `smoke`, `abi`, `cgen`, `coverage` and `frame` against the
+COFF objects, also the `fast` ones, at `/Od` with debug info and at `/O2`, and
+compiles and runs the C output at `/Od` and `/O2`. It calls `vcvars64.bat`
+itself when `cl` is not on the path; `test\run.bat clang-cl` runs it with
+clang-cl instead (outputs in `build\clang-cl`). The steps below do the same by
+hand, and add the debugger checks. `test/run.sh` also runs from Git Bash or
+MSYS2 with MinGW-w64 on the path: it links the `windows` objects with gcc and GNU ld and checks the C
 output, with `-mlong-double-64` for the test mains (see the ABI test).
 
 ## 1. Build the generator and emit the object

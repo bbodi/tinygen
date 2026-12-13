@@ -59,6 +59,8 @@ extern char __start_tg_code[], __stop_tg_code[];
 #if defined(__linux__) || defined(__APPLE__)
 // MinGW's gcc would reach it through emulated TLS, which smoke's object does not have
 extern _Thread_local int tg_tls_c;
+#elif defined(_MSC_VER)
+extern __declspec(thread) int tg_tls_c;
 #endif
 int tg_tls_alias_bump(void);
 extern int tg_named_rw;
@@ -248,7 +250,7 @@ int main(void) {
 	CHECK((char *)tg_sec_fn >= __start_tg_code && (char *)tg_sec_fn < __stop_tg_code);
 #endif
 	CHECK(tg_tls_alias_bump() == 6 && tg_tls_alias_bump() == 7);
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_MSC_VER)
 	CHECK(tg_tls_c == 7);
 #endif
 	CHECK(tg_named_rw == 21 && tg_named_rw_ptr == &tg_named_ro && *tg_named_rw_ptr == 22);

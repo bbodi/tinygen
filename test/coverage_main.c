@@ -42,9 +42,7 @@ static void quit(int code) {
 }
 #else
 #include <stdio.h>
-#include <stdlib.h>
 static void out(const char *s) { fputs(s, stdout); }
-static void quit(int code) { exit(code); }
 #endif
 
 static int failed;
