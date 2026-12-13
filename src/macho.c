@@ -310,7 +310,8 @@ TG_INTERNAL tgMachoSectInfo tg_macho_named_info(tgNamedSection const *ns, bool h
 		memmove(info.sect, ns->name.text, (usize)tg_min(ns->name.len, (isize)16));
 	}
 	info.flags = MACHO_S_REGULAR;
-	if (ns->flags & TYG_SECF_EXEC) info.flags |= MACHO_S_ATTR_SOME_INSTRUCTIONS; // like clang's
+	// ld64 expects pure_instructions on any section whose functions carry compact unwind info
+	if (ns->flags & TYG_SECF_EXEC) info.flags |= MACHO_S_ATTR_PURE_INSTRUCTIONS | MACHO_S_ATTR_SOME_INSTRUCTIONS;
 	if (ns->flags & TYG_SECF_ZERO) {
 		info.flags = MACHO_S_ZEROFILL;
 		info.zerofill = true;
