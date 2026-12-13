@@ -22,5 +22,9 @@ The header (`include/tinygen.h`) reports version 0.2. No release is tagged yet.
 - `CONTRIBUTING.md` and issue templates.
 
 ### Changed
-- `make clean` removes all of `build/`, not only the files `make` writes there.
+- `make clean` and `make.bat clean` remove all of `build/`, not only the files `make` writes there.
 - `make.bat` quotes its paths, and documents why it passes `/std:c11`.
+- `make.bat examples` links `hello.obj` with `/defaultlib:libcmt`, which tinygen's COFF objects do not name.
+- `tinygen.pc` quotes its paths, so a `PREFIX` with spaces works with pkg-config.
+- `test\run.bat` builds and runs `limits`, `unsupported`, `frame` and `coverage` too; cl's C output of `smoke` leaves out the weak and common symbols its C has no form for.
+- CI installs the library and builds an example through `pkg-config`; the sanitizer job no longer adds `-O2` after `-O1`.

@@ -15,6 +15,8 @@
 static tyg_module *m;
 static tyg_file file;
 static int windows;
+// the C output is for cl itself (not clang-cl), whose C has no weak or common symbols: see build_named_alias_common
+static int msvc_c;
 static int is_elf;
 
 static int c_failed = -1; // the "c" target goes on after a failure and counts it
@@ -606,9 +608,11 @@ static void build_named_alias_common(int darwin) {
 	check(tyg_alias(m, tyg_symbol(m, "tg_add_alias", TYG_SYM_FUNC | TYG_SYM_GLOBAL), tyg_symbol(m, "tg_add", 0)));
 
 	tyg_sym ca = tyg_symbol(m, "tg_common_a", TYG_SYM_GLOBAL);
-	tyg_sym cb = tyg_symbol(m, "tg_common_b", TYG_SYM_GLOBAL);
+	// cl's C has no common symbols (TYG_COMMON is empty), so smoke_main.c's definition of
+	// tg_common_b would clash with a second one here (LNK2005): declare it there instead
+	tyg_sym cb = tyg_symbol(m, "tg_common_b", TYG_SYM_GLOBAL | (msvc_c ? TYG_SYM_FOREIGN : 0));
 	check(tyg_common(m, ca, 8, 8));
-	check(tyg_common(m, cb, 4, 4));
+	if (!msvc_c) check(tyg_common(m, cb, 4, 4));
 	check(tyg_common(m, tyg_symbol(m, "tg_common_big", TYG_SYM_GLOBAL), 16, 64));
 	tyg_sig *sig = tyg_sig_new(m, i32t(), NULL, 0, 0);
 	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "tg_common_read", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
@@ -616,6 +620,8 @@ static void build_named_alias_common(int darwin) {
 	tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_load(p, TYG_I32, tyg_at_sym(cb, 0)), a));
 	check(tyg_proc_end(p));
 
+	// cl's C has no weak symbols (TYG_WEAK is empty), so a reference nothing defines is LNK2001
+	if (msvc_c) return;
 	tyg_sym missing = tyg_symbol(m, "tg_weak_missing", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN | TYG_SYM_WEAK);
 	tyg_sym mptr = tyg_symbol(m, "tg_weak_missing_ptr", TYG_SYM_GLOBAL);
 	check(tyg_data(m, mptr, TYG_SECTION_DATA, &zero, 8, 8));
@@ -936,6 +942,9 @@ int main(int argc, char **argv) {
 		t = tyg_host_target();
 		t.output = TYG_OUTPUT_C;
 		windows = t.os == TYG_OS_WINDOWS;
+#if defined(_MSC_VER) && !defined(__clang__)
+		msvc_c = windows;
+#endif
 		c_failed = 0;
 	} else if (strcmp(target, "windows-dwarf") == 0) {
 		// DWARF in the COFF object, for gdb

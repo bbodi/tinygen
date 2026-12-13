@@ -28,6 +28,8 @@ sh test/run.sh --save /tmp/before     # on the old code
 sh test/run.sh --compare /tmp/before  # on the new code
 ```
 
+`--compare` checks the same set of test objects: a new test adds files, so save again after adding one, or the comparison reports them as missing and fails.
+
 Add a test with every behaviour change. The generators are in `test/*.c`, their mains in `test/*_main.c`.
 
 ## Sanitizers

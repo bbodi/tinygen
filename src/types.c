@@ -64,7 +64,7 @@ static tyg_type const tg_t_ints[2][4] = {
 // where it is used, see tg_ld_supported.
 static tyg_type const tg_t_f80     = {tgT_F80, false, 0, 16, 16, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
 static tyg_type const tg_t_f80_win = {tgT_F80, false, 0, 8, 8, NULL, 0, NULL, 0, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
-static tyg_field tg_t_f80_apple_fields[1] = {{&tg_t_f64, 0}};
+static const tyg_field tg_t_f80_apple_fields[1] = {{&tg_t_f64, 0}};
 static tyg_type const tg_t_f80_apple = {tgT_Record, false, 0, 8, 8, NULL, 0, tg_t_f80_apple_fields, 1, NULL, NULL, NULL, {NULL, 0, 0, NULL}};
 
 // Whether long double works on the current target.
@@ -261,8 +261,9 @@ const tyg_type *tyg_type_record(tyg_module *m, int64_t size, int64_t align,
 	t->align = align;
 	t->field_count = count;
 	if (count > 0) {
-		t->fields = (tyg_field *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_field) * count, 16);
-		memcpy(t->fields, fields, sizeof(tyg_field) * (usize)count);
+		tyg_field *copy = (tyg_field *)tg_arena_alloc(&m->arena, (isize)sizeof(tyg_field) * count, 16);
+		memcpy(copy, fields, sizeof(tyg_field) * (usize)count);
+		t->fields = copy;
 	}
 	return t;
 }

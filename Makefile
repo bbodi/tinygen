@@ -64,14 +64,15 @@ examples: $(BUILD)/libtinygen.a
 	$(CC) examples/add_main.c $(BUILD)/examples/add.o -o $(BUILD)/examples/add
 	$(BUILD)/examples/add
 
-# the .pc file is written on every install, so it always carries this PREFIX
+# the .pc file is written on every install, so it always carries this PREFIX; its flags are
+# quoted, so a PREFIX with spaces works
 install: lib
 	mkdir -p "$(DESTDIR)$(LIBDIR)/pkgconfig" "$(DESTDIR)$(INCDIR)"
 	cp $(BUILD)/libtinygen.a "$(DESTDIR)$(LIBDIR)/libtinygen.a"
 	cp include/tinygen.h "$(DESTDIR)$(INCDIR)/tinygen.h"
 	printf '%s\n' 'prefix=$(PREFIX)' 'libdir=$(LIBDIR)' 'includedir=$(INCDIR)' '' \
 		'Name: tinygen' 'Description: Tiny C99 compiler backend: native objects and C99 output' \
-		'Version: $(VERSION)' 'Libs: -L$${libdir} -ltinygen' 'Cflags: -I$${includedir}' \
+		'Version: $(VERSION)' 'Libs: -L"$${libdir}" -ltinygen' 'Cflags: -I"$${includedir}"' \
 		> "$(DESTDIR)$(LIBDIR)/pkgconfig/tinygen.pc"
 
 uninstall:

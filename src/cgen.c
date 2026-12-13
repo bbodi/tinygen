@@ -707,7 +707,6 @@ TG_INTERNAL void tg_c_member(tgModule *m, tgBytes *b, tyg_type const *t, char co
 // The fields of a laid out record, in offset order.
 TG_INTERNAL i32 *tg_c_fields_by_offset(tyg_type const *t) {
 	i32 *order = (i32 *)tg_c_malloc(sizeof(i32) * (usize)(t->field_count + 1));
-	TG_ASSERT(order != NULL);
 	for (i32 i = 0; i < t->field_count; i++) {
 		i32 j = i;
 		for (; j > 0 && t->fields[order[j - 1]].offset > t->fields[i].offset; j--) order[j] = order[j - 1];
@@ -736,7 +735,6 @@ TG_INTERNAL i32 tg_c_record(tgModule *m, tyg_type const *t) {
 		i32 *order = tg_c_fields_by_offset(t);
 		i32 *lane = (i32 *)tg_c_malloc(sizeof(i32) * (usize)(t->field_count + 1));
 		i64 *lane_end = (i64 *)tg_c_malloc(sizeof(i64) * (usize)(t->field_count + 1));
-		TG_ASSERT(lane != NULL && lane_end != NULL);
 		bool natural = true;
 		i64 end = 0, max_align = 1;
 		i32 lanes = 0;
@@ -2668,14 +2666,12 @@ TG_INTERNAL void tg_c_subst(tgCLine *l, u32 v, char const *by, isize blen, char 
 	if (k == 0) return;
 	if (k > 64) {
 		at = (isize *)tg_c_malloc((usize)k * sizeof(isize));
-		TG_ASSERT(at != NULL);
 		tg_c_find_v(l->s, l->n, v, at, k);
 	}
 	char name[16];
 	isize len = snprintf(name, sizeof(name), "v%u", v);
 	isize n = l->n + k * (blen - len);
 	char *s = (char *)tg_c_malloc((usize)n + 1), *o = s;
-	TG_ASSERT(s != NULL);
 	isize prev = 0, cl = cast ? (isize)strlen(cast) : 0;
 	for (isize i = 0; i < k; i++) {
 		isize upto = at[i];
@@ -2784,7 +2780,6 @@ TG_INTERNAL void tg_c_scan_taken_locals(tgProc *p, tgCLine const *ls, isize firs
 // it: the C reads the variable as the source does (v = v ^ (v << 13)), not the value it holds.
 TG_INTERNAL void tg_c_forward_vars(tgProc *p, tgCLine *ls, isize first, isize nl) {
 	u8 *taken = (u8 *)tg_c_calloc((usize)(p->locals.count + 1), 1);
-	TG_ASSERT(taken != NULL);
 	tg_c_scan_taken_locals(p, ls, first, nl, taken);
 	for (isize la = first; la < nl; la++) {
 		tgCLine const *a = &ls[la];
@@ -2890,7 +2885,6 @@ TG_INTERNAL void tg_c_fold_locals(tgProc *p, tgCLine *ls, isize first, isize nl,
 	if (nloc == 0) return;
 	isize *luses = (isize *)tg_c_malloc(sizeof(isize) * (usize)(nloc + 1));
 	u8 *lamp = (u8 *)tg_c_malloc((usize)(nloc + 1));
-	TG_ASSERT(luses != NULL && lamp != NULL);
 	tg_c_scan_unnamed_locals(p, ls, first, nl, luses, lamp);
 	for (isize li = first; li < nl; li++) {
 		tgCLine *a = &ls[li];
@@ -2941,7 +2935,6 @@ TG_INTERNAL void tg_c_fold_locals(tgProc *p, tgCLine *ls, isize first, isize nl,
 		if (at < 0 || (at + nlen + 2 < u->n && u->s[at + nlen] == ' ' && u->s[at + nlen + 1] == '=' && u->s[at + nlen + 2] != '=')) continue;   // written there
 		isize n = u->n - nlen + elen + 2;
 		char *ns = (char *)tg_c_malloc((usize)n + 1);
-		TG_ASSERT(ns != NULL);
 		memcpy(ns, u->s, (usize)at);
 		ns[at] = '(';
 		memcpy(ns + at + 1, expr, (usize)elen);
@@ -3069,7 +3062,6 @@ TG_INTERNAL void tg_c_labels(tgProc *p, tgCLine *ls, isize first, isize nl) {
 	}
 	isize nb = p->blocks.count;
 	u8 *referenced = (u8 *)tg_c_calloc((usize)(nb + 1), 1);
-	TG_ASSERT(referenced != NULL);
 	for (isize li = first; li < nl; li++) {
 		if (ls[li].dead) continue;
 		char const *s = ls[li].s;
@@ -3144,7 +3136,6 @@ TG_INTERNAL void tg_c_fold(tgProc *p, tgBytes *b, isize decl, isize body) {
 		bool konst = tg_c_is_iconst(expr, elen);
 		// The expression with the value's C type, parenthesized.
 		char *by = (char *)tg_c_malloc((usize)elen + 64);
-		TG_ASSERT(by != NULL);
 		isize tl = (isize)strlen(T);
 		bool typed = elen > tl + 2 && expr[0] == '(' && !memcmp(expr + 1, T, (usize)tl) && expr[tl + 1] == ')';
 		bool wide = t == tgType_I64 || t == tgType_I32;
@@ -3235,7 +3226,6 @@ TG_INTERNAL void tg_c_fold(tgProc *p, tgBytes *b, isize decl, isize body) {
 	// the declarations of the values folded away, and of the locals with no name the body names
 	// no more
 	isize *luses = (isize *)tg_c_malloc(sizeof(isize) * (usize)(p->locals.count + 1));
-	TG_ASSERT(luses != NULL);
 	tg_c_scan_unnamed_locals(p, ls, first, nl, luses, NULL);
 	for (isize li = 0; li < first; li++) {
 		char const *s = ls[li].s;
@@ -3488,7 +3478,6 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 	isize nrelocs = m->relocs.count;
 	if (nrelocs > 0) {
 		sorted_relocs = (tgCRelocRef *)tg_c_malloc((usize)nrelocs * sizeof(tgCRelocRef));
-		TG_ASSERT(sorted_relocs != NULL);
 		for (isize i = 0; i < nrelocs; i++) {
 			sorted_relocs[i].section = m->relocs.data[i].section;
 			sorted_relocs[i].offset = m->relocs.data[i].offset;

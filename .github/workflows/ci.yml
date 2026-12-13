@@ -24,6 +24,15 @@ jobs:
         run: make test CC=${{ matrix.cc }}
       - name: Examples
         run: make examples CC=${{ matrix.cc }}
+      # the installed header, library and tinygen.pc are enough to build and run an example
+      - name: Install
+        run: |
+          make install PREFIX=/tmp/tg-inst CC=${{ matrix.cc }}
+          export PKG_CONFIG_PATH=/tmp/tg-inst/lib/pkgconfig
+          ${{ matrix.cc }} examples/add.c $(pkg-config --cflags --libs tinygen) -o /tmp/add_gen
+          /tmp/add_gen /tmp/add.o
+          ${{ matrix.cc }} examples/add_main.c /tmp/add.o -o /tmp/add
+          /tmp/add
 
   sanitizers:
     name: linux (gcc, ASan + UBSan)
@@ -35,8 +44,11 @@ jobs:
         run: make test CC="gcc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined"
         env:
           ASAN_OPTIONS: detect_leaks=1
+      # CFLAGS from the environment replaces the Makefile's -O2 default, which would follow -O1 in CC
       - name: Examples
         run: make examples CC="gcc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+        env:
+          CFLAGS: -g -O1 -Wall
 
   macos:
     runs-on: macos-latest

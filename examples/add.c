@@ -19,6 +19,7 @@ int main(int argc, char **argv) {
 
     if (tyg_proc_end(p) != 0 || tyg_module_write(m, out) != 0) {
         fprintf(stderr, "%s\n", tyg_error(m));
+        tyg_module_free(m);
         return 1;
     }
     tyg_module_free(m);

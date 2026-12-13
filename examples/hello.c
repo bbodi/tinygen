@@ -7,7 +7,11 @@ int main(void) {
     /* static const char msg[] = "hello, world"; */
     static const char msg[] = "hello, world";
     tyg_sym msg_sym = tyg_symbol_local(m, "msg", 0);
-    tyg_data(m, msg_sym, TYG_SECTION_RODATA, msg, sizeof(msg), 1);
+    if (tyg_data(m, msg_sym, TYG_SECTION_RODATA, msg, sizeof(msg), 1) != 0) {
+        fprintf(stderr, "%s\n", tyg_error(m));
+        tyg_module_free(m);
+        return 1;
+    }
 
     /* extern int puts(const char *); */
     const tyg_type *i32 = tyg_type_scalar(m, TYG_I32);
@@ -24,6 +28,7 @@ int main(void) {
 
     if (tyg_proc_end(p) != 0 || tyg_module_write(m, "hello.o") != 0) {
         fprintf(stderr, "%s\n", tyg_error(m));
+        tyg_module_free(m);
         return 1;
     }
     tyg_module_free(m);

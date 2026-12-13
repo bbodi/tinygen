@@ -280,7 +280,7 @@ TG_INTERNAL void x64_sysv_add_pointer_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAb
 	tg_array_add(&f->pieces, p);
 }
 
-TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg *arg, tgAbiPiece const *pieces, i32 piece_count, i32 byval_size) {
+TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg *arg, tgAbiPiece const *pieces, i32 piece_count, i64 byval_size, char const **reason) {
 	i32 i;
 	switch (arg->kind) {
 	case tgArg_Ignore:
@@ -289,11 +289,17 @@ TG_INTERNAL bool x64_sysv_assign_arg(tgAbiFunc *f, x64SysVAssigner *s, tgAbiArg 
 		x64_sysv_add_pointer_arg(f, s, arg);
 		return true;
 	case tgArg_ByVal: {
-		i32 align = tg_max(8, arg->byval_align);
-		s->stack = (i32)tg_align_up(s->stack, align);
-		arg->stack_offset = s->stack;
-		arg->byval_size = byval_size;
-		s->stack += (i32)tg_align_up(byval_size, 8);
+		// the sum is in 64 bits, so that a record past TG_MAX_FRAME fails and does not wrap
+		i64 align = tg_max((i64)8, (i64)arg->byval_align);
+		i64 offset = tg_align_up(s->stack, align);
+		i64 end = offset + tg_align_up(byval_size, 8);
+		if (end > TG_MAX_FRAME) {
+			*reason = "stack frame too large";
+			return false;
+		}
+		arg->stack_offset = (i32)offset;
+		arg->byval_size = (i32)byval_size;
+		s->stack = (i32)end;
 		return true;
 	}
 	case tgArg_Direct:
@@ -401,12 +407,22 @@ TG_INTERNAL tgAbiFunc *x64_abi_compute_sysv(tyg_sig const *sig, tyg_type const *
 				r.byval_align = (i32)tg_max((i64)8, t->align);
 			}
 		}
+		// size and align are checked before byval_align narrows to 32 bits
+		if (r.kind == tgArg_ByVal && (t->size > TG_MAX_FRAME || t->align > TG_MAX_FRAME)) {
+			*reason = "abi param too large";
+			return NULL;
+		}
 		arg.kind = r.kind;
 		arg.type = t;
 		arg.byval_align = r.byval_align;
-		ok = x64_sysv_assign_arg(f, &s, &arg, r.pieces, r.piece_count, (i32)t->size);
+		ok = x64_sysv_assign_arg(f, &s, &arg, r.pieces, r.piece_count, t->size, reason);
 		if (!ok) {
-			*reason = "abi param";
+			if (*reason == NULL) *reason = "abi param";
+			return NULL;
+		}
+		// the stack pieces add 8 bytes each, so this keeps the 32-bit sum from wrapping
+		if (s.stack > TG_MAX_FRAME) {
+			*reason = "stack frame too large";
 			return NULL;
 		}
 		tg_array_add(&f->params, arg);

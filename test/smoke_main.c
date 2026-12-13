@@ -71,8 +71,12 @@ extern long long tg_common_a;
 extern char tg_common_big[16];
 int tg_common_b = 77;
 int tg_common_read(void);
-// smoke's object references tg_weak_missing weakly, and nothing defines it
+// smoke's object references tg_weak_missing weakly, and nothing defines it. Not in cl's C
+// output (run.bat defines TG_SMOKE_C there): cl's C has no weak symbols, so it would not link.
+#if !(defined(_MSC_VER) && !defined(__clang__) && defined(TG_SMOKE_C))
 extern int *tg_weak_missing_ptr;
+#define TG_WEAK_MISSING 1
+#endif
 
 long long tg_ext_value = 1234;
 long long tg_ext_plain = 4321;
@@ -264,7 +268,9 @@ int main(void) {
 	CHECK(((unsigned long long)(size_t)tg_common_big & 63) == 0);
 #endif
 	CHECK(tg_common_big[15] == 0);
+#ifdef TG_WEAK_MISSING
 	CHECK(tg_weak_missing_ptr == NULL);
+#endif
 	struct Node n = {0};
 	n.color = GREEN;
 	n.flags.c = 100;

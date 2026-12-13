@@ -380,9 +380,21 @@ echo "the C checks took $(($(date +%s) - c_start)) s"
 llvm_tool() {
 	command -v "llvm-$1" 2> /dev/null && return 0
 	found=""
-	for d in /usr/lib/llvm-*/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
-		[ -x "$d/llvm-$1" ] && found="$d/llvm-$1" # the glob is sorted: the last is the newest
+	best=-1
+	# the glob sorts as text, where llvm-9 follows llvm-21: compare the version numbers
+	for d in /usr/lib/llvm-*/bin; do
+		[ -x "$d/llvm-$1" ] || continue
+		n=${d#/usr/lib/llvm-}
+		n=${n%%/*}
+		n=${n%%.*}
+		case "$n" in "" | *[!0-9]*) n=0 ;; esac
+		if [ "$n" -gt "$best" ]; then best=$n; found="$d/llvm-$1"; fi
 	done
+	if [ -z "$found" ]; then
+		for d in /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+			[ -x "$d/llvm-$1" ] && { found="$d/llvm-$1"; break; }
+		done
+	fi
 	[ -n "$found" ] && echo "$found"
 }
 

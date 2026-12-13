@@ -386,6 +386,11 @@ TG_INTERNAL tgAbiFunc *a64_abi_compute(tyg_sig const *sig, tyg_type const *const
 			*reason = "abi param";
 			return NULL;
 		}
+		// a few bytes per argument, so this keeps the 32-bit stack offset from wrapping
+		if (s.nsaa > TG_MAX_FRAME) {
+			*reason = "stack frame too large";
+			return NULL;
+		}
 		tg_array_add(&f->params, arg);
 	}
 	f->gpr_count = s.ngrn;

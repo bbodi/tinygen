@@ -106,12 +106,64 @@ static void data_sum(void) {
 	tyg_module_free(m);
 }
 
+static int contains(const uint8_t *bytes, size_t size, const char *needle) {
+	size_t n = strlen(needle);
+	for (size_t i = 0; i + n <= size; i++) {
+		if (memcmp(bytes + i, needle, n) == 0) return 1;
+	}
+	return 0;
+}
+
+/* A rejected section must not be created: the object has no empty section of that name. */
+static void ghost_section(void) {
+	tyg_module *m = new_module(TYG_OS_LINUX);
+	tyg_sym ghost = tyg_symbol(m, "ghost", TYG_SYM_GLOBAL);
+	tyg_sym real = tyg_symbol(m, "real", TYG_SYM_GLOBAL);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_data_named(m, ghost, ".ghost", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, (int64_t)3 << 30, 1) != 0);
+	CHECK(tyg_error(m) != NULL);
+	tyg_error_clear(m);
+	CHECK(tyg_data_named(m, ghost, ".ghost2", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, 1, (int64_t)3 << 30) != 0);
+	tyg_error_clear(m);
+	CHECK(tyg_data_named(m, real, ".real", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, 16, 8) == 0);
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
+	CHECK(contains(bytes, size, ".real"));
+	CHECK(!contains(bytes, size, ".ghost"));
+	tyg_module_free(m);
+}
+
+/* dyld reads __mod_init_func and __mod_term_func as pointer arrays, so zero fill would put them at
+ * file offset 0, over the headers. */
+static void macho_mod_funcs(void) {
+	tyg_module *m = new_module(TYG_OS_DARWIN);
+	tyg_sym s = tyg_symbol(m, "s", TYG_SYM_GLOBAL);
+	unsigned zero = TYG_SECF_WRITE | TYG_SECF_ZERO;
+	CHECK(tyg_data_named(m, s, "__DATA,__mod_init_func", zero, NULL, 8, 8) != 0);
+	CHECK(tyg_error(m) != NULL);
+	tyg_error_clear(m);
+	CHECK(tyg_data_named(m, s, "__DATA_CONST,__mod_init_func", zero, NULL, 8, 8) != 0);
+	CHECK(tyg_data_named(m, s, "__mod_init_func", zero, NULL, 8, 8) != 0);
+	CHECK(tyg_data_named(m, s, "__DATA,__mod_term_func", zero, NULL, 8, 8) != 0);
+	CHECK(tyg_data_named(m, s, "__mod_term_func", zero, NULL, 8, 8) != 0);
+	tyg_error_clear(m);
+	CHECK(tyg_data_named(m, s, "__DATA,__zeroed", zero, NULL, 8, 8) == 0);
+	{
+		char ptr[8] = {0};
+		tyg_sym t = tyg_symbol(m, "t", TYG_SYM_GLOBAL);
+		CHECK(tyg_data_named(m, t, "__DATA,__mod_init_func", TYG_SECF_WRITE, ptr, 8, 8) == 0);
+	}
+	tyg_module_free(m);
+}
+
 int main(void) {
 	null_module();
 	null_args();
 	data_zero_overflow();
 	bss_sum();
 	data_sum();
+	ghost_section();
+	macho_mod_funcs();
 	if (failures) { printf("limits: %d failures\n", failures); return 1; }
 	printf("limits: ok\n");
 	return 0;

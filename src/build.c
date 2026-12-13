@@ -553,6 +553,12 @@ TG_INTERNAL bool tg_check_section_name(tgModule *m, const char *section, unsigne
 			tg_set_error(m, "%s: the Mach-O section name %s is not \"segment,section\" or \"section\" with parts of 1 to 16 bytes", what, section);
 			return false;
 		}
+		// dyld reads these as arrays in the file, so they cannot be zero fill: offset 0 would overlap the headers
+		char const *name = comma ? comma + 1 : section;
+		if ((flags & TYG_SECF_ZERO) && (strcmp(name, "__mod_init_func") == 0 || strcmp(name, "__mod_term_func") == 0)) {
+			tg_set_error(m, "%s: the Mach-O section %s holds pointers to read, so it cannot be zero fill (TYG_SECF_ZERO)", what, section);
+			return false;
+		}
 	}
 	return true;
 }

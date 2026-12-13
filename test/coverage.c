@@ -234,8 +234,9 @@ static void build_sections(void) {
 		snprintf(sym, sizeof sym, "tg_sec_%s_2", kinds[i].kind);
 		check(tyg_data_named(m, tyg_symbol(m, sym, TYG_SYM_GLOBAL | (tls ? TYG_SYM_TLS : 0)), sec, flags, (flags & TYG_SECF_ZERO) ? NULL : init, size, 4));
 		snprintf(sym, sizeof sym, "tg_sec_%s_3", kinds[i].kind);
-		CHECK(tyg_data_named(m, tyg_symbol(m, sym, TYG_SYM_GLOBAL), sec, flags ^ TYG_SECF_WRITE, init, 4, 4) != 0 ||
-		      is_macho || (flags & TYG_SECF_ZERO)); // differing flags are refused, where a format checks them
+		// 0, TLS and ZERO keep their meaning; only WRITE flips, so the refusal can only be the flags
+		CHECK(tyg_data_named(m, tyg_symbol(m, sym, TYG_SYM_GLOBAL), sec, flags ^ TYG_SECF_WRITE, (flags & TYG_SECF_ZERO) ? NULL : init, 4, 4) != 0);
+		CHECK(tyg_error(m) != NULL && strstr(tyg_error(m), "other flags") != NULL);
 		tyg_error_clear(m);
 	}
 	// code in the exec section

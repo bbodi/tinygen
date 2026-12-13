@@ -306,7 +306,7 @@ struct tyg_type {
 	i64              align;
 	tyg_type const * elem;     // Array
 	i64              count;    // Array
-	tyg_field *      fields;   // Record
+	tyg_field const *fields;   // Record
 	i32              field_count;
 	char const *     c_name;   // Record: tyg_type_name's, for the C output, NULL: tyg_r<n>
 	char const **    c_fields; // its fields' names, an entry NULL: f<i>

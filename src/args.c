@@ -143,6 +143,10 @@ TG_INTERNAL i32 tg_a64_varargs(tgProc *p, tgAbiFunc *abi, tgCallArgArray *call_a
 		tgType st = tg_t_scalar(v->type);
 		tgCallArg a;
 		i32 *next;
+		if (stack > TG_MAX_FRAME) {
+			tg_fail(p, "stack frame too large");
+			break;
+		}
 		memset(&a, 0, sizeof(a));
 		if (st == tgType_None || v->val == 0) {
 			tyg_type const *t = v->type;
@@ -306,6 +310,10 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 			tgArgValue const *v = &args[arg_index];
 			tgType st = tg_t_scalar(v->type);
 			tgCallArg a;
+			if (stack > TG_MAX_FRAME) {
+				tg_fail(p, "stack frame too large");
+				break;
+			}
 			if (st == tgType_None || v->val == 0) {
 				tg_fail(p, "aggregate c vararg");
 				break;

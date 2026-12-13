@@ -260,8 +260,9 @@ typedef struct tgCoffOutReloc { u32 offset; u32 sym; u16 type; } tgCoffOutReloc;
 TG_ARRAY(tgCoffOutRelocArray, tgCoffOutReloc);
 
 TG_INTERNAL u32 tg_coff_align_flag(i64 align) {
+	TG_ASSERT(align <= 8192); // the API rejects more: the field holds up to IMAGE_SCN_ALIGN_8192BYTES
 	u32 log = 0;
-	while (((i64)1 << log) < align && log < 13) log++;
+	while (((i64)1 << log) < align) log++;
 	return (log + 1) << 20;
 }
 
@@ -405,11 +406,12 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		tg_coff_directive(d, " -export:", s->name); // the MinGW spelling, which link and lld also take
 		if ((s->flags & tgSymbolFlag_Func) == 0) tgb_bytes(d, ",data", 5);
 	}
-	// A common symbol gets the alignment of its size, up to 32 bytes, from link and lld-link;
-	// a larger one needs -aligncomm, which lld-link and GNU ld take, like clang's for MinGW.
+	// link and lld-link align a common symbol like its size, up to 32 bytes, so its size is
+	// raised to its alignment (see below), like LLVM's for MSVC. More than 32 needs -aligncomm,
+	// which lld-link and GNU ld take and link.exe does not.
 	for (isize i = 0; i < m->symbols.count; i++) {
 		tgSymbol const *s = &m->symbols.data[i];
-		if (s->common_align == 0 || s->common_align <= tg_min(tg_next_pow2(s->size), (i64)32)) continue;
+		if (s->common_align <= 32) continue;
 		tgBytes *d = &w.sec[tgCoff_Drectve];
 		tg_coff_directive(d, " -aligncomm:", s->name);
 		char buf[8];
@@ -480,7 +482,7 @@ TG_INTERNAL bool tg_write_coff(tgModule *m, tgBytes *out) {
 		cs.type = (s->flags & tgSymbolFlag_Func) ? 0x20 : 0;
 		cs.storage_class = 2; // external
 		if (common) {
-			cs.value = (u32)s->size; // undefined with a size: common
+			cs.value = (u32)tg_max(s->size, tg_min(s->common_align, (i64)32)); // undefined with a size: common
 		} else if (!undef) {
 			cs.section = number[tg_coff_section_of(s->section)];
 			cs.value = (u32)tg_coff_symbol_offset(&w, s);

@@ -29,16 +29,25 @@
  * tyg_proc_end returns it, and the procedure is discarded.
  *
  * A call given a NULL module does nothing and fails the same way: it returns nonzero, NULL,
- * TYG_NO_SYM or 0 (a file id), and records no error, as there is no module to hold it.
+ * TYG_NO_SYM or 0 (a file id), and records no error, as there is no module to hold it. Four
+ * type constructors still work with a NULL m, as they need no module state: tyg_type_scalar (but
+ * not TYG_F80, whose layout depends on the target), tyg_type_int (for an integer scalar),
+ * tyg_type_ptr and tyg_type_void. So do tyg_va_list_size, which returns 8 then, and
+ * tyg_va_list_align. Every other call that takes a module does nothing and fails.
  * Data and symbol sizes, offsets and alignments are limited to 2^31 - 1 bytes (the 32-bit
- * fields of COFF and Mach-O); a larger one is an ordinary error.
+ * fields of COFF and Mach-O); a larger one is an ordinary error. Object files cap alignment
+ * lower: 8192 bytes on COFF, the most a section header holds, and 32768 bytes for a Mach-O
+ * common symbol, whose 4-bit field holds log2 15 at most.
  *
  * Memory
  * ------
- * Running out of memory aborts the process, and so does a size no machine could hold (an
- * array of more than 2^63 bytes). tinygen prints "tinygen: file:line: assertion failed" to
- * stderr and calls abort(). An embedder that wants another policy defines TG_ABORT while
- * compiling src/tinygen.c, for example -DTG_ABORT()=my_oom_handler(); it must not return.
+ * Running out of memory aborts the process, and so does a size too large to address (an arena
+ * allocation of 2^62 bytes or more, an array of more than 2^63 - 1 bytes). tinygen prints
+ * "tinygen: file:line: assertion failed" to stderr and calls abort(). An embedder that wants
+ * another policy defines TG_ABORT while compiling src/tinygen.c, for example
+ * -DTG_ABORT()=my_oom_handler() with my_oom_handler declared before the first use, for example
+ * by -include my_oom.h; it must not return.
+ *
  * tyg_module_new is the one exception: it returns NULL when it cannot allocate the module.
  */
 #ifndef TINYGEN_H
@@ -247,8 +256,10 @@ int tyg_alias(tyg_module *m, tyg_sym alias, tyg_sym target);
 
 /* Makes `sym`, a global data symbol, a common symbol: zero filled data the
  * linker merges with the other objects' common symbols and definitions. On COFF
- * link.exe aligns it to its size, up to 32 bytes; a larger alignment is a
- * -aligncomm directive, which lld-link and GNU ld honour and link.exe does not. */
+ * the linker aligns a common symbol by its size, up to 32 bytes, so tinygen
+ * writes the size raised to the alignment, up to 32. An alignment over 32 relies
+ * on a -aligncomm directive: lld-link and GNU ld honour it, and MSVC link.exe
+ * does not, capping common alignment at 32 bytes. */
 int tyg_common(tyg_module *m, tyg_sym sym, int64_t size, int64_t align);
 
 /* -------------------------------------------------------------------------

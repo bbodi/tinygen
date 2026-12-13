@@ -338,6 +338,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	TG_ASSERT(sec && sec_size && sec_align && sec_relocs && infos && sect_number && sect_addr && keep && reloff && layout);
 	for (isize i = 0; i < nout; i++) sec_align[i] = 1;
 
+	bool ok = true;
 	bool arm64 = tg_is_arm64(m);
 	tgMachoWriter w;
 	memset(&w, 0, sizeof(w));
@@ -404,6 +405,10 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 			i32 o = tg_macho_add_sym(&w, s->name, "_", "");
 			u16 log = 0;
 			while (((i64)1 << log) < s->common_align) log++;
+			if (log > 15) { // SET_COMM_ALIGN has 4 bits; tyg_common rejects more
+				tg_set_error(m, "the common symbol %s is aligned past Mach-O's limit of 32768 bytes", s->name.text);
+				ok = false;
+			}
 			w.out_syms.data[o].n_type = MACHO_N_UNDF | MACHO_N_EXT;
 			w.out_syms.data[o].n_desc = (u16)(log << 8);
 			w.out_syms.data[o].offset = s->size;
@@ -639,6 +644,9 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	// the table is ordered: locals, defined externals, undefined externals
 	tgI32Array order;
 	memset(&order, 0, sizeof(order));
+	tgBytes strtab, cmds;
+	memset(&strtab, 0, sizeof(strtab));
+	memset(&cmds, 0, sizeof(cmds));
 	tg_array_reserve(&order, w.out_syms.count);
 	u32 nlocal = 0, nextdef = 0, nundef = 0;
 	for (i32 pass = 0; pass < 3; pass++) {
@@ -719,6 +727,11 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		if (!infos[i].zerofill) file_end_addr = addr;
 	}
 	i64 vmsize = addr;
+	if (nsects > 255) { // n_sect is one byte
+		tg_set_error(m, "the object has %d sections, over Mach-O's limit of 255", nsects);
+		ok = false;
+	}
+	if (!ok) goto done;
 
 	u32 sizeofcmds = (u32)(sizeof(tgMachoSegmentCommand) + (usize)nsects*sizeof(tgMachoSection) +
 	                       sizeof(tgMachoBuildVersion) + sizeof(tgMachoSymtabCommand) + sizeof(tgMachoDysymtabCommand));
@@ -777,8 +790,6 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	}
 
 	// the symbol and string tables
-	tgBytes strtab;
-	memset(&strtab, 0, sizeof(strtab));
 	tg_array_reserve(&strtab, 4096);
 	tgb_u8(&strtab, ' ');
 	tgb_u8(&strtab, 0);
@@ -808,8 +819,6 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	tgb_bytes(out, strtab.data, strtab.count);
 
 	// header and load commands
-	tgBytes cmds;
-	memset(&cmds, 0, sizeof(cmds));
 	tg_array_reserve(&cmds, sizeofcmds);
 	{
 		char segname[16];
@@ -890,6 +899,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	tg_put_u32(out->data + 28, 0);
 	memmove(out->data + sizeof(tgMachoHeader), cmds.data, (usize)cmds.count);
 
+done:
 	for (isize i = 0; i < nout; i++) {
 		tg_array_free(&sec[i]);
 		tg_array_free(&sec_relocs[i]);
@@ -912,5 +922,5 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 	tg_array_free(&cmds);
 	free(sym_out);
 	free(referenced);
-	return true;
+	return ok;
 }

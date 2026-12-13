@@ -290,6 +290,13 @@ int tyg_symbol_add_flags(tyg_module *m, tyg_sym sym, unsigned flags) {
 	return 0;
 }
 
+// COFF section headers hold alignments up to 8192 bytes
+TG_INTERNAL bool tg_coff_align_ok(tyg_module *m, i64 align, char const *what) {
+	if (m->target.os != TYG_OS_WINDOWS || m->target.output == TYG_OUTPUT_C || align <= 8192) return true;
+	tg_set_error(m, "%s: alignment %lld is over COFF's limit of 8192 bytes", what, (long long)align);
+	return false;
+}
+
 int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes, int64_t size, int64_t align) {
 	if (m == NULL) return 1;
 	if (sym < 0 || sym >= m->symbols.count) {
@@ -306,6 +313,7 @@ int tyg_data(tyg_module *m, tyg_sym sym, tyg_section section, const void *bytes,
 		tg_set_error(m, "tyg_data: bad size %lld or alignment %lld", (long long)size, (long long)align);
 		return 1;
 	}
+	if (!tg_coff_align_ok(m, align, "tyg_data")) return 1;
 	tgSection sec = tgSection_Undef;
 	switch (section) {
 	case TYG_SECTION_RODATA: sec = tgSection_Rodata; break;
@@ -480,9 +488,16 @@ int tyg_data_named(tyg_module *m, tyg_sym sym, const char *section, unsigned fla
 		tg_set_error(m, "tyg_data_named: bad size %lld or alignment %lld", (long long)size, (long long)align);
 		return 1;
 	}
+	if (!tg_coff_align_ok(m, align, "tyg_data_named")) return 1;
 	bool nobits = (flags & TYG_SECF_ZERO) != 0;
 	if (!nobits && bytes == NULL && size > 0) {
 		tg_set_error(m, "tyg_data_named: %s needs bytes", m->symbols.data[sym].name.text);
+		return 1;
+	}
+	// a section this call would make is empty, so size and align alone can reject it; check them
+	// before it exists, or the object keeps a ghost section
+	if (size > TG_MAX_SECTION_SIZE || align > TG_MAX_SECTION_SIZE) {
+		tg_set_error(m, "tyg_data_named: size %lld does not fit in a section (the limit is %lld bytes)", (long long)size, (long long)TG_MAX_SECTION_SIZE);
 		return 1;
 	}
 	isize found = tg_named_section_get(m, section, flags, "tyg_data_named");
@@ -506,6 +521,12 @@ int tyg_common(tyg_module *m, tyg_sym sym, int64_t size, int64_t align) {
 	if (!tg_check_definable(m, sym, "tyg_common")) return 1;
 	if (size < 0 || size > TG_MAX_SECTION_SIZE || align < 1 || align > TG_MAX_SECTION_SIZE || !tg_is_pow2(align)) {
 		tg_set_error(m, "tyg_common: bad size %lld or alignment %lld", (long long)size, (long long)align);
+		return 1;
+	}
+	if (!tg_coff_align_ok(m, align, "tyg_common")) return 1;
+	// Mach-O keeps a common symbol's log2 alignment in 4 bits of n_desc
+	if (m->target.os == TYG_OS_DARWIN && m->target.output != TYG_OUTPUT_C && align > 32768) {
+		tg_set_error(m, "tyg_common: alignment %lld is over Mach-O's limit of 32768 bytes", (long long)align);
 		return 1;
 	}
 	if (!(m->symbols.data[sym].flags & tgSymbolFlag_Global)) {

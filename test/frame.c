@@ -67,6 +67,45 @@ static void expect_refused(char const *target, char const *what, int count, int6
 	tyg_module_free(m);
 }
 
+// A record of `size` bytes passed by value: a callee taking it as its only parameter, or a caller
+// passing the memory behind its pointer parameter to an external function (no big local, so only
+// the ABI sees the size). Sizes past the frame limit must fail the procedure and not truncate to
+// a smaller copy.
+static int build_byval(char const *name, int caller, int64_t size) {
+	tyg_field f = {i64t(), 0};
+	const tyg_type *rec = tyg_type_record(m, size, 8, &f, 1);
+	const tyg_type *recs[1] = {rec};
+	const tyg_type *ptrs[1] = {tyg_type_ptr(m)};
+	tyg_sig *by_value = tyg_sig_new(m, i64t(), recs, 1, 0);
+	tyg_sig *by_ptr = tyg_sig_new(m, i64t(), ptrs, 1, 0);
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, name, TYG_SYM_FUNC | TYG_SYM_GLOBAL), caller ? by_ptr : by_value);
+	if (caller) {
+		tyg_arg arg = tyg_arg_mem(tyg_at_val(tyg_param(p, 0), 0));
+		tyg_sym ext = tyg_symbol(m, "tg_byval_ext", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+		tyg_ret(p, tyg_call(p, by_value, tyg_direct(ext), &arg, 1, NULL, NULL));
+	} else {
+		tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_val(tyg_param(p, 0), 0)));
+	}
+	return tyg_proc_end(p);
+}
+
+// refused: 0 when the target passes the record by pointer to the caller's copy, so a callee has
+// nothing to copy and builds
+static void expect_byval(char const *target, char const *what, int caller, int64_t size, int refused) {
+	tyg_target t;
+	int failed;
+	if (!parse_target(target, &t)) exit(2);
+	m = tyg_module_new(t, "frame.tg");
+	if (!m) { fprintf(stderr, "no module\n"); exit(1); }
+	failed = build_byval("tg_byval", caller, size) != 0;
+	if (refused ? !failed || strstr(tyg_error(m), "too large") == NULL : failed) {
+		fprintf(stderr, "frame %s, %s: expected a \"too large\" failure, got %s\"%s\"\n", target, what,
+		        failed ? "" : "success, ", tyg_error(m) ? tyg_error(m) : "");
+		exit(1);
+	}
+	tyg_module_free(m);
+}
+
 int main(int argc, char **argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: frame out.o linux-x64|linux-arm64|macos-arm64|macos-x64|windows [fast]\n");
@@ -78,6 +117,13 @@ int main(int argc, char **argv) {
 		expect_refused(targets[i], "one 1 << 40 local", 1, (int64_t)1 << 40, 8);
 		expect_refused(targets[i], "two 0x20000000 locals, 64 aligned", 2, 0x20000000, 64);
 		expect_refused(targets[i], "one 0x7ffffff8 local", 1, 0x7ffffff8, 8);
+		for (int caller = 0; caller < 2; caller++) {
+			char const *side = caller ? "caller" : "callee";
+			int refused = caller ? 1 : i == 0; // i 0 is linux-x64, the one by-value target
+			expect_byval(targets[i], side, caller, ((int64_t)1 << 31) + 16, refused);
+			expect_byval(targets[i], side, caller, ((int64_t)3 << 30), refused);
+			expect_byval(targets[i], side, caller, ((int64_t)1 << 32) + 16, refused);
+		}
 	}
 
 	tyg_target t;

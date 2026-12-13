@@ -7,7 +7,7 @@ rem   make.bat              build\tinygen.obj and build\tinygen.lib
 rem   make.bat test         test\run.bat
 rem   make.bat bench        build and run the benchmark on the windows target
 rem   make.bat examples     build and run examples\hello.c and examples\add.c
-rem   make.bat clean        remove what make.bat and test\run.bat put in build
+rem   make.bat clean        remove build\, like make clean
 rem
 rem /std:c11 is the lowest mode that gives MSVC the C99 the source uses: cl has no /std:c99,
 rem and without /std it compiles a C89 dialect. It needs Visual Studio 2019 16.8 or later.
@@ -56,7 +56,7 @@ call :lib || exit /b 1
 if not exist "%B%\examples" mkdir "%B%\examples"
 %CC% /nologo /std:c11 %CFLAGS% /Iinclude examples\hello.c "%B%\tinygen.lib" "/Fo%B%\examples\\" "/Fe:%B%\examples\hello_gen.exe" || exit /b 1
 pushd "%B%\examples"
-hello_gen.exe && move /y hello.o hello.obj >nul && %CC% /nologo hello.obj /Fe:hello.exe && hello.exe
+hello_gen.exe && move /y hello.o hello.obj >nul && %CC% /nologo hello.obj /Fe:hello.exe /link /defaultlib:libcmt && hello.exe
 set rc=%errorlevel%
 popd
 if not "%rc%"=="0" exit /b 1
@@ -67,8 +67,7 @@ if not "%rc%"=="0" exit /b 1
 exit /b %errorlevel%
 
 :clean
-for %%f in (tinygen.obj tinygen.lib bench.exe bench.obj) do if exist "%B%\%%f" del /q "%B%\%%f"
-for %%d in (obj msvc clang-cl examples) do if exist "%B%\%%d" rmdir /s /q "%B%\%%d"
+if exist "%B%" rmdir /s /q "%B%"
 exit /b 0
 
 rem puts the compiler on the path, through vcvars64.bat if cl is missing

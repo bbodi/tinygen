@@ -23,7 +23,6 @@
 // va_list is a plain pointer into it.
 
 // Defined by ir.c, later in the unity build.
-TG_INTERNAL void tg_fail(tgProc *p, char const *reason);
 TG_INTERNAL u32  tg_convop(tgProc *p, tgOp op, tgType dst, tgType src, u32 a);
 TG_INTERNAL i32  tg_add_local_raw(tgProc *p, i64 size, i64 align);
 TG_INTERNAL void tg_store(tgProc *p, tgType t, tgMem mem, u32 v);
@@ -170,6 +169,11 @@ TG_INTERNAL tgAbiFunc *x64_abi_compute_win64(tyg_sig const *sig, tyg_type const 
 			*reason = "win64 abi param";
 			return NULL;
 		}
+		// one 8 byte slot per argument, so this keeps the 32-bit stack size from wrapping
+		if (s.slot > TG_MAX_FRAME / 8) {
+			*reason = "stack frame too large";
+			return NULL;
+		}
 		tg_array_add(&f->params, arg);
 	}
 	f->gpr_count = s.slot;
@@ -195,6 +199,10 @@ TG_INTERNAL i32 x64_win64_varargs(tgProc *p, tgAbiFunc *abi, tgCallArgArray *cal
 		tgArgValue const *v = &args[arg_index];
 		tgType st = tg_t_scalar(v->type);
 		tgCallArg a;
+		if (slot > TG_MAX_FRAME / 8) {
+			tg_fail(p, "stack frame too large");
+			break;
+		}
 		memset(&a, 0, sizeof(a));
 		if (st == tgType_None || v->val == 0) {
 			i64 size = v->type->size;

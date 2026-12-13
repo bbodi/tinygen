@@ -1,6 +1,7 @@
 /* What a target cannot do must fail with an error, not an assert or a broken object:
  * long double on arm64 Linux, thread local named sections off ELF, Mach-O section names
- * the format cannot hold. Also checks the Mach-O section type a named section gets. */
+ * the format cannot hold, alignments and section counts past the object format's fields.
+ * Also checks the Mach-O section type a named section gets and how COFF commons align. */
 #include "tinygen.h"
 #include <stdio.h>
 #include <string.h>
@@ -155,10 +156,149 @@ static void macho_section_types(void) {
 	tyg_module_free(m);
 }
 
+static uint32_t get_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t get_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+/* The n_desc of the Mach-O symbol `name`, or -1. */
+static long macho_sym_desc(const uint8_t *o, size_t size, char const *name) {
+	uint32_t ncmds = get_u32(o + 16), at = 32;
+	for (uint32_t c = 0; c < ncmds && at + 8 <= size; c++) {
+		if (get_u32(o + at) == 0x2) { /* LC_SYMTAB */
+			uint32_t symoff = get_u32(o + at + 8), nsyms = get_u32(o + at + 12), stroff = get_u32(o + at + 16);
+			for (uint32_t i = 0; i < nsyms; i++) {
+				const uint8_t *n = o + symoff + 16*i;
+				if (strcmp((char const *)o + stroff + get_u32(n), name) == 0) return get_u16(n + 6);
+			}
+		}
+		at += get_u32(o + at + 4);
+	}
+	return -1;
+}
+
+/* A Mach-O common symbol keeps log2 of its alignment in 4 bits of n_desc: 2^15 at most. */
+static void macho_common_align(void) {
+	tyg_module *m = new_module(TYG_ARCH_ARM64, TYG_OS_DARWIN);
+	CHECK(tyg_common(m, tyg_symbol(m, "c64k", TYG_SYM_GLOBAL), 8, 65536) != 0);
+	CHECK(error_has(m, "32768"));
+	tyg_error_clear(m);
+	CHECK(tyg_common(m, tyg_symbol(m, "c32k", TYG_SYM_GLOBAL), 8, 32768) == 0);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
+	CHECK(macho_sym_desc(bytes, size, "_c32k") == 0x0f00);
+	CHECK(macho_sym_desc(bytes, size, "_c64k") == -1);
+	tyg_module_free(m);
+}
+
+/* n_sect is one byte. A module holds 249 named sections at most; with __text that fits,
+ * and the fixed data, zerofill and thread local sections push it past 255, which fails cleanly. */
+static void macho_section_count(void) {
+	static const int one = 1;
+	for (int more = 0; more <= 1; more++) {
+		tyg_module *m = new_module(TYG_ARCH_X64, TYG_OS_DARWIN);
+		define_ok_proc(m, "f");
+		for (int i = 0; i < 249; i++) {
+			char sym[16], sect[32];
+			snprintf(sym, sizeof(sym), "d%d", i);
+			snprintf(sect, sizeof(sect), "__DATA,tg_%d", i);
+			CHECK(tyg_data_named(m, tyg_symbol(m, sym, TYG_SYM_GLOBAL), sect, TYG_SECF_WRITE, &one, 4, 4) == 0);
+		}
+		if (more) {
+			CHECK(tyg_data(m, tyg_symbol(m, "r", TYG_SYM_GLOBAL), TYG_SECTION_RODATA, &one, 4, 4) == 0);
+			CHECK(tyg_data(m, tyg_symbol(m, "w", TYG_SYM_GLOBAL), TYG_SECTION_DATA, &one, 4, 4) == 0);
+			CHECK(tyg_data(m, tyg_symbol(m, "z", TYG_SYM_GLOBAL), TYG_SECTION_BSS, NULL, 4, 4) == 0);
+			CHECK(tyg_data(m, tyg_symbol(m, "t", TYG_SYM_GLOBAL), TYG_SECTION_TDATA, &one, 4, 4) == 0);
+			CHECK(tyg_data(m, tyg_symbol(m, "tz", TYG_SYM_GLOBAL), TYG_SECTION_TBSS, NULL, 4, 4) == 0);
+		}
+		const uint8_t *bytes = NULL;
+		size_t size = 0;
+		int r = tyg_module_emit(m, &bytes, &size);
+		if (!more) CHECK(r == 0);
+		else CHECK(r != 0 && error_has(m, "255"));
+		tyg_module_free(m);
+	}
+}
+
+/* The COFF section `name` header, or NULL; COFF symbol `name` (8 bytes or less), or NULL. */
+static const uint8_t *coff_section(const uint8_t *o, char const *name) {
+	uint16_t nsec = get_u16(o + 2);
+	const uint8_t *h = o + 20 + get_u16(o + 16);
+	for (uint16_t i = 0; i < nsec; i++, h += 40) if (strncmp((char const *)h, name, 8) == 0) return h;
+	return NULL;
+}
+static const uint8_t *coff_symbol(const uint8_t *o, char const *name) {
+	uint32_t symptr = get_u32(o + 8), nsyms = get_u32(o + 12);
+	for (uint32_t i = 0; i < nsyms; i += 1 + o[symptr + 18*i + 17]) {
+		const uint8_t *s = o + symptr + 18*i;
+		if (get_u32(s) != 0 && strncmp((char const *)s, name, 8) == 0) return s;
+	}
+	return NULL;
+}
+static int has_bytes(const uint8_t *o, size_t size, char const *text) {
+	size_t n = strlen(text);
+	for (size_t i = 0; i + n <= size; i++) if (memcmp(o + i, text, n) == 0) return 1;
+	return 0;
+}
+
+/* A COFF section header holds alignments up to 8192 bytes; more fails, and leaves no section. */
+static void coff_align_limit(void) {
+	tyg_module *m = new_module(TYG_ARCH_X64, TYG_OS_WINDOWS);
+	CHECK(tyg_data(m, tyg_symbol(m, "b16k", TYG_SYM_GLOBAL), TYG_SECTION_BSS, NULL, 4, 16384) != 0);
+	CHECK(error_has(m, "8192"));
+	tyg_error_clear(m);
+	CHECK(tyg_data_named(m, tyg_symbol(m, "n16k", TYG_SYM_GLOBAL), ".tg16k", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, 4, 16384) != 0);
+	CHECK(error_has(m, "8192"));
+	tyg_error_clear(m);
+	CHECK(tyg_common(m, tyg_symbol(m, "c16k", TYG_SYM_GLOBAL), 4, 16384) != 0);
+	CHECK(error_has(m, "8192"));
+	tyg_error_clear(m);
+	CHECK(tyg_data(m, tyg_symbol(m, "b8k", TYG_SYM_GLOBAL), TYG_SECTION_BSS, NULL, 4, 8192) == 0);
+	CHECK(tyg_data_named(m, tyg_symbol(m, "n8k", TYG_SYM_GLOBAL), ".tg8k", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, 4, 8192) == 0);
+	CHECK(tyg_common(m, tyg_symbol(m, "c8k", TYG_SYM_GLOBAL), 4, 8192) == 0);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
+	const uint8_t *bss = coff_section(bytes, ".bss"), *n8k = coff_section(bytes, ".tg8k");
+	CHECK(bss && (get_u32(bss + 36) & 0xF00000) == 0xE00000); /* IMAGE_SCN_ALIGN_8192BYTES */
+	CHECK(n8k && (get_u32(n8k + 36) & 0xF00000) == 0xE00000);
+	CHECK(coff_section(bytes, ".tg16k") == NULL);
+	tyg_module_free(m);
+}
+
+/* link.exe aligns a common symbol like its size, up to 32: the size is raised to the alignment,
+ * like LLVM's for MSVC, and only a larger alignment needs -aligncomm. */
+static void coff_common_align(void) {
+	tyg_module *m = new_module(TYG_ARCH_X64, TYG_OS_WINDOWS);
+	CHECK(tyg_common(m, tyg_symbol(m, "c16", TYG_SYM_GLOBAL), 4, 16) == 0);
+	CHECK(tyg_common(m, tyg_symbol(m, "c20", TYG_SYM_GLOBAL), 20, 16) == 0);
+	CHECK(tyg_common(m, tyg_symbol(m, "c4", TYG_SYM_GLOBAL), 4, 4) == 0);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
+	const uint8_t *c16 = coff_symbol(bytes, "c16"), *c20 = coff_symbol(bytes, "c20"), *c4 = coff_symbol(bytes, "c4");
+	CHECK(c16 && get_u32(c16 + 8) == 16 && get_u16(c16 + 12) == 0);
+	CHECK(c20 && get_u32(c20 + 8) == 20);
+	CHECK(c4 && get_u32(c4 + 8) == 4);
+	CHECK(!has_bytes(bytes, size, "aligncomm"));
+	tyg_module_free(m);
+
+	m = new_module(TYG_ARCH_X64, TYG_OS_WINDOWS);
+	CHECK(tyg_common(m, tyg_symbol(m, "c64", TYG_SYM_GLOBAL), 16, 64) == 0);
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
+	const uint8_t *c64 = coff_symbol(bytes, "c64");
+	CHECK(c64 && get_u32(c64 + 8) == 32);
+	CHECK(has_bytes(bytes, size, "-aligncomm:c64,6"));
+	tyg_module_free(m);
+}
+
 int main(void) {
 	long_double_arm64_linux();
 	named_sections();
 	macho_section_types();
+	macho_common_align();
+	macho_section_count();
+	coff_align_limit();
+	coff_common_align();
 	printf(failures ? "unsupported: %d FAILED\n" : "unsupported: all passed\n", failures);
 	return failures != 0;
 }
