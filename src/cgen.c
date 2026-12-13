@@ -226,6 +226,12 @@ static char const tg_c_prelude_1b[] =
 	"#endif\n";
 
 static char const tg_c_prelude_2[] =
+	// clang-cl turns an aligned common into a strong .bss definition on MSVC COFF
+	"#if defined(__clang__) && defined(_MSC_VER)\n"
+	"#define TYG_COMMON_ALIGNED(n)\n"
+	"#else\n"
+	"#define TYG_COMMON_ALIGNED(n) TYG_ALIGNED(n)\n"
+	"#endif\n"
 	// the builtin, not the memcpy _FORTIFY_SOURCE makes a __memcpy_chk call, which clang turns
 	// into a move only after its loop vectorizer has given up on the loop holding it
 	"#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n"
@@ -1286,7 +1292,7 @@ TG_INTERNAL void tg_c_data_decl(tgModule *m, tgBytes *b, i32 sym, i32 data, bool
 	tgSymbol const *s = &m->symbols.data[sym], *d = &m->symbols.data[data];
 	bool defined = d->section != tgSection_Undef || d->common_align != 0;
 	i64 align = d->common_align ? d->common_align : d->align;
-	if (align > 1 && defined && s->alias_of == 0) tg_c_printf(b, "TYG_ALIGNED(%lld) ", (long long)align);
+	if (align > 1 && defined && s->alias_of == 0) tg_c_printf(b, d->common_align != 0 ? "TYG_COMMON_ALIGNED(%lld) " : "TYG_ALIGNED(%lld) ", (long long)align);
 	char const *storage = tg_c_storage(s, defined);
 	if (d->common_align != 0) {
 		tg_c_puts(b, "TYG_COMMON ");
