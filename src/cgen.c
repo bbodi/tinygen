@@ -107,6 +107,12 @@ static char const tg_c_prelude_1[] =
 	"#define TYG_WEAK_FUNC __attribute__((weak))\n"
 	"#define TYG_NOFOLD(T, x) ((T)(x))\n"
 	"#define TYG_SECTION(name) __attribute__((section(name)))\n"
+	// Mach-O wants "segment,section"
+	"#if defined(__APPLE__)\n"
+	"#define TYG_SECTION_SEG(seg, name) __attribute__((section(seg \",\" name)))\n"
+	"#else\n"
+	"#define TYG_SECTION_SEG(seg, name) __attribute__((section(name)))\n"
+	"#endif\n"
 	"#define TYG_ASM_NAME(name) __asm__(TYG_STR(__USER_LABEL_PREFIX__) name)\n"
 	"#define TYG_ALTERNATE_NAME(c, name)\n"
 	"#define TYG_COMMON __attribute__((common))\n"
@@ -143,10 +149,21 @@ static char const tg_c_prelude_1b[] =
 	"#define TYG_PROTECTED __attribute__((visibility(\"protected\")))\n"
 	"#endif\n"
 	"#endif\n"
+	// Mach-O has no alias attribute: file-scope asm defines the alias, so the C only declares it
 	"#if defined(__APPLE__)\n"
 	"#define TYG_ALIAS(target)\n"
+	"#define TYG_ALIAS_STATIC extern\n"
+	"#define TYG_ALIAS_USED\n"
+	"#define TYG_ALIAS_UNUSED\n"
+	"#define TYG_MACHO_DIR(dir, name) __asm__(dir \" \" TYG_STR(__USER_LABEL_PREFIX__) name);\n"
+	"#define TYG_MACHO_ALIAS(name, target) __asm__(\".set \" TYG_STR(__USER_LABEL_PREFIX__) name \", \" TYG_STR(__USER_LABEL_PREFIX__) target);\n"
 	"#else\n"
 	"#define TYG_ALIAS(target) __attribute__((alias(target)))\n"
+	"#define TYG_ALIAS_STATIC static\n"
+	"#define TYG_ALIAS_USED TYG_USED\n"
+	"#define TYG_ALIAS_UNUSED TYG_UNUSED\n"
+	"#define TYG_MACHO_DIR(dir, name)\n"
+	"#define TYG_MACHO_ALIAS(name, target)\n"
 	"#endif\n"
 	"#elif defined(_MSC_VER)\n"
 	"#define TYG_ALIGNED(n) __declspec(align(n))\n"
@@ -157,6 +174,7 @@ static char const tg_c_prelude_1b[] =
 	// cl refuses a division whose divisor it has propagated to a constant (C2124): an identity call hides it
 	"#define TYG_NOFOLD(T, x) ((T)tyg_nofold((uint64_t)(x)))\n"
 	"#define TYG_SECTION(name)\n"
+	"#define TYG_SECTION_SEG(seg, name)\n"
 	"#define TYG_ASM_NAME(name)\n"
 	"#define TYG_ALTERNATE_NAME(c, name) __pragma(comment(linker, \"/alternatename:\" #c \"=\" name))\n"
 	"#define TYG_COMMON\n"
@@ -172,6 +190,11 @@ static char const tg_c_prelude_1b[] =
 	"#define TYG_EXPORT __declspec(dllexport)\n"
 	"#define TYG_DLLIMPORT __declspec(dllimport)\n"
 	"#define TYG_ALIAS(target)\n"
+	"#define TYG_ALIAS_STATIC static\n"
+	"#define TYG_ALIAS_USED TYG_USED\n"
+	"#define TYG_ALIAS_UNUSED TYG_UNUSED\n"
+	"#define TYG_MACHO_DIR(dir, name)\n"
+	"#define TYG_MACHO_ALIAS(name, target)\n"
 	"#else\n"
 	"#define TYG_ALIGNED(n)\n"
 	"#define TYG_THREAD\n"
@@ -179,6 +202,7 @@ static char const tg_c_prelude_1b[] =
 	"#define TYG_WEAK_FUNC\n"
 	"#define TYG_NOFOLD(T, x) ((T)(x))\n"
 	"#define TYG_SECTION(name)\n"
+	"#define TYG_SECTION_SEG(seg, name)\n"
 	"#define TYG_ASM_NAME(name)\n"
 	"#define TYG_ALTERNATE_NAME(c, name)\n"
 	"#define TYG_COMMON\n"
@@ -194,6 +218,11 @@ static char const tg_c_prelude_1b[] =
 	"#define TYG_EXPORT\n"
 	"#define TYG_DLLIMPORT\n"
 	"#define TYG_ALIAS(target)\n"
+	"#define TYG_ALIAS_STATIC static\n"
+	"#define TYG_ALIAS_USED TYG_USED\n"
+	"#define TYG_ALIAS_UNUSED TYG_UNUSED\n"
+	"#define TYG_MACHO_DIR(dir, name)\n"
+	"#define TYG_MACHO_ALIAS(name, target)\n"
 	"#endif\n";
 
 static char const tg_c_prelude_2[] =
@@ -1125,7 +1154,17 @@ TG_INTERNAL bool tg_c_is_const(tgModule *m, tgSection sec) {
 // The storage class of a symbol's declaration: a symbol defined here is static unless it
 // is global.
 TG_INTERNAL char const *tg_c_storage(tgSymbol const *s, bool defined) {
-	return defined && !(s->flags & tgSymbolFlag_Global) ? "static " : "extern ";
+	if (defined && !(s->flags & tgSymbolFlag_Global)) return s->alias_of != 0 ? "TYG_ALIAS_STATIC " : "static ";
+	return "extern ";
+}
+
+// Whether an alias ends at sym. The compiler sees no use of a target the file-scope asm
+// of a Mach-O alias names, so a static one needs TYG_USED.
+TG_INTERNAL bool tg_c_is_alias_target(tgModule *m, i32 sym) {
+	for (isize i = 0; i < m->symbols.count; i++) {
+		if (m->symbols.data[i].alias_of != 0 && tg_alias_target(m, (i32)i) == &m->symbols.data[sym]) return true;
+	}
+	return false;
 }
 
 // Prints the attributes of a symbol's declaration and the storage class. Static data is
@@ -1144,11 +1183,21 @@ TG_INTERNAL void tg_c_attrs(tgModule *m, tgBytes *b, i32 sym, char const *storag
 	// the object writers' rule: only a DLL's undefined data is imported, never a function
 	if ((s->flags & tgSymbolFlag_DllImport) && !(s->flags & tgSymbolFlag_Func) && s->section == tgSection_Undef && m->target.os == TYG_OS_WINDOWS) tg_c_puts(b, "TYG_DLLIMPORT ");
 	if (s->alias_of == 0 && s->section >= tgSection_COUNT) {
-		tg_c_puts(b, "TYG_SECTION(");
-		tg_c_string(b, tg_named_section(m, s->section)->name);
+		tgNamedSection const *ns = tg_named_section(m, s->section);
+		if (memchr(ns->name.text, ',', (usize)ns->name.len) != NULL) {
+			tg_c_puts(b, "TYG_SECTION(");
+		} else {
+			// as the Mach-O writer picks: __TEXT for code and plain read-only data
+			bool relocs = false;
+			for (isize i = 0; i < m->relocs.count && !relocs; i++) relocs = m->relocs.data[i].section == s->section;
+			bool text = (ns->flags & TYG_SECF_EXEC) || (!(ns->flags & (TYG_SECF_WRITE | TYG_SECF_ZERO | TYG_SECF_TLS)) && !relocs);
+			tg_c_puts(b, text ? "TYG_SECTION_SEG(\"__TEXT\", " : "TYG_SECTION_SEG(\"__DATA\", ");
+		}
+		tg_c_string(b, ns->name);
 		tg_c_puts(b, ") ");
 	}
-	if (strcmp(storage, "static ") == 0) tg_c_puts(b, tg_c_is_func(m, sym) ? "TYG_UNUSED " : "TYG_USED ");
+	if (strcmp(storage, "static ") == 0) tg_c_puts(b, tg_c_is_func(m, sym) && !tg_c_is_alias_target(m, sym) ? "TYG_UNUSED " : "TYG_USED ");
+	else if (strcmp(storage, "TYG_ALIAS_STATIC ") == 0) tg_c_puts(b, tg_c_is_func(m, sym) ? "TYG_ALIAS_UNUSED " : "TYG_ALIAS_USED ");
 	tg_c_puts(b, storage);
 }
 
@@ -3469,8 +3518,16 @@ TG_INTERNAL void tg_c_write_procs(tgModule *m, tgBytes *out) {
 	}
 }
 
+// One Mach-O symbol directive for an alias, see TYG_MACHO_DIR.
+TG_INTERNAL void tg_c_macho_dir(tgBytes *b, char const *dir, tgString name) {
+	tg_c_printf(b, "TYG_MACHO_DIR(\"%s\", ", dir);
+	tg_c_string(b, name);
+	tg_c_puts(b, ")\n");
+}
+
 TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
-	tgBytes structs, decls, defs;
+	tgBytes structs, decls, defs, aliases;
+	memset(&aliases, 0, sizeof(aliases));
 	memset(&structs, 0, sizeof(structs));
 	memset(&decls, 0, sizeof(decls));
 	memset(&defs, 0, sizeof(defs));
@@ -3505,6 +3562,20 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 			tg_c_puts(&decls, ")");
 		}
 		if (!own_tls) tg_c_puts(&decls, ";\n");
+		if (s->alias_of != 0) {
+			// Mach-O: the real linker names, as an asm label may rename the C ones
+			tg_c_puts(&aliases, "TYG_MACHO_ALIAS(");
+			tg_c_string(&aliases, s->name);
+			tg_c_puts(&aliases, ", ");
+			tg_c_string(&aliases, m->symbols.data[data].name);
+			tg_c_puts(&aliases, ")\n");
+			// the Mach-O writer's rule: only a global alias is external, private when hidden and not exported
+			if (s->flags & tgSymbolFlag_Global) {
+				bool priv = (s->flags & tgSymbolFlag_Hidden) && !(s->flags & tgSymbolFlag_Export);
+				tg_c_macho_dir(&aliases, priv ? ".private_extern" : ".globl", s->name);
+				if (s->flags & tgSymbolFlag_Weak) tg_c_macho_dir(&aliases, ".weak_definition", s->name);
+			}
+		}
 		if (s->alias_of != 0) {
 			// MSVC binds aliases via /alternatename
 			tg_c_printf(&decls, "TYG_ALTERNATE_NAME(%s, ", tg_c_sym_name(m, i).text);
@@ -3556,7 +3627,9 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 		tg_array_add_elems(out, decls.data, decls.count);
 		tg_array_add_elems(out, defs.data, defs.count);
 		tg_c_write_procs(m, out);
+		tg_array_add_elems(out, aliases.data, aliases.count);
 	}
+	tg_array_free(&aliases);
 	tg_array_free(&structs);
 	tg_array_free(&decls);
 	tg_array_free(&defs);

@@ -214,7 +214,7 @@ esac
 run_cgen() {
 	bin="$out/cgen-$1"
 	# shellcheck disable=SC2086
-	if ! $cc -std=c99 -Wall -Wextra $2 $mainflags "$3" test/cgen_main.c -o "$bin" -lm > "$bin.log" 2>&1 ||
+	if ! $cc -std=c99 -Wall -Wextra $2 $cgen_san $mainflags "$3" test/cgen_main.c -o "$bin" -lm > "$bin.log" 2>&1 ||
 		{ case "$3" in *.c) [ -s "$bin.log" ] ;; *) false ;; esac; }; then
 		cat "$bin.log"
 		fail "compile cgen $1"
@@ -307,6 +307,15 @@ check_c_names() {
 	fi
 }
 c_start=$(date +%s)
+# a sanitizing $cc checks function types: cc_two_sigs, abi_main and coverage_main call a symbol as another signature on purpose
+cgen_san=
+case "$cc" in *-fsanitize=*)
+	echo "int main(void) { return 0; }" > "$out/san-fn-probe.c"
+	# shellcheck disable=SC2086
+	if $cc -fno-sanitize=function "$out/san-fn-probe.c" -o "$out/san-fn-probe" > "$out/san-fn-probe.log" 2>&1 && [ ! -s "$out/san-fn-probe.log" ]; then
+		cgen_san=-fno-sanitize=function
+	fi ;;
+esac
 if [ -f "$out/obj/cgen-c.c" ]; then
 	echo "checking the C output"
 	run_cgen c-O0 -O0 "$out/obj/cgen-c.c"
@@ -355,7 +364,7 @@ run_c_suite() {
 		fi
 		if [ -z "$2" ]; then echo "$1 c$o: compiled"; continue; fi
 		# shellcheck disable=SC2086
-		if ! $cc $o $3 $mainflags "$2" "$bin.o" -o "$bin" $libs > "$bin.log" 2>&1; then
+		if ! $cc $o $3 $cgen_san $mainflags "$2" "$bin.o" -o "$bin" $libs > "$bin.log" 2>&1; then
 			cat "$bin.log"
 			fail "link $1 c$o"
 			continue
