@@ -18,12 +18,24 @@ jobs:
         cc: [gcc, clang]
     steps:
       - uses: actions/checkout@v4
+      # the clang leg must run the LLVM object checks; they are skipped without these tools
+      - name: LLVM tools
+        if: matrix.cc == 'clang'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm
       - name: Build
         run: make CC=${{ matrix.cc }}
       - name: Test
         run: make test CC=${{ matrix.cc }}
+        env:
+          TG_REQUIRE_LLVM: ${{ matrix.cc == 'clang' && '1' || '0' }}
       - name: Examples
         run: make examples CC=${{ matrix.cc }}
+      # CFLAGS on the command line must keep -std=c99 -Iinclude
+      - name: Examples with CFLAGS
+        if: matrix.cc == 'gcc'
+        run: make examples CC=gcc CFLAGS=-O0
       # the installed header, library and tinygen.pc are enough to build and run an example
       - name: Install
         run: |
@@ -50,8 +62,33 @@ jobs:
         env:
           CFLAGS: -g -O1 -Wall
 
+  # native arm64 Linux: the targets run here, not under qemu
+  linux-arm64:
+    name: linux arm64 (gcc)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make CC=gcc
+      - name: Test
+        run: make test CC=gcc
+      - name: Examples
+        run: make examples CC=gcc
+
   macos:
     runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make CC=clang
+      - name: Test
+        run: make test CC=clang
+      - name: Examples
+        run: make examples CC=clang
+
+  macos-intel:
+    name: macos x64 (clang)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -72,6 +109,9 @@ jobs:
       - name: Test
         shell: cmd
         run: make.bat test
+      - name: Test (clang-cl)
+        shell: cmd
+        run: make.bat test clang-cl
       - name: Examples
         shell: cmd
         run: make.bat examples

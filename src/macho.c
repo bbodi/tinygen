@@ -595,10 +595,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		TG_STAGE(m, "tinygen: dwarf");
 		tg_dwarf_build(m, &d);
 		TG_STAGE_END(m);
-		sec[tgMachoOut_DebugAbbrev] = d.abbrev;
-		sec[tgMachoOut_DebugInfo] = d.info;
-		sec[tgMachoOut_DebugLine] = d.line;
-		sec[tgMachoOut_DebugRanges] = d.ranges;
+		tg_dwarf_take_sections(&d, &sec[tgMachoOut_DebugAbbrev], &sec[tgMachoOut_DebugInfo], &sec[tgMachoOut_DebugLine], &sec[tgMachoOut_DebugRanges]);
 		for (i32 i = tgMachoOut_DebugAbbrev; i <= tgMachoOut_DebugRanges; i++) {
 			sec_size[i] = sec[i].count;
 		}
@@ -634,11 +631,6 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 			da.ext_sym = -1;
 			tg_array_add(&dwarf_addrs, da);
 		}
-		// the section buffers moved to sec[]
-		memset(&d.abbrev, 0, sizeof(d.abbrev));
-		memset(&d.info, 0, sizeof(d.info));
-		memset(&d.line, 0, sizeof(d.line));
-		memset(&d.ranges, 0, sizeof(d.ranges));
 		tg_dwarf_free(&d);
 	}
 

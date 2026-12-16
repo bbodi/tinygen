@@ -22,7 +22,7 @@ TG_INTERNAL void tg_dump_printf(tgBytes *b, char const *fmt, ...) {
 	b->count += n;
 }
 
-static char const *const tg_op_names[tgOp_COUNT] = {
+static char const *const tg_op_names[] = {
 	"nop", "loc", "scope",
 	"iconst", "fconst", "lea", "load", "store", "copy",
 	"add", "sub", "mul", "sdiv", "udiv", "srem", "urem", "and", "or", "xor", "shl", "lshr", "ashr",
@@ -40,6 +40,8 @@ static char const *const tg_op_names[tgOp_COUNT] = {
 	"vec128", "valgrind", "alloca", "tlsaddr", "ftohalf", "halftof",
 	"stackrestore", "x87", "param", "vastart", "vaarg", "vacopy",
 };
+// one name per op, in enum order: a missing or extra name breaks the build, not the dump
+typedef char tg_op_names_match_ops[tg_count_of(tg_op_names) == tgOp_COUNT ? 1 : -1];
 
 static char const *const tg_type_names[tgType_COUNT] = {"none", "i8", "i16", "i32", "i64", "f32", "f64", "v128"};
 

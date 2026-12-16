@@ -674,6 +674,18 @@ TG_INTERNAL void tg_dwarf_free(tgDwarf *d) {
 	tg_array_free(&d->ranges_refs);
 }
 
+// Moves the four section buffers to the object writer, which frees them; d keeps the address lists.
+TG_INTERNAL void tg_dwarf_take_sections(tgDwarf *d, tgBytes *abbrev, tgBytes *info, tgBytes *line, tgBytes *ranges) {
+	*abbrev = d->abbrev;
+	*info = d->info;
+	*line = d->line;
+	*ranges = d->ranges;
+	memset(&d->abbrev, 0, sizeof(d->abbrev));
+	memset(&d->info, 0, sizeof(d->info));
+	memset(&d->line, 0, sizeof(d->line));
+	memset(&d->ranges, 0, sizeof(d->ranges));
+}
+
 // Starts a range list at the address of `addend` in `section`, a named section of code: a
 // base address selection entry, since the list's base is otherwise the start of .text.
 TG_INTERNAL void tg_dwarf_range_base(tgBytes *ranges, tgDwarfAddrArray *addrs, tgSection section, i64 addend) {

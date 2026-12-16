@@ -378,10 +378,6 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		TG_STAGE(m, "tinygen: dwarf");
 		tg_dwarf_build(m, &d);
 		TG_STAGE_END(m);
-		sec[tgOut_DebugAbbrev] = d.abbrev;
-		sec[tgOut_DebugInfo] = d.info;
-		sec[tgOut_DebugLine] = d.line;
-		sec[tgOut_DebugRanges] = d.ranges;
 		tgExtraReloc ra = {0, tgOut_DebugAbbrev, 0, 0};
 		tgExtraReloc rs = {0, tgOut_DebugLine, 0, 0};
 		ra.offset = d.abbrev_offset_at; ra.type = r_abs32;
@@ -435,11 +431,8 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 			r.addend = a->addend;
 			tg_array_add(&ranges_relocs, r);
 		}
-		// the section buffers moved to sec[]
-		memset(&d.abbrev, 0, sizeof(d.abbrev));
-		memset(&d.info, 0, sizeof(d.info));
-		memset(&d.line, 0, sizeof(d.line));
-		memset(&d.ranges, 0, sizeof(d.ranges));
+		// after the loops above: the ranges refs read d.info
+		tg_dwarf_take_sections(&d, &sec[tgOut_DebugAbbrev], &sec[tgOut_DebugInfo], &sec[tgOut_DebugLine], &sec[tgOut_DebugRanges]);
 		tg_dwarf_free(&d);
 	}
 

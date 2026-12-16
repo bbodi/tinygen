@@ -10,7 +10,12 @@
 
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall
-CFLAGS  += -std=c99 -Iinclude
+# optional preprocessor flags, e.g. CPPFLAGS=-DTG_CHECK_IR
+CPPFLAGS ?=
+# what the sources need, kept out of CFLAGS: CFLAGS=-O0 on the command line replaces CFLAGS
+# whole, and a += here would be lost with it
+TG_REQ  := -std=c99 -Iinclude
+COMPILE  = $(CC) $(CPPFLAGS) $(CFLAGS) $(TG_REQ)
 AR      ?= ar
 # optional, only for linking the programs make examples builds; e.g. LDFLAGS=-fuse-ld=lld
 LDFLAGS ?=
@@ -39,13 +44,13 @@ all: lib
 lib: $(BUILD)/libtinygen.a
 
 $(BUILD)/tinygen.o: $(SRCS) | $(BUILD)
-	$(CC) $(CFLAGS) -c src/tinygen.c -o $@
+	$(COMPILE) -c src/tinygen.c -o $@
 
 $(BUILD)/libtinygen.a: $(BUILD)/tinygen.o
 	$(AR) rcs $@ $<
 
 $(BUILD)/bench: test/bench.c $(SRCS) | $(BUILD)
-	$(CC) $(CFLAGS) test/bench.c src/tinygen.c -o $@
+	$(COMPILE) test/bench.c src/tinygen.c -o $@
 
 $(BUILD):
 	mkdir -p $@
@@ -59,9 +64,9 @@ bench: $(BUILD)/bench
 # hello_gen writes hello.o, which is linked and run; add_gen writes add.o for add_main.c
 examples: $(BUILD)/libtinygen.a
 	mkdir -p $(BUILD)/examples
-	$(CC) $(CFLAGS) $(LDFLAGS) examples/hello.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/hello_gen
+	$(COMPILE) $(LDFLAGS) examples/hello.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/hello_gen
 	cd $(BUILD)/examples && ./hello_gen && $(CC) $(LDFLAGS) hello.o -o hello && ./hello
-	$(CC) $(CFLAGS) $(LDFLAGS) examples/add.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/add_gen
+	$(COMPILE) $(LDFLAGS) examples/add.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/add_gen
 	$(BUILD)/examples/add_gen $(BUILD)/examples/add.o
 	$(CC) $(LDFLAGS) examples/add_main.c $(BUILD)/examples/add.o -o $(BUILD)/examples/add
 	$(BUILD)/examples/add

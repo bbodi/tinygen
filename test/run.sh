@@ -9,8 +9,13 @@
 #   test/run.sh --compare DIR    also check that every emitted object matches DIR
 #
 # The objects are deterministic, so --save before a change and --compare after it check
-# that the change leaves the output byte-identical. Run it from the repository root.
+# that the change leaves the output byte-identical. Use two runs, never both flags in one:
+# the save would write the reference the compare then reads. Run both with the same CC,
+# flags, host and relative paths (CodeView embeds paths). A different compiler can order the
+# arguments of nested builder calls differently, which changes the IR of the same code, so
+# byte equality across compilers is not promised. Run it from the repository root.
 set -eu
+unset CDPATH
 
 docker=0
 save=""
@@ -24,9 +29,28 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
+# one run cannot do both: whatever directory names resolve to, the save could overwrite what
+# the compare reads, and a run compared with itself always passes. Checked before any write.
+if [ -n "$save" ] && [ -n "$compare" ]; then
+	echo "--save and --compare cannot be used together: run --save on the old code, then --compare on the new" >&2
+	exit 2
+fi
 
 out=${TG_TEST_OUT:-build/test}
 mkdir -p "$out/obj"
+# Saving into, or comparing with, the live object directory would compare the run with itself.
+# Refuse before anything is generated. pwd -P resolves symlinks; a symlink to another directory is fine.
+for dir in "$save" "$compare"; do
+	[ -n "$dir" ] && [ -d "$dir" ] || continue
+	if [ "$(cd -- "$dir" && pwd -P)" = "$(cd "$out/obj" && pwd -P)" ]; then
+		echo "refusing $dir: it is the directory this run writes its objects to" >&2
+		exit 2
+	fi
+done
+# The objects this run emitted, one name per line. --save, --compare and the checks read this list,
+# never a *.o glob: $out may hold objects of an older run, and they are not ours to read or delete.
+manifest="$out/obj.manifest"
+: > "$manifest"
 # Git Bash or MSYS2 with MinGW-w64: there is no cc, and gcc's long double is the x87 type where
 # tinygen's on Windows is MSVC's double, so the test mains are built with -mlong-double-64. They
 # use Windows threads there, not pthreads.
@@ -71,7 +95,14 @@ $cc -std=c99 -Wall -Wextra -DTG_CHECK_IR -Iinclude test/coverage.c src/tinygen.c
 # Bad input must fail cleanly, not overflow or loop (the sanitizers catch those where the compiler has them).
 echo "running the limits tests"
 $cc -std=c99 -Wall -g -Iinclude test/limits.c src/tinygen.c -o "$out/limits"
-"$out/limits" || failed=1
+# limits writes and removes these two generated files; it refuses to touch a file it did not make
+limits_o="$out/limits-write-obj.tmp"
+limits_c="$out/limits-write-c.tmp"
+if rm -f "$limits_o" "$limits_c"; then
+	"$out/limits" "$limits_o" "$limits_c" || failed=1
+else
+	fail "limits: cannot clear $limits_o and $limits_c"
+fi
 $cc -std=c99 -Wall -g -Iinclude test/unsupported.c src/tinygen.c -o "$out/unsupported"
 "$out/unsupported" || failed=1
 case "$(uname -s)" in
@@ -84,10 +115,28 @@ esac
 
 # Every object, written to a fixed path, since an object records the path it was written to.
 echo "emitting the objects"
-emit() { # name, generator and its arguments
+emit_failed=0
+emit() { # name, generator and its arguments; the generator's first argument is the output path
 	name=$1
 	shift
-	"$@" > "$out/obj/$name.log" 2>&1 || { cat "$out/obj/$name.log"; fail "emit $name"; return 0; }
+	# drop only this output's previous copy, so a failed run cannot leave a stale one to pass
+	rm -f "$2"
+	if ! "$@" > "$out/obj/$name.log" 2>&1; then
+		cat "$out/obj/$name.log"
+		fail "emit $name"
+		emit_failed=1
+		return 0
+	fi
+	if [ ! -s "$2" ]; then
+		fail "emit $name: $2 is missing or empty"
+		emit_failed=1
+		return 0
+	fi
+	case "$2" in *.o) basename "$2" >> "$manifest" ;; esac
+}
+# obj_listed name: is the object in this run's manifest
+obj_listed() {
+	grep -Fxq -e "$1" "$manifest"
 }
 for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows windows-dwarf; do
 	emit "smoke-$t" "$out/smoke" "$out/obj/smoke-$t.o" "$t"
@@ -114,12 +163,13 @@ for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
 	emit "frame-$t" "$out/frame" "$out/obj/frame-$t.o" "$t"
 done
 # an undefined symbol nothing refers to stays out of the object, like a C compiler's unused extern
-for o in "$out"/obj/smoke-*.o; do
-	! grep -a -q tg_unused_extern "$o" || fail "$(basename "$o") lists an unused extern"
-done
+while IFS= read -r b; do
+	case "$b" in smoke-*.o) ! grep -a -q tg_unused_extern "$out/obj/$b" || fail "$b lists an unused extern" ;; esac
+done < "$manifest"
 # the C output is text, not an object: --save and --compare leave it out. A generator
-# exits non-zero when C mode refuses a procedure.
-rm -f "$out"/obj/*-c.c "$out"/obj/cgen-c-*.c "$out/obj/cgen-$host.o"
+# exits non-zero when C mode refuses a procedure. emit drops each output's old copy; the one
+# only some hosts emit is dropped here.
+rm -f "$out/obj/cgen-c-macos-x64.c"
 emit cgen-c "$out/cgen" "$out/obj/cgen-c.c" c
 [ -z "$host" ] || emit "cgen-$host" "$out/cgen" "$out/obj/cgen-$host.o" "$host"
 emit smoke-c "$out/smoke" "$out/obj/smoke-c.c" c
@@ -131,24 +181,76 @@ if [ "$host" = macos-arm64 ] && arch -x86_64 /usr/bin/true 2> /dev/null; then
 	emit cgen-c-macos-x64 "$out/cgen" "$out/obj/cgen-c-macos-x64.c" c-macos-x64
 fi
 
-if [ -n "$save" ]; then
-	mkdir -p "$save"
-	cp "$out"/obj/*.o "$save"/
-	echo "saved the objects in $save"
-fi
-if [ -n "$compare" ]; then
-	differ=0
-	for o in "$out"/obj/*.o; do
-		b=$(basename "$o")
-		if [ ! -f "$compare/$b" ]; then
-			echo "missing from $compare: $b"
-			differ=1
-		elif ! cmp -s "$o" "$compare/$b"; then
-			echo "differs from $compare: $b"
-			differ=1
+if [ -n "$save" ] || [ -n "$compare" ]; then
+	if [ ! -s "$manifest" ]; then
+		fail "save/compare: this run emitted no objects"
+	elif [ $emit_failed -ne 0 ]; then
+		fail "save/compare skipped: an emit failed, the object set is incomplete"
+	else
+		if [ -n "$save" ]; then
+			unsafe=0
+			if { [ -e "$save" ] || [ -L "$save" ]; } && [ ! -d "$save" ]; then
+				echo "not a directory: $save"
+				unsafe=1
+			fi
+			# a reused directory with objects this run no longer emits would pass a later --compare
+			for o in "$save"/*.o; do
+				{ [ -e "$o" ] || [ -L "$o" ]; } || continue
+				b=$(basename "$o")
+				obj_listed "$b" || { echo "obsolete in $save: $b"; unsafe=1; }
+			done
+			# every destination is a plain file or absent, checked before the first copy: a symlink
+			# (even a dangling one) or a directory would be written through or fail halfway
+			while IFS= read -r b; do
+				if [ -L "$save/$b" ] || { [ -e "$save/$b" ] && [ ! -f "$save/$b" ]; }; then
+					echo "not a plain file in $save: $b"
+					unsafe=1
+				fi
+				if [ -e "$save/$b.new.$$" ] || [ -L "$save/$b.new.$$" ]; then
+					echo "temporary name taken in $save: $b.new.$$"
+					unsafe=1
+				fi
+			done < "$manifest"
+			if [ $unsafe -ne 0 ]; then
+				fail "save into $save: use an empty directory, or one that holds only plain files of this run's objects"
+			else
+				mkdir -p "$save"
+				saved=1
+				# copy beside the target and rename over it: the rename replaces the entry, so a
+				# hard link to the old file is not written through
+				while IFS= read -r b; do
+					if cp "$out/obj/$b" "$save/$b.new.$$" && mv -f "$save/$b.new.$$" "$save/$b"; then
+						continue
+					fi
+					rm -f "$save/$b.new.$$"
+					fail "save $b into $save"
+					saved=0
+					break
+				done < "$manifest"
+				[ $saved -eq 0 ] || echo "saved the objects in $save"
+			fi
 		fi
-	done
-	if [ $differ -eq 0 ]; then echo "every object matches $compare"; else fail "compare with $compare"; fi
+		if [ -n "$compare" ]; then
+			differ=0
+			[ -d "$compare" ] || { echo "not a directory: $compare"; differ=1; }
+			# both directions: every emitted object is in $compare and equal, and $compare has no other
+			while IFS= read -r b; do
+				if [ ! -f "$compare/$b" ]; then
+					echo "missing from $compare: $b"
+					differ=1
+				elif ! cmp -s "$out/obj/$b" "$compare/$b"; then
+					echo "differs from $compare: $b"
+					differ=1
+				fi
+			done < "$manifest"
+			for o in "$compare"/*.o; do
+				{ [ -e "$o" ] || [ -L "$o" ]; } || continue
+				b=$(basename "$o")
+				obj_listed "$b" || { echo "extra in $compare: $b"; differ=1; }
+			done
+			if [ $differ -eq 0 ]; then echo "every object matches $compare"; else fail "compare with $compare"; fi
+		fi
+	fi
 fi
 
 # run_native target arch_flags libs: links each test against its object, at -O0 and -O2
@@ -222,74 +324,152 @@ run_cgen() {
 	fi
 	if "$bin" > "$bin.log" 2>&1; then echo "cgen $1: $(tail -n 1 "$bin.log")"; else cat "$bin.log"; fail "run cgen $1"; fi
 }
+# c_show text: the generated lines behind a failed check, so the log shows what was there
+c_show() {
+	printf '%s\n' "$1" | head -n 8 | sed 's/^/    | /'
+}
+# c_func file name: the C text of one generated function
+c_func() {
+	sed -n "/^int64_t $2(int64_t p0) {\$/,/^}\$/p" "$1"
+}
+# c_lines file feature hint regex...: every regex (BRE) matches a line of file. A miss shows the
+# lines that match hint (ERE), the nearest thing the C output has.
+c_lines() {
+	cfile=$1
+	cfeat=$2
+	chint=$3
+	shift 3
+	for cre in "$@"; do
+		grep -q "$cre" "$cfile" && continue
+		fail "cgen $cfeat: no line matches $cre"
+		crel=$(grep -E -e "$chint" "$cfile" | head -n 8)
+		c_show "${crel:-(no line matches the hint $chint)}"
+	done
+}
+# c_has feature function body text...: the function body holds every fixed string
+c_has() {
+	cfeat=$1
+	cfn=$2
+	cbody=$3
+	shift 3
+	for ctext in "$@"; do
+		printf '%s\n' "$cbody" | grep -qF "$ctext" && continue
+		fail "cgen $cfeat: $cfn has no '$ctext'"
+		c_show "$cbody"
+	done
+}
+# c_lacks feature what body regex: no line of the function body matches the regex (ERE)
+c_lacks() {
+	if [ -z "$3" ]; then
+		fail "cgen $1: $2 (the function is missing from the C output)"
+	elif printf '%s\n' "$3" | grep -qE "$4"; then
+		fail "cgen $1: $2"
+		c_show "$(printf '%s\n' "$3" | grep -E "$4")"
+	fi
+}
+# c_one_goto feature function body what: the function body has exactly one goto
+c_one_goto() {
+	if [ "$(printf '%s\n' "$3" | grep -c 'goto ')" != 1 ]; then
+		fail "cgen $1: $2 has other gotos than $4"
+		c_show "$(printf '%s\n' "$3" | grep 'goto ')"
+	fi
+}
 # check_c_names file: the debug variables of cgen.c's build_debug are C variables of their
 # debug types, the bitfield and packed records stay byte arrays, and the C compiles with -g.
+# Each group below is one feature of the C output.
 check_c_names() {
-	[ "$(grep -c '^TYG_CONST .*tg_u64_not(' "$1")" = 2 ] || fail "const prototype and definition"
-	[ "$(grep -c '^TYG_PURE TYG_READ_ONLY(1) .*tg_t_misfit(' "$1")" = 2 ] || fail "pure reader prototype and definition"
-	for decl in '^	\(TYG_UNUSED \)\{0,1\}int64_t total;$' '^	\(TYG_UNUSED \)\{0,1\}int32_t int_1;$' '^	\(TYG_UNUSED \)\{0,1\}int64_t v1_1;$' '^	\(TYG_UNUSED \)\{0,1\}int64_t total_1;$' \
-		'^	\(TYG_UNUSED \)\{0,1\}_Bool flag;$' '^	\(TYG_UNUSED \)\{0,1\}i16 small;$' '^int64_t dbg_scalars(int64_t a, int32_t b) {$' '^	\(TYG_UNUSED \)\{0,1\}int64_t a_1;$' \
-		'^int64_t dbg_point(struct tyg_r[0-9]* pt) {$' '^	\(TYG_UNUSED \)\{0,1\}struct Node node;$' '^	\(TYG_UNUSED \)\{0,1\}struct Node \*next;$' \
-		'^	\(TYG_UNUSED \)\{0,1\}enum Color color;$' '^	\(TYG_UNUSED \)\{0,1\}int32_t arr\[3\];$' '^	\(TYG_UNUSED \)\{0,1\}Count count;$' '^typedef int64_t Count;$'; do
-		grep -q "$decl" "$1" || fail "cgen C names: no line matches $decl"
-	done
+	# prototype and definition of the attribute-carrying functions
+	[ "$(grep -c '^TYG_CONST .*tg_u64_not(' "$1")" = 2 ] || { fail "const prototype and definition"; c_show "$(grep 'tg_u64_not(' "$1")"; }
+	[ "$(grep -c '^TYG_PURE TYG_READ_ONLY(1) .*tg_t_misfit(' "$1")" = 2 ] || { fail "pure reader prototype and definition"; c_show "$(grep 'tg_t_misfit(' "$1")"; }
+	# debug variables: dbg_* declare C variables of their debug types
+	c_lines "$1" "C names" 'dbg_|(total|int_1|v1_1|total_1|flag|small|a_1|node|next|color|count);$|arr\[3\]|Count' \
+		'^	\(TYG_UNUSED \)\{0,1\}int64_t total;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}int32_t int_1;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}int64_t v1_1;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}int64_t total_1;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}_Bool flag;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}i16 small;$' \
+		'^int64_t dbg_scalars(int64_t a, int32_t b) {$' \
+		'^	\(TYG_UNUSED \)\{0,1\}int64_t a_1;$' \
+		'^int64_t dbg_point(struct tyg_r[0-9]* pt) {$' \
+		'^	\(TYG_UNUSED \)\{0,1\}struct Node node;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}struct Node \*next;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}enum Color color;$' \
+		'^	\(TYG_UNUSED \)\{0,1\}int32_t arr\[3\];$' \
+		'^	\(TYG_UNUSED \)\{0,1\}Count count;$' \
+		'^typedef int64_t Count;$'
 	# a pointer to struct Bits declares it, incomplete
 	for decl in 'struct Bits {' 'struct Bits bits' 'struct Packed'; do
-		! grep -q "$decl" "$1" || fail "cgen C names: '$decl', yet it has no C form"
+		if grep -q "$decl" "$1"; then
+			fail "cgen C names: '$decl', yet it has no C form"
+			c_show "$(grep "$decl" "$1")"
+		fi
 	done
 	# typed memory: tagged accesses are typed lvalues, a tagged copy a struct assignment (operands
 	# may be folded expressions, see tg_c_fold)
-	for decl in '= (float)((struct tyg_r[0-9]* \*)(.*))->f1;$' '^	((struct tyg_r[0-9]* \*)(.*))->f3 = (int64_t)' \
-		'^	(\*(struct tyg_r[0-9]* \*)(.*)) = (\*(struct tyg_r[0-9]* \*)(.*));$' '^	((struct tyg_r[0-9]* \*)(.*))->u.l2.f2 = (int64_t)' \
+	c_lines "$1" "typed memory" 'struct tyg_r[0-9]* \*\)' \
+		'= (float)((struct tyg_r[0-9]* \*)(.*))->f1;$' \
+		'^	((struct tyg_r[0-9]* \*)(.*))->f3 = (int64_t)' \
+		'^	(\*(struct tyg_r[0-9]* \*)(.*)) = (\*(struct tyg_r[0-9]* \*)(.*));$' \
+		'^	((struct tyg_r[0-9]* \*)(.*))->u.l2.f2 = (int64_t)' \
 		'^	((struct tyg_r[0-9]* \*)(.*&tg_t_glob.*))->f0.f0 = (int32_t)' \
-		'^	((struct tyg_r[0-9]* \*)(.*))->f1.f3 = (int64_t)' '^	((struct tyg_r[0-9]* \*)(.* - 32))->f2\[0\] = ((struct tyg_r[0-9]* \*)(.* - 8))->f1;$'; do
-		grep -q "$decl" "$1" || fail "cgen typed memory: no line matches $decl"
-	done
+		'^	((struct tyg_r[0-9]* \*)(.*))->f1.f3 = (int64_t)' \
+		'^	((struct tyg_r[0-9]* \*)(.* - 32))->f2\[0\] = ((struct tyg_r[0-9]* \*)(.* - 8))->f1;$'
 	# typed locals (tyg_local_typed): declared with their C types, read and written whole plainly
-	for decl in '^	TYG_UNUSED TYG_ALIGNED(8) int64_t l[0-9]*;$' '^	TYG_UNUSED TYG_ALIGNED(8) void \*l[0-9]*;$' '^	TYG_UNUSED TYG_ALIGNED(8) double l[0-9]*;$' \
-		'^	TYG_UNUSED TYG_ALIGNED(4) int32_t l[0-9]*;$' '^	l[0-9]* = (int64_t)v[0-9]*;$' '(uint64_t)l[0-9]*' '^	l[0-9]* = (void \*)'; do
-		grep -q "$decl" "$1" || fail "cgen typed locals: no line matches $decl"
-	done
+	c_lines "$1" "typed locals" 'TYG_ALIGNED\([0-9]+\) |^	l[0-9]+ = |\(uint64_t\)l[0-9]' \
+		'^	TYG_UNUSED TYG_ALIGNED(8) int64_t l[0-9]*;$' \
+		'^	TYG_UNUSED TYG_ALIGNED(8) void \*l[0-9]*;$' \
+		'^	TYG_UNUSED TYG_ALIGNED(8) double l[0-9]*;$' \
+		'^	TYG_UNUSED TYG_ALIGNED(4) int32_t l[0-9]*;$' \
+		'^	l[0-9]* = (int64_t)v[0-9]*;$' \
+		'(uint64_t)l[0-9]*' \
+		'^	l[0-9]* = (void \*)'
 	# expressions (tg_c_fold): tg_typed_locals returns one expression of its locals and constants
-	grep -q '^	return (int64_t).*l[0-9]*) \* UINT64_C(0x3e8).*(double)l[0-9]*.*(uint32_t)l[0-9]*' "$1" ||
-		fail "cgen expressions: tg_typed_locals does not return one expression"
+	c_lines "$1" "expressions: tg_typed_locals returns one expression" '^	return .*l[0-9]' \
+		'^	return (int64_t).*l[0-9]*) \* UINT64_C(0x3e8).*(double)l[0-9]*.*(uint32_t)l[0-9]*'
 	# structured control flow: tg_struct prints as for (;;), if/else, break and continue; the break
 	# out of the outer loop is the one goto; its if (1) prints as the part that runs
-	body=$(sed -n '/^int64_t tg_struct(int64_t p0) {$/,/^}$/p' "$1")
-	printf '%s\n' "$body" | grep -qE '	if \((0|1)\) \{' && fail "cgen structured: tg_struct has an if on a known condition"
-	for decl in '	for (;;) {' '	} else {' '	break;' '	continue;' '	if (!'; do
-		printf '%s\n' "$body" | grep -qF "$decl" || fail "cgen structured: tg_struct has no '$decl'"
-	done
-	[ "$(printf '%s\n' "$body" | grep -c 'goto ')" = 1 ] || fail "cgen structured: tg_struct has other gotos than the outer break"
+	body=$(c_func "$1" tg_struct)
+	c_lacks "structured" "tg_struct has an if on a known condition" "$body" '	if \((0|1)\) \{'
+	c_has "structured" tg_struct "$body" '	for (;;) {' '	} else {' '	break;' '	continue;' '	if (!'
+	c_one_goto "structured" tg_struct "$body" "the outer break"
 	# a switch with its bodies (tyg_switch): cases inside, break and continue; the break out
 	# of the loop from inside it is the one goto
-	body=$(sed -n '/^int64_t tg_switch_body(int64_t p0) {$/,/^}$/p' "$1")
-	for decl in '	switch (' '	case 0ULL:' '	case 2ULL:' '	default:' '	break;' '	continue;'; do
-		printf '%s\n' "$body" | grep -qF "$decl" || fail "cgen switch body: tg_switch_body has no '$decl'"
-	done
-	[ "$(printf '%s\n' "$body" | grep -c 'goto ')" = 1 ] || fail "cgen switch body: tg_switch_body has other gotos than the break out of the loop"
+	body=$(c_func "$1" tg_switch_body)
+	c_has "switch body" tg_switch_body "$body" '	switch (' '	case 0ULL:' '	case 2ULL:' '	default:' '	break;' '	continue;'
+	c_one_goto "switch body" tg_switch_body "$body" "the break out of the loop"
 	# named records (tyg_type_name): their names, their fields', and a repeated name's suffix; a
 	# field of a typed local of the record, named pz by its debug variable and aligned to 8, as pz.z
-	for decl in '^struct \(TYG_ALIGNED([0-9]*) \)\{0,1\}Point {$' '^	int64_t x;$' '^	int32_t y;$' '^struct \(TYG_ALIGNED([0-9]*) \)\{0,1\}Point_2 {$' \
-		'((struct Point \*)(.*))->y' '^	pz\.z = ' '^	TYG_UNUSED TYG_ALIGNED(8) struct Point_2 pz;$'; do
-		grep -q "$decl" "$1" || fail "cgen named records: no line matches $decl"
-	done
-	# an entry block filled last prints first (tg_c_entry_first)
-	! sed -n '/^int64_t tg_entry_last(int64_t p0) {$/,/^}$/p' "$1" | grep -q 'goto ' ||
-		fail "cgen entry: tg_entry_last still jumps to its entry block"
+	c_lines "$1" "named records" 'struct (TYG_ALIGNED\([0-9]+\) )?Point|pz' \
+		'^struct \(TYG_ALIGNED([0-9]*) \)\{0,1\}Point {$' \
+		'^	int64_t x;$' \
+		'^	int32_t y;$' \
+		'^struct \(TYG_ALIGNED([0-9]*) \)\{0,1\}Point_2 {$' \
+		'((struct Point \*)(.*))->y' \
+		'^	pz\.z = ' \
+		'^	TYG_UNUSED TYG_ALIGNED(8) struct Point_2 pz;$'
+	# block layout: an entry block filled last prints first (tg_c_entry_first)
+	body=$(c_func "$1" tg_entry_last)
+	c_lacks "entry" "tg_entry_last still jumps to its entry block" "$body" 'goto '
 	# a variable's value read as the variable (tg_c_forward_vars): acc = acc ^ (acc << 13)
-	sed -n '/^int64_t tg_forward(int64_t p0) {$/,/^}$/p' "$1" | grep -q 'acc = .*acc) ^ .*acc) << ' ||
+	body=$(c_func "$1" tg_forward)
+	printf '%s\n' "$body" | grep -q 'acc = .*acc) ^ .*acc) << ' || {
 		fail "cgen forward: tg_forward does not read acc as acc"
+		c_show "$body"
+	}
 	# a local assigned and read once folds into its read (tg_c_fold_locals): no local left
-	! sed -n '/^int64_t tg_chain(int64_t p0) {$/,/^}$/p' "$1" | grep -q 'l[0-9]' ||
-		fail "cgen chain: tg_chain keeps a local"
+	body=$(c_func "$1" tg_chain)
+	c_lacks "chain" "tg_chain keeps a local" "$body" 'l[0-9]'
 	# no goto to the label right after it
-	! awk '/^\t*goto B[0-9]+;$/ { g = $1 " " $2; sub(/^.*goto /, "", g); sub(/;$/, "", g); next_is = g ":;"; next }
-		next_is != "" && $0 == next_is { found = 1 } { next_is = "" } END { exit !found }' "$1" ||
+	if adjacent=$(awk '/^\t*goto B[0-9]+;$/ { g = $1 " " $2; sub(/^.*goto /, "", g); sub(/;$/, "", g); next_is = g ":;"; next }
+		next_is != "" && $0 == next_is { found = 1; print "goto to " next_is } { next_is = "" } END { exit !found }' "$1"); then
 		fail "cgen labels: a goto to the label right after it"
+		c_show "$adjacent"
+	fi
 	# tyg_branch_table: one C switch, its cases and default
-	grep -q '^	switch (.*) { case 0ULL: goto B[0-9]*; case 5ULL: goto B[0-9]*; case 18446744073709551613ULL: goto B[0-9]*; case 9223372036854775808ULL: goto B[0-9]*; default: goto B[0-9]*; }$' "$1" ||
-		fail "cgen switch: no C switch for tg_switch"
+	c_lines "$1" "switch: one C switch for tg_switch" '^	switch \(.*case [0-9]+ULL' \
+		'^	switch (.*) { case 0ULL: goto B[0-9]*; case 5ULL: goto B[0-9]*; case 18446744073709551613ULL: goto B[0-9]*; case 9223372036854775808ULL: goto B[0-9]*; default: goto B[0-9]*; }$'
+	# the C compiles
 	if $cc -std=c99 -Wall -Wextra -g -O2 -c "$1" -o "$out/cgen-c-g.o" > "$out/cgen-c-g.log" 2>&1 && [ ! -s "$out/cgen-c-g.log" ]; then
 		echo "cgen C names: checked, compiles with -g -O2"
 	else
@@ -409,12 +589,21 @@ llvm_tool() {
 
 # Every object of every target, read back by LLVM's tools: the object parses with no error, has its
 # symbols and relocations, its DWARF verifies and its CodeView reads, and the visibilities and section
-# flags are the ones coverage.c asked for. A missing tool skips its checks with a message.
+# flags are the ones coverage.c asked for. A missing tool skips its checks with a message, or fails
+# the run when TG_REQUIRE_LLVM=1.
 readobj=$(llvm_tool readobj) || readobj=""
 objdump=$(llvm_tool objdump) || objdump=""
 dwarfdump=$(llvm_tool dwarfdump) || dwarfdump=""
 pdbutil=$(llvm_tool pdbutil) || pdbutil=""
 objcopy=$(llvm_tool objcopy) || objcopy=""
+# TG_REQUIRE_LLVM=1 (CI) turns a missing tool into a failure; by default its checks are skipped
+require_llvm() {
+	[ "${TG_REQUIRE_LLVM:-0}" != 1 ] || [ -n "$2" ] || fail "llvm-$1 not found and TG_REQUIRE_LLVM=1"
+}
+require_llvm readobj "$readobj"
+require_llvm objdump "$objdump"
+require_llvm dwarfdump "$dwarfdump"
+require_llvm pdbutil "$pdbutil"
 v="$out/validate"
 mkdir -p "$v"
 

@@ -164,31 +164,31 @@ enum {
 	tgOp_AtomicRmw,   // dst = old [mem]; [mem] = old <aux> a
 	tgOp_AtomicCas,   // dst = old [mem]; if old == a { [mem] = b }; dst2 (c) = success
 
-	tgOp_ReadCycleCounter, // imm = 1: its frequency, arm64 only
+	tgOp_ReadCycleCounter, // backend only; imm = 1: its frequency, arm64 only
 	tgOp_CpuRelax,
-	tgOp_Prefetch,
+	tgOp_Prefetch,       // backend only
 	tgOp_StackPointer, // dst = rsp
 	tgOp_FrameAddress, // dst = rbp
 	tgOp_ReturnAddress,
 	tgOp_Sqrt,        // dst = sqrt(a)
-	tgOp_Fma,         // dst = a*b + c rounded once, only with the fma target feature
+	tgOp_Fma,         // backend only; dst = a*b + c rounded once, only with the fma target feature
 	tgOp_Bswap,
 	tgOp_Popcount,
 	tgOp_Ctz,         // count trailing zeros, defined for zero
 	tgOp_Clz,         // count leading zeros, defined for zero
-	tgOp_Syscall,     // imm = index into proc->calls (args only)
+	tgOp_Syscall,     // backend only; imm = index into proc->calls (args only)
 	tgOp_AddOvf,      // dst = a + b, c(i8) = overflowed; aux = 1 if signed. Narrow types only in the C output
 	tgOp_SubOvf,      // dst = a - b, like AddOvf
 	tgOp_MulOvf,      // dst = a * b, like AddOvf
-	tgOp_MulHiU,      // dst = high 64 bits of the unsigned product a * b
-	tgOp_Cpuid,       // [mem] = eax, ebx, ecx, edx of cpuid(eax = a, ecx = b)
-	tgOp_Xgetbv,      // [mem] = eax, edx of xgetbv(ecx = a)
-	tgOp_Vec128,      // [mem] = x86 vector instruction x64_vec_intrinsics[aux] on [a], [b], [c]; a, b, c are pointers, imm = immediate
-	tgOp_Valgrind,    // dst = valgrind client request(default = a, args = [b])
+	tgOp_MulHiU,      // backend only; dst = high 64 bits of the unsigned product a * b
+	tgOp_Cpuid,       // backend only; [mem] = eax, ebx, ecx, edx of cpuid(eax = a, ecx = b)
+	tgOp_Xgetbv,      // backend only; [mem] = eax, edx of xgetbv(ecx = a)
+	tgOp_Vec128,      // backend only; [mem] = x86 vector instruction x64_vec_intrinsics[aux] on [a], [b], [c]; a, b, c are pointers, imm = immediate
+	tgOp_Valgrind,    // backend only; dst = valgrind client request(default = a, args = [b])
 	tgOp_Alloca,      // dst = a bytes of fresh stack memory aligned to imm
 	tgOp_TlsAddr,     // dst = this thread's address of the thread local symbol imm
-	tgOp_FToHalf,     // dst(i16) = f16 bits of a(aux float type), rounded by the cpu; arm64 only
-	tgOp_HalfToF,     // dst(f32) = the f16 bits a; arm64 only
+	tgOp_FToHalf,     // backend only; dst(i16) = f16 bits of a(aux float type), rounded by the cpu; arm64 only
+	tgOp_HalfToF,     // backend only; dst(f32) = the f16 bits a; arm64 only
 	tgOp_StackRestore, // rsp = a, a value of tgOp_StackPointer: frees the allocas since
 	tgOp_X87,         // x86-64 long double on the x87 unit, or the C output's long double; aux = tgX87Op
 	tgOp_Param,       // C output only: dst = parameter imm, or a pointer to it for an aggregate or long double

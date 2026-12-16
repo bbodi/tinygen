@@ -152,14 +152,58 @@ TG_FORCEINLINE void tg_for_each_vreg_slot(tgProc *p, tgInstr *in, tgVregSlotProc
 		if (in->op == tgOp_Syscall || c->result_vreg != 0) f(ctx, &c->result_vreg, true);
 		break;
 	}
-	default:
-		// unary and binary ops
+	case tgOp_Copy:
+	case tgOp_Neg:
+	case tgOp_Not:
+	case tgOp_FNeg:
+	case tgOp_Zext:
+	case tgOp_Sext:
+	case tgOp_Trunc:
+	case tgOp_SIToF:
+	case tgOp_UIToF:
+	case tgOp_FToSI:
+	case tgOp_FToUI:
+	case tgOp_FExt:
+	case tgOp_FTrunc:
+	case tgOp_Bitcast:
+	case tgOp_Sqrt:
+	case tgOp_Bswap:
+	case tgOp_Popcount:
+	case tgOp_Ctz:
+	case tgOp_Clz:
+	case tgOp_FToHalf:
+	case tgOp_HalfToF:
+	case tgOp_VaArg:
 		f(ctx, &in->a, false);
-		if (in->op >= tgOp_Add && in->op <= tgOp_FDiv) f(ctx, &in->b, false);
-		if (in->op == tgOp_MulHiU) f(ctx, &in->b, false);
-		if (in->op == tgOp_ICmp || in->op == tgOp_FCmp) f(ctx, &in->b, false);
 		f(ctx, &in->dst, true);
 		break;
+	case tgOp_Add:
+	case tgOp_Sub:
+	case tgOp_Mul:
+	case tgOp_SDiv:
+	case tgOp_UDiv:
+	case tgOp_SRem:
+	case tgOp_URem:
+	case tgOp_And:
+	case tgOp_Or:
+	case tgOp_Xor:
+	case tgOp_Shl:
+	case tgOp_LShr:
+	case tgOp_AShr:
+	case tgOp_FAdd:
+	case tgOp_FSub:
+	case tgOp_FMul:
+	case tgOp_FDiv:
+	case tgOp_ICmp:
+	case tgOp_FCmp:
+	case tgOp_MulHiU:
+		f(ctx, &in->a, false);
+		f(ctx, &in->b, false);
+		f(ctx, &in->dst, true);
+		break;
+	default:
+		// every op is listed above, so an op added to the enum without an operand rule stops here, not in a pass
+		TG_PANIC("tg_for_each_vreg_slot: op has no operand rule");
 	}
 }
 

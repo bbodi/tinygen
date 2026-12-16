@@ -1,5 +1,6 @@
 /* Emits add.o with int64_t add(int64_t a, int64_t b), which add_main.c calls.
- * Run these shell commands with a GCC- or Clang-style toolchain on a supported host.
+ * Run these shell commands from the repository root, with a GCC- or Clang-style toolchain
+ * on a supported host.
  *
  *   cc -std=c99 -Iinclude examples/add.c src/tinygen.c -o add_gen &&
  *   ./add_gen add.o &&

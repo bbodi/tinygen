@@ -1862,7 +1862,9 @@ TG_INTERNAL void tg_c_mem_set_begin(tgProc *p, tgBytes *b, tyg_type const *t, tg
 	tg_c_puts(b, ", ");
 }
 
-// At emission (caller == NULL) aliases are resolved and all prototypes are known.
+// Whether a call to `sym` with signature `sig` can name the function directly in C, that is,
+// the call's signature is the one C will declare for it. At emission (caller == NULL)
+// aliases are resolved and all prototypes are known.
 TG_INTERNAL bool tg_c_call_direct(tgModule *m, i32 sym, tyg_sig const *sig, tgProc const *caller) {
 	tgSymbol const *ts = &m->symbols.data[sym];
 	if (ts->flags & tgSymbolFlag_Declared) return true;

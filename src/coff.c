@@ -108,10 +108,7 @@ TG_INTERNAL void tg_coff_dwarf(tgCoffWriter *w) {
 	TG_STAGE(m, "tinygen: dwarf");
 	tg_dwarf_build(m, &d);
 	TG_STAGE_END(m);
-	w->sec[tgCoff_DebugAbbrev] = d.abbrev;
-	w->sec[tgCoff_DebugInfo] = d.info;
-	w->sec[tgCoff_DebugLine] = d.line;
-	w->sec[tgCoff_DebugRanges] = d.ranges;
+	tg_dwarf_take_sections(&d, &w->sec[tgCoff_DebugAbbrev], &w->sec[tgCoff_DebugInfo], &w->sec[tgCoff_DebugLine], &w->sec[tgCoff_DebugRanges]);
 	tg_coff_add_reloc(w, tgCoff_DebugInfo, (u32)d.abbrev_offset_at, tgCoff_DebugAbbrev, TG_IMAGE_REL_AMD64_SECREL);
 	tg_coff_add_reloc(w, tgCoff_DebugInfo, (u32)d.stmt_list_at, tgCoff_DebugLine, TG_IMAGE_REL_AMD64_SECREL);
 	for (isize i = 0; i < d.ranges_refs.count; i++) {
@@ -150,11 +147,6 @@ TG_INTERNAL void tg_coff_dwarf(tgCoffWriter *w) {
 		tg_coff_write_addend(w, tgCoff_DebugRanges, (u32)a->offset, TG_IMAGE_REL_AMD64_ADDR64, a->addend);
 		tg_coff_add_reloc(w, tgCoff_DebugRanges, (u32)a->offset, tg_coff_section_of(a->section), TG_IMAGE_REL_AMD64_ADDR64);
 	}
-	// the section buffers moved to w->sec
-	memset(&d.abbrev, 0, sizeof(d.abbrev));
-	memset(&d.info, 0, sizeof(d.info));
-	memset(&d.line, 0, sizeof(d.line));
-	memset(&d.ranges, 0, sizeof(d.ranges));
 	tg_dwarf_free(&d);
 }
 

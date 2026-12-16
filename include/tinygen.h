@@ -5,7 +5,8 @@
  * A front end builds procedures in a small IR through this API. tinygen lowers
  * them to x86-64 or arm64 machine code and writes an ELF, COFF or Mach-O
  * object with DWARF or CodeView debug info. The object follows the platform's
- * C ABI, so it links with objects from any C compiler. With TYG_OUTPUT_C the
+ * C ABI (System V x86-64, Win64, AAPCS64, Apple arm64), so it links with C compiler
+ * objects for those ABIs. With TYG_OUTPUT_C the
  * same IR becomes a C99 source file instead, for a C compiler to optimize.
  *
  * tinygen exists to make debug builds fast. It only optimizes where that is cheap and
@@ -28,7 +29,8 @@
  * Errors
  * ------
  * Check each call's return value for failure. tyg_error(m) returns the latest
- * recorded diagnostic, if any. Use tyg_error_clear to clear it. While a procedure
+ * recorded diagnostic, if any. A later successful call leaves it in place; only
+ * tyg_error_clear clears it. Not every failure records one. While a procedure
  * is open, a failing builder records the first failure for tyg_proc_end, which
  * reports it and discards the procedure.
  *
@@ -147,7 +149,7 @@ int tyg_module_language(tyg_module *m, uint16_t language);
  * Once the file opens, a write or close failure can leave it truncated. To keep an existing
  * artifact, write to a temporary file in the same directory and use your platform's
  * replacement operation after tyg_module_write succeeds. Check the replacement separately.
- * tyg_module_emit writes nothing.
+ * tyg_module_emit writes nothing. Both fail while a procedure is open.
  * In the C output, TYG_STACK_POINTER and TYG_STACK_RESTORE are not supported: the
  * procedure fails. Named sections, aliases, common, weak and the
  * visibilities become attributes of the C compiler, which decides whether the
@@ -167,7 +169,8 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size);
 void tyg_module_trace(tyg_module *m, void (*begin)(void *ctx, const char *name),
                       void (*end)(void *ctx), void *ctx);
 
-/* The last error, or NULL. Every failing call sets it; tyg_error_clear resets it. */
+/* The latest diagnostic, or NULL. A failing call usually records one, and a successful call
+ * does not clear it, so check return values first. tyg_error_clear resets it. */
 const char *tyg_error(tyg_module *m);
 void        tyg_error_clear(tyg_module *m);
 
@@ -434,10 +437,11 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig);
  * discards the procedure and tyg_error says why. Either result closes `p` and
  * invalidates its handles. */
 int tyg_proc_end(tyg_proc *p);
-/* Abandons the procedure being built: nothing of it reaches the object. A front
- * end that finds halfway through that it cannot compile a procedure calls this
- * and then generates the procedure some other way. Only for a procedure that tyg_proc_end
- * has not closed. Any prior definition remains intact. */
+/* Abandons the procedure being built: its body is discarded and does not reach the object.
+ * Symbols, types and signatures made meanwhile stay in the module, so the abort does not
+ * roll those back. A front end that finds halfway through that it cannot compile a procedure
+ * calls this and then generates the procedure some other way. Only for a procedure that
+ * tyg_proc_end has not closed. Any prior definition remains intact. */
 void tyg_proc_abort(tyg_proc *p);
 /* Returns a human-readable dump of the procedure's current IR, valid until tyg_proc_end/abort. */
 const char *tyg_proc_dump(tyg_proc *p);

@@ -38,9 +38,9 @@ for %%t in (smoke abi cgen frame coverage) do (
 "%CC%" /nologo /std:c11 /O2 /W3 /WX /DTG_CHECK_IR /Iinclude test\bench.c src\tinygen.c "/Fo%O%\\" "/Fe:%O%\bench.exe" || exit /b 1
 
 echo running the limits and unsupported tests
-for %%t in (limits unsupported) do (
-	"%CC%" /nologo /std:c11 /W3 /WX /Zi /Iinclude test\%%t.c src\tinygen.c "/Fo%O%\\" "/Fd%O%\\" "/Fe:%O%\%%t.exe" && "%O%\%%t.exe" || call :fail %%t
-)
+rem limits writes and removes two generated files in %O%; it fails if one is already there
+"%CC%" /nologo /std:c11 /W3 /WX /Zi /Iinclude test\limits.c src\tinygen.c "/Fo%O%\\" "/Fd%O%\\" "/Fe:%O%\limits.exe" && "%O%\limits.exe" "%O%\limits-write-obj.tmp" "%O%\limits-write-c.tmp" || call :fail limits
+"%CC%" /nologo /std:c11 /W3 /WX /Zi /Iinclude test\unsupported.c src\tinygen.c "/Fo%O%\\" "/Fd%O%\\" "/Fe:%O%\unsupported.exe" && "%O%\unsupported.exe" || call :fail unsupported
 
 echo emitting the objects and the C
 for %%t in (smoke abi cgen coverage) do (
