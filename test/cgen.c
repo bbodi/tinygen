@@ -592,8 +592,9 @@ static void build_varargs(void) {
 	tyg_sym vmix = tyg_symbol(m, "cc_vmix", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
 	tyg_sig *s_vmix = sig(f64, i32, NULL, NULL, TYG_SIG_VARIADIC);
 	p = tyg_proc_begin(m, vmix, s_vmix);
-	int64_t vs = tyg_va_list_size(m);
-	tyg_local ap = tyg_local_new(p, vs, 8), ap2 = tyg_local_new(p, vs, 8), acc = tyg_local_new(p, 8, 8), i = tyg_local_new(p, 4, 4);
+	int64_t vs = tyg_va_list_size(m), align = tyg_va_list_align(m);
+	tyg_local ap = tyg_local_new(p, vs, align), ap2 = tyg_local_new(p, vs, align);
+	tyg_local acc = tyg_local_new(p, 8, 8), i = tyg_local_new(p, 4, 4);
 	tyg_val apv = tyg_addr_of(p, tyg_at_local(ap, 0));
 	tyg_va_start(p, apv);
 	tyg_va_copy(p, tyg_addr_of(p, tyg_at_local(ap2, 0)), apv);
@@ -1450,7 +1451,7 @@ static void check_api_errors(tyg_target t) {
 	}
 	// arm64 named exec section with 1-byte data + proc (previously infinite-looped)
 	{
-		tyg_target a64 = {TYG_ARCH_ARM64, TYG_OS_LINUX, 1, TYG_DEBUG_NONE, TYG_OUTPUT_OBJECT};
+		tyg_target a64 = {TYG_ARCH_ARM64, TYG_OS_LINUX, 1, TYG_DEBUG_NONE, TYG_OUTPUT_OBJECT, 0, TYG_OPT_DEFAULT};
 		tyg_module *e = tyg_module_new(a64, "err_a64_exec.tg");
 		uint8_t b = 0x42;
 		tyg_sym d = tyg_symbol(e, "odd_exec_data", TYG_SYM_GLOBAL);
@@ -1466,7 +1467,7 @@ static void check_api_errors(tyg_target t) {
 	}
 	// COFF 0-byte data symbol must emit cleanly in its own section
 	{
-		tyg_target wt = {TYG_ARCH_X64, TYG_OS_WINDOWS, 1, TYG_DEBUG_DEFAULT, TYG_OUTPUT_OBJECT};
+		tyg_target wt = {TYG_ARCH_X64, TYG_OS_WINDOWS, 1, TYG_DEBUG_DEFAULT, TYG_OUTPUT_OBJECT, 0, TYG_OPT_DEFAULT};
 		tyg_module *e = tyg_module_new(wt, "err_coff_zero.tg");
 		tyg_sym z = tyg_symbol(e, "zero_sym", TYG_SYM_GLOBAL);
 		if (tyg_data(e, z, TYG_SECTION_RODATA, NULL, 0, 1) != 0) { fprintf(stderr, "cgen.c: zero_sym failed\n"); exit(1); }
@@ -1541,9 +1542,108 @@ static void check_stable_names(tyg_target t) {
 		if (strstr((const char *)bytes, "#define TYG_TARGET_X64") != NULL) { fprintf(stderr, "v02: portable C should not define TYG_TARGET_X64\n"); exit(1); }
 		tyg_module_free(e);
 		// Windows ARM64 C output is now allowed
-		tyg_target wa = {TYG_ARCH_ARM64, TYG_OS_WINDOWS, 0, TYG_DEBUG_NONE, TYG_OUTPUT_C, 0};
+		tyg_target wa = {TYG_ARCH_ARM64, TYG_OS_WINDOWS, 0, TYG_DEBUG_NONE, TYG_OUTPUT_C, 0, TYG_OPT_DEFAULT};
 		e = tyg_module_new(wa, "wa.c");
 		if (!e) { fprintf(stderr, "v02: windows-arm64 C target should succeed\n"); exit(1); }
+		tyg_module_free(e);
+	}
+}
+
+static void check_va_layout(void) {
+	static const struct { tyg_arch arch; tyg_os os; int size; } cases[] = {
+		{TYG_ARCH_ANY, TYG_OS_ANY, 32},
+		{TYG_ARCH_X64, TYG_OS_ANY, 32}, {TYG_ARCH_ARM64, TYG_OS_ANY, 32},
+		{TYG_ARCH_ANY, TYG_OS_LINUX, 32}, {TYG_ARCH_ANY, TYG_OS_DARWIN, 32}, {TYG_ARCH_ANY, TYG_OS_WINDOWS, 32},
+		{TYG_ARCH_X64, TYG_OS_LINUX, 24}, {TYG_ARCH_X64, TYG_OS_DARWIN, 24}, {TYG_ARCH_X64, TYG_OS_WINDOWS, 8},
+		{TYG_ARCH_ARM64, TYG_OS_LINUX, 32}, {TYG_ARCH_ARM64, TYG_OS_DARWIN, 8}, {TYG_ARCH_ARM64, TYG_OS_WINDOWS, 8},
+	};
+	if (tyg_va_list_size(NULL) != 8 || tyg_va_list_align(NULL) != 8) {
+		fprintf(stderr, "cgen.c: wrong NULL va_list layout\n");
+		exit(1);
+	}
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		tyg_target t = tyg_c_target();
+		t.arch = cases[i].arch;
+		t.os = cases[i].os;
+		tyg_module *e = tyg_module_new(t, "layout.tg");
+		if (!e || tyg_va_list_size(e) != cases[i].size || tyg_va_list_align(e) != 8) {
+			fprintf(stderr, "cgen.c: wrong va_list layout for arch %d os %d\n", t.arch, t.os);
+			exit(1);
+		}
+		tyg_module_free(e);
+	}
+}
+
+// A variadic signature alone needs no guard. Helpers can take a va_list by address.
+static void check_va_guard(void) {
+	enum { none, start, arg, copy, rejected };
+	static const struct { int op; tyg_arch arch; tyg_os os; int size; } cases[] = {
+		{none, TYG_ARCH_ANY, TYG_OS_ANY, 0},
+		{start, TYG_ARCH_ANY, TYG_OS_ANY, 32},
+		{arg, TYG_ARCH_X64, TYG_OS_LINUX, 24},
+		{copy, TYG_ARCH_X64, TYG_OS_WINDOWS, 8},
+		{rejected, TYG_ARCH_ANY, TYG_OS_ANY, 0},
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		int op = cases[i].op;
+		tyg_target t = tyg_c_target();
+		t.arch = cases[i].arch;
+		t.os = cases[i].os;
+		tyg_module *e = tyg_module_new(t, "guard.tg");
+		if (!e) {
+			fprintf(stderr, "cgen.c: no module for guard.tg\n");
+			exit(1);
+		}
+		const tyg_type *ptr = tyg_type_ptr(e), *params[] = {ptr, ptr};
+		const tyg_type *i32 = tyg_type_scalar(e, TYG_I32);
+		tyg_sig *s = tyg_sig_new(e, i32, params, 2, op == none || op == start ? TYG_SIG_VARIADIC : 0);
+		tyg_proc *p = tyg_proc_begin(e, tyg_symbol(e, "guard", TYG_SYM_GLOBAL | TYG_SYM_FUNC), s);
+		if (!p) {
+			const char *err = tyg_error(e);
+			fprintf(stderr, "cgen.c: begin guard.tg: %s\n", err ? err : "no error");
+			exit(1);
+		}
+		tyg_val ap = tyg_param(p, 0);
+		if (op == start) tyg_va_start(p, ap);
+		if (op == copy || op == rejected) tyg_va_copy(p, ap, tyg_param(p, 1));
+		// Fail in the C emitter after it sees the va_copy.
+		if (op == rejected) tyg_intrin(p, TYG_STACK_RESTORE, tyg_intrin(p, TYG_STACK_POINTER, 0));
+		if (op == arg) tyg_ret(p, tyg_load(p, TYG_I32, tyg_at_val(tyg_va_arg(p, ap, i32), 0)));
+		else tyg_ret(p, k32(p, 0));
+		int status = tyg_proc_end(p);
+		const char *err = tyg_error(e);
+		if (op == rejected) {
+			if (!status || !err || !strstr(err, "C output: stack save and restore are not supported")) {
+				fprintf(stderr, "cgen.c: expected C emitter to reject guard.tg: %s\n", err ? err : "no error");
+				exit(1);
+			}
+			tyg_error_clear(e);
+		} else if (status) {
+			fprintf(stderr, "cgen.c: end guard.tg: %s\n", err ? err : "no error");
+			exit(1);
+		}
+		const uint8_t *bytes;
+		size_t size;
+		if (tyg_module_emit(e, &bytes, &size)) {
+			err = tyg_error(e);
+			fprintf(stderr, "cgen.c: emit guard.tg: %s\n", err ? err : "no error");
+			exit(1);
+		}
+		char *c = malloc(size + 1);
+		if (!c) {
+			fprintf(stderr, "cgen.c: no memory for emitted guard.tg\n");
+			exit(1);
+		}
+		memcpy(c, bytes, size);
+		c[size] = 0;
+		char bound[80];
+		snprintf(bound, sizeof(bound), "typedef char tyg_va_size[sizeof(va_list) <= %d ? 1 : -1];\n", cases[i].size);
+		if (cases[i].size == 0 ? strstr(c, "sizeof(va_list)") || strstr(c, "struct tyg_va_probe")
+		                       : !strstr(c, bound) || !strstr(c, "typedef char tyg_va_align[offsetof(struct tyg_va_probe, ap) <= 8 ? 1 : -1];\n")) {
+			fprintf(stderr, "cgen.c: wrong va_list guard for operation %d\n", op);
+			exit(1);
+		}
+		free(c);
 		tyg_module_free(e);
 	}
 }
@@ -1598,6 +1698,10 @@ int main(int argc, char **argv) {
 	check_declared_errors(t);
 	check_api_errors(t);
 	check_stable_names(t);
+	if (t.output == TYG_OUTPUT_C) {
+		check_va_layout();
+		check_va_guard();
+	}
 	// arm64 Linux has no native long double yet; cgen_main.c checks none there
 	if (!(t.arch == TYG_ARCH_ARM64 && t.os == TYG_OS_LINUX && t.output == TYG_OUTPUT_OBJECT)) build_long_double();
 	check(tyg_module_write(m, out));

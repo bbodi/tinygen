@@ -42,7 +42,6 @@ TG_INTERNAL u32 tg_c_emit_call(tgProc *p, tyg_sig const *sig, i32 direct_sym, u3
 	call.sse_count = -1;
 	call.returns_twice = (sig->flags & TYG_SIG_RETURNS_TWICE) != 0;
 	p->c_returns_twice |= call.returns_twice;
-	if (direct_sym >= 0) tg_c_sym_sig_set(p->m, direct_sym, sig, false);
 	tg_array_add(&p->calls, call);
 	ci = tg_instr(tgOp_Call);
 	ci.imm = p->calls.count-1;
@@ -69,7 +68,7 @@ tyg_val tyg_call(tyg_proc *p, const tyg_sig *sig, tyg_callee callee,
 	if (p == NULL) return 0;
 	if (sig != NULL && sig->ret != NULL) rs = tg_t_scalar(sig->ret);
 	if (!tg_b_ok(p)) return rs != tgType_None ? tg_dummy(p, rs) : 0;
-	if (sig == NULL || count < sig->count || (count > 0 && args == NULL)) {
+	if (sig == NULL || sig->m != p->m || count < sig->count || (count > 0 && args == NULL)) {
 		tg_fail(p, "tyg_call: bad signature or arguments");
 		return rs != tgType_None ? tg_dummy(p, rs) : 0;
 	}

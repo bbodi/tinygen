@@ -276,6 +276,8 @@ int64_t tyg_type_align(const tyg_type *t) { return t ? t->align : 1; }
 // Apple arm64 and Win64: a plain pointer.
 int64_t tyg_va_list_size(tyg_module *m) {
 	if (m == NULL) return 8;
+	// Portable C needs room for the largest supported va_list (Linux arm64).
+	if (tg_is_c_output(m) && (m->target.arch == TYG_ARCH_ANY || m->target.os == TYG_OS_ANY)) return 32;
 	if (m->target.os == TYG_OS_WINDOWS) return 8;
 	if (m->target.arch == TYG_ARCH_ARM64) return m->target.os == TYG_OS_DARWIN ? 8 : 32;
 	return 24;

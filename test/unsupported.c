@@ -4,6 +4,7 @@
  * Also checks the Mach-O section type a named section gets and how COFF commons align. */
 #include "tinygen.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures;
@@ -19,6 +20,13 @@ static tyg_module *new_module(tyg_arch arch, tyg_os os) {
 
 static int error_has(tyg_module *m, char const *text) {
 	return tyg_error(m) != NULL && strstr(tyg_error(m), text) != NULL;
+}
+
+/* A failed emit invalidates the previous output too. */
+static int emit_ok(tyg_module *m, const uint8_t **bytes, size_t *size) {
+	int ok = tyg_module_emit(m, bytes, size) == 0 && *bytes != NULL && *size > 0;
+	CHECK(ok);
+	return ok;
 }
 
 /* int f(void) { return 1; }, after a failed procedure, so the module still works */
@@ -150,9 +158,10 @@ static void macho_section_types(void) {
 	CHECK(tyg_data_named(m, tyg_symbol(m, "z", TYG_SYM_GLOBAL), "tg_zero", TYG_SECF_WRITE | TYG_SECF_ZERO, NULL, 64, 16) == 0);
 	const uint8_t *bytes = NULL;
 	size_t size = 0;
-	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
-	CHECK(macho_section_flags(bytes, size, "__mod_init_func") == 0x9);
-	CHECK(macho_section_flags(bytes, size, "tg_zero") == 0x1); /* S_ZEROFILL */
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(macho_section_flags(bytes, size, "__mod_init_func") == 0x9);
+		CHECK(macho_section_flags(bytes, size, "tg_zero") == 0x1); /* S_ZEROFILL */
+	}
 	tyg_module_free(m);
 }
 
@@ -184,9 +193,10 @@ static void macho_common_align(void) {
 	CHECK(tyg_common(m, tyg_symbol(m, "c32k", TYG_SYM_GLOBAL), 8, 32768) == 0);
 	const uint8_t *bytes = NULL;
 	size_t size = 0;
-	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
-	CHECK(macho_sym_desc(bytes, size, "_c32k") == 0x0f00);
-	CHECK(macho_sym_desc(bytes, size, "_c64k") == -1);
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(macho_sym_desc(bytes, size, "_c32k") == 0x0f00);
+		CHECK(macho_sym_desc(bytes, size, "_c64k") == -1);
+	}
 	tyg_module_free(m);
 }
 
@@ -240,6 +250,243 @@ static int has_bytes(const uint8_t *o, size_t size, char const *text) {
 	return 0;
 }
 
+/* FOREIGN still permits a local definition that replaces the published prototype. */
+static void c_foreign_definition(void) {
+	tyg_module *m = tyg_module_new(tyg_c_target(), "unsupported.c");
+	const tyg_type *i64 = tyg_type_scalar(m, TYG_I64), *ptr = tyg_type_ptr(m);
+	tyg_sig *integer = tyg_sig_new(m, i64, &i64, 1, 0);
+	tyg_sig *pointer = tyg_sig_new(m, i64, &ptr, 1, 0);
+	tyg_sym f = tyg_symbol(m, "f", TYG_SYM_FUNC | TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+	tyg_sym g = tyg_symbol(m, "g", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_symbol_prototype(m, f, integer) == 0);
+	tyg_proc *p = tyg_proc_begin(m, g, integer);
+	tyg_arg arg = tyg_arg_val(tyg_param(p, 0));
+	tyg_ret(p, tyg_call(p, integer, tyg_direct(f), &arg, 1, NULL, NULL));
+	CHECK(tyg_proc_end(p) == 0);
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "int64_t f(int64_t);"));
+		CHECK(has_bytes(bytes, size, "(uint64_t)f((int64_t)"));
+	}
+	p = tyg_proc_begin(m, f, pointer);
+	tyg_ret(p, tyg_iconst(p, TYG_I64, 1));
+	CHECK(tyg_proc_end(p) == 0);
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "int64_t f(void *);"));
+		CHECK(has_bytes(bytes, size, "int64_t f(void *p0) {"));
+		CHECK(has_bytes(bytes, size, "((int64_t (*)(int64_t))TYG_FN_ADDR((uintptr_t)&f))((int64_t)"));
+	}
+	tyg_module_free(m);
+}
+
+/* An emitted alias still inherits its target's signature only until it has its own. */
+static void c_alias_calls(void) {
+	tyg_module *m = tyg_module_new(tyg_c_target(), "unsupported.c");
+	tyg_sig *integer = tyg_sig_new(m, tyg_type_scalar(m, TYG_I32), NULL, 0, 0);
+	tyg_sig *nothing = tyg_sig_new(m, NULL, NULL, 0, 0);
+	tyg_sym a = tyg_symbol(m, "a", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	define_ok_proc(m, "t");
+	CHECK(tyg_alias(m, a, tyg_symbol(m, "t", 0)) == 0);
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "int32_t a(void) TYG_ALIAS(\"t\");"));
+	}
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "g", TYG_SYM_FUNC | TYG_SYM_GLOBAL), nothing);
+	tyg_call(p, nothing, tyg_direct(a), NULL, 0, NULL, NULL);
+	tyg_call(p, integer, tyg_direct(a), NULL, 0, NULL, NULL);
+	tyg_ret_void(p);
+	CHECK(tyg_proc_end(p) == 0);
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "void a(void) TYG_ALIAS(\"t\");"));
+		CHECK(has_bytes(bytes, size, "\ta();"));
+		CHECK(has_bytes(bytes, size, "(uint32_t)((int32_t (*)(void))TYG_FN_ADDR((uintptr_t)&a))();"));
+	}
+	tyg_module_free(m);
+}
+
+static void c_alias_cycle(void) {
+	tyg_module *m = tyg_module_new(tyg_c_target(), "unsupported.c");
+	tyg_sig *nothing = tyg_sig_new(m, NULL, NULL, 0, 0);
+	tyg_sym a = tyg_symbol(m, "a", TYG_SYM_FUNC | TYG_SYM_FOREIGN);
+	tyg_sym b = tyg_symbol(m, "b", TYG_SYM_FUNC);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_alias(m, a, b) == 0);
+	CHECK(tyg_alias(m, b, a) == 0);
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "g", TYG_SYM_FUNC | TYG_SYM_GLOBAL), nothing);
+	tyg_call(p, nothing, tyg_direct(a), NULL, 0, NULL, NULL);
+	tyg_ret_void(p);
+	CHECK(tyg_proc_end(p) == 0 && tyg_error(m) == NULL);
+	CHECK(tyg_module_emit(m, &bytes, &size) != 0 && error_has(m, "no defined target"));
+	tyg_module_free(m);
+}
+
+/* Inference waits for proc_end, so the first explicit prototype here wins. */
+static void c_mid_body_prototype(void) {
+	tyg_module *m = tyg_module_new(tyg_c_target(), "unsupported.c");
+	tyg_sig *integer = tyg_sig_new(m, tyg_type_scalar(m, TYG_I32), NULL, 0, 0);
+	tyg_sig *nothing = tyg_sig_new(m, NULL, NULL, 0, 0);
+	tyg_sym f = tyg_symbol(m, "f", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_sym prior = tyg_symbol(m, "prior", TYG_SYM_FUNC);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	CHECK(tyg_symbol_prototype(m, prior, integer) == 0);
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "g", TYG_SYM_FUNC | TYG_SYM_GLOBAL), nothing);
+	tyg_call(p, integer, tyg_direct(f), NULL, 0, NULL, NULL);
+	CHECK(tyg_symbol_prototype(m, f, nothing) == 0);
+	CHECK(tyg_symbol_prototype(m, f, integer) == 0);
+	tyg_call(p, nothing, tyg_direct(prior), NULL, 0, NULL, NULL);
+	tyg_ret_void(p);
+	CHECK(tyg_proc_end(p) == 0);
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "int32_t prior(void);"));
+		CHECK(has_bytes(bytes, size, "((void (*)(void))TYG_FN_ADDR((uintptr_t)&prior))();"));
+		CHECK(has_bytes(bytes, size, "void f(void);"));
+		CHECK(has_bytes(bytes, size, "(uint32_t)((int32_t (*)(void))TYG_FN_ADDR((uintptr_t)&f))();"));
+	}
+	define_ok_proc(m, "f");
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "int32_t f(void);"));
+		CHECK(has_bytes(bytes, size, "(uint32_t)f();"));
+	}
+	tyg_module_free(m);
+}
+
+/* A rejected definition must leave both its own prototype and its callees' alone. */
+static void rejected_c_procs(void) {
+	tyg_module *m = tyg_module_new(tyg_c_target(), "unsupported.c");
+	tyg_sig *integer = tyg_sig_new(m, tyg_type_scalar(m, TYG_I32), NULL, 0, 0);
+	tyg_sig *nothing = tyg_sig_new(m, NULL, NULL, 0, 0);
+	tyg_sym f = tyg_symbol(m, "f", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_sym retry = tyg_symbol(m, "retry", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_sym ext = tyg_symbol(m, "ext", TYG_SYM_FUNC);
+	const uint8_t *bytes = NULL;
+	size_t size = 0, saved = 0;
+	define_ok_proc(m, "f");
+	CHECK(tyg_symbol_prototype(m, retry, integer) == 0);
+	if (!emit_ok(m, &bytes, &saved)) {
+		tyg_module_free(m);
+		return;
+	}
+	CHECK(has_bytes(bytes, saved, "int32_t f(void);"));
+	CHECK(has_bytes(bytes, saved, "int32_t retry(void);"));
+	uint8_t *copy = malloc(saved);
+	CHECK(copy != NULL);
+	if (!copy) {
+		tyg_module_free(m);
+		return;
+	}
+	memcpy(copy, bytes, saved);
+
+	tyg_proc *p = tyg_proc_begin(m, f, nothing);
+	CHECK(p != NULL);
+	tyg_ret_void(p);
+	CHECK(tyg_proc_end(p) != 0 && error_has(m, "already defined"));
+	tyg_error_clear(m);
+	if (emit_ok(m, &bytes, &size)) CHECK(size == saved && memcmp(copy, bytes, size) == 0);
+
+	tyg_field field = {tyg_type_scalar(m, TYG_I32), 0};
+	const tyg_type *record = tyg_type_record(m, 4, 4, &field, 1);
+	tyg_sig *with_record = tyg_sig_new(m, NULL, &record, 1, 0);
+	for (int i = 0; i < 4; i++) {
+		p = tyg_proc_begin(m, retry, i == 3 ? with_record : nothing);
+		CHECK(p != NULL);
+		tyg_call(p, integer, tyg_direct(ext), NULL, 0, NULL, NULL);
+		if (i == 0) {
+			tyg_proc_abort(p);
+			CHECK(tyg_error(m) == NULL);
+		} else if (i == 1) {
+			tyg_ret(p, 0);
+			CHECK(tyg_proc_end(p) != 0 && error_has(m, "tyg_ret: invalid value"));
+		} else {
+			tyg_intrin(p, TYG_STACK_RESTORE, tyg_intrin(p, TYG_STACK_POINTER, 0));
+			tyg_ret_void(p);
+			CHECK(tyg_proc_end(p) != 0 && error_has(m, "stack save and restore"));
+		}
+		tyg_error_clear(m);
+		if (emit_ok(m, &bytes, &size)) {
+			CHECK(size == saved && memcmp(copy, bytes, size) == 0);
+			CHECK(has_bytes(bytes, size, "int32_t retry(void);"));
+			CHECK(!has_bytes(bytes, size, "int32_t ext(void);"));
+		}
+	}
+	free(copy);
+	CHECK(tyg_type_name(m, record, "Unused", NULL) == 0);
+
+	/* A definition supersedes a prototype, but the first accepted call wins for ext. */
+	tyg_sym later = tyg_symbol(m, "later", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_sig *wide = tyg_sig_new(m, tyg_type_scalar(m, TYG_I64), NULL, 0, 0);
+	p = tyg_proc_begin(m, retry, nothing);
+	tyg_call(p, wide, tyg_direct(ext), NULL, 0, NULL, NULL);
+	tyg_call(p, integer, tyg_direct(ext), NULL, 0, NULL, NULL);
+	tyg_if(p, tyg_call(p, integer, tyg_direct(later), NULL, 0, NULL, NULL));
+	tyg_call(p, nothing, tyg_direct(retry), NULL, 0, NULL, NULL);
+	tyg_call(p, integer, tyg_direct(retry), NULL, 0, NULL, NULL);
+	tyg_endif(p);
+	tyg_ret_void(p);
+	CHECK(tyg_proc_end(p) == 0);
+	CHECK(tyg_symbol_prototype(m, ext, integer) == 0);
+	define_ok_proc(m, "later");
+	if (emit_ok(m, &bytes, &size)) {
+		CHECK(has_bytes(bytes, size, "void retry(void);"));
+		CHECK(has_bytes(bytes, size, "void retry(void) {"));
+		CHECK(has_bytes(bytes, size, "int64_t ext(void);"));
+		CHECK(has_bytes(bytes, size, "(uint64_t)ext();"));
+		CHECK(has_bytes(bytes, size, "(uint32_t)((int32_t (*)(void))TYG_FN_ADDR((uintptr_t)&ext))();"));
+		CHECK(has_bytes(bytes, size, "later()"));
+		CHECK(has_bytes(bytes, size, "\tretry();"));
+		CHECK(has_bytes(bytes, size, "(uint32_t)((int32_t (*)(void))TYG_FN_ADDR((uintptr_t)&retry))();"));
+	}
+	tyg_module_free(m);
+}
+
+static void wrong_sig_owner(tyg_output output) {
+	tyg_module *m = output == TYG_OUTPUT_C ? tyg_module_new(tyg_c_target(), "unsupported.c")
+	                                      : new_module(TYG_ARCH_X64, TYG_OS_LINUX);
+	tyg_module *other = new_module(TYG_ARCH_X64, TYG_OS_WINDOWS);
+	tyg_sig *wrong = tyg_sig_new(other, tyg_type_scalar(other, TYG_I32), NULL, 0, 0);
+	const tyg_type *ptr = tyg_type_ptr(m);
+	tyg_sig *local = tyg_sig_new(m, NULL, &ptr, 1, 0);
+	tyg_sig *valid = tyg_sig_new(m, NULL, NULL, 0, 0);
+	tyg_sym f = tyg_symbol(m, "f", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_sym ext = tyg_symbol(m, "ext", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	const uint8_t *bytes = NULL;
+	size_t size = 0;
+	tyg_proc *p = tyg_proc_begin(m, f, wrong);
+	CHECK(p == NULL && error_has(m, "tyg_proc_begin") && error_has(m, "signature"));
+	if (p) tyg_proc_abort(p);
+	tyg_error_clear(m);
+	for (int i = 0; i < 2; i++) {
+		tyg_sym caller = tyg_symbol(m, i ? "indirect" : "direct", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+		p = tyg_proc_begin(m, caller, local);
+		CHECK(p != NULL);
+		tyg_callee target = i ? tyg_indirect(tyg_param(p, 0)) : tyg_direct(ext);
+		tyg_call(p, wrong, target, NULL, 0, NULL, NULL);
+		tyg_ret_void(p);
+		CHECK(tyg_error(m) == NULL);
+		CHECK(tyg_proc_end(p) != 0 && error_has(m, "tyg_call") && error_has(m, "signature"));
+		tyg_error_clear(m);
+
+		p = tyg_proc_begin(m, caller, local);
+		CHECK(p != NULL);
+		target = i ? tyg_indirect(tyg_param(p, 0)) : tyg_direct(ext);
+		tyg_call(p, valid, target, NULL, 0, NULL, NULL);
+		tyg_ret_void(p);
+		CHECK(tyg_proc_end(p) == 0);
+	}
+	CHECK(tyg_error(other) == NULL);
+	define_ok_proc(m, "f");
+	if (emit_ok(m, &bytes, &size) && output == TYG_OUTPUT_C) {
+		CHECK(has_bytes(bytes, size, "int32_t f(void);"));
+		CHECK(has_bytes(bytes, size, "void ext(void);"));
+		CHECK(!has_bytes(bytes, size, "int32_t ext(void);"));
+	}
+	tyg_module_free(other);
+	tyg_module_free(m);
+}
+
 /* A COFF section header holds alignments up to 8192 bytes; more fails, and leaves no section. */
 static void coff_align_limit(void) {
 	tyg_module *m = new_module(TYG_ARCH_X64, TYG_OS_WINDOWS);
@@ -257,11 +504,12 @@ static void coff_align_limit(void) {
 	CHECK(tyg_common(m, tyg_symbol(m, "c8k", TYG_SYM_GLOBAL), 4, 8192) == 0);
 	const uint8_t *bytes = NULL;
 	size_t size = 0;
-	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
-	const uint8_t *bss = coff_section(bytes, ".bss"), *n8k = coff_section(bytes, ".tg8k");
-	CHECK(bss && (get_u32(bss + 36) & 0xF00000) == 0xE00000); /* IMAGE_SCN_ALIGN_8192BYTES */
-	CHECK(n8k && (get_u32(n8k + 36) & 0xF00000) == 0xE00000);
-	CHECK(coff_section(bytes, ".tg16k") == NULL);
+	if (emit_ok(m, &bytes, &size)) {
+		const uint8_t *bss = coff_section(bytes, ".bss"), *n8k = coff_section(bytes, ".tg8k");
+		CHECK(bss && (get_u32(bss + 36) & 0xF00000) == 0xE00000); /* IMAGE_SCN_ALIGN_8192BYTES */
+		CHECK(n8k && (get_u32(n8k + 36) & 0xF00000) == 0xE00000);
+		CHECK(coff_section(bytes, ".tg16k") == NULL);
+	}
 	tyg_module_free(m);
 }
 
@@ -274,25 +522,34 @@ static void coff_common_align(void) {
 	CHECK(tyg_common(m, tyg_symbol(m, "c4", TYG_SYM_GLOBAL), 4, 4) == 0);
 	const uint8_t *bytes = NULL;
 	size_t size = 0;
-	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
-	const uint8_t *c16 = coff_symbol(bytes, "c16"), *c20 = coff_symbol(bytes, "c20"), *c4 = coff_symbol(bytes, "c4");
-	CHECK(c16 && get_u32(c16 + 8) == 16 && get_u16(c16 + 12) == 0);
-	CHECK(c20 && get_u32(c20 + 8) == 20);
-	CHECK(c4 && get_u32(c4 + 8) == 4);
-	CHECK(!has_bytes(bytes, size, "aligncomm"));
+	if (emit_ok(m, &bytes, &size)) {
+		const uint8_t *c16 = coff_symbol(bytes, "c16"), *c20 = coff_symbol(bytes, "c20"), *c4 = coff_symbol(bytes, "c4");
+		CHECK(c16 && get_u32(c16 + 8) == 16 && get_u16(c16 + 12) == 0);
+		CHECK(c20 && get_u32(c20 + 8) == 20);
+		CHECK(c4 && get_u32(c4 + 8) == 4);
+		CHECK(!has_bytes(bytes, size, "aligncomm"));
+	}
 	tyg_module_free(m);
 
 	m = new_module(TYG_ARCH_X64, TYG_OS_WINDOWS);
 	CHECK(tyg_common(m, tyg_symbol(m, "c64", TYG_SYM_GLOBAL), 16, 64) == 0);
-	CHECK(tyg_module_emit(m, &bytes, &size) == 0);
-	const uint8_t *c64 = coff_symbol(bytes, "c64");
-	CHECK(c64 && get_u32(c64 + 8) == 32);
-	CHECK(has_bytes(bytes, size, "-aligncomm:c64,6"));
+	if (emit_ok(m, &bytes, &size)) {
+		const uint8_t *c64 = coff_symbol(bytes, "c64");
+		CHECK(c64 && get_u32(c64 + 8) == 32);
+		CHECK(has_bytes(bytes, size, "-aligncomm:c64,6"));
+	}
 	tyg_module_free(m);
 }
 
 int main(void) {
 	long_double_arm64_linux();
+	rejected_c_procs();
+	c_foreign_definition();
+	c_alias_calls();
+	c_mid_body_prototype();
+	c_alias_cycle();
+	wrong_sig_owner(TYG_OUTPUT_OBJECT);
+	wrong_sig_owner(TYG_OUTPUT_C);
 	named_sections();
 	macho_section_types();
 	macho_common_align();

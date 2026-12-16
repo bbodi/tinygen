@@ -318,6 +318,7 @@ enum {
 	tgCUse_Intrin  = 2, // tg_c_intrin_prelude
 	tgCUse_Ld      = 4, // tg_c_ld_prelude
 	tgCUse_Ovf     = 8, // tg_c_ovf_prelude
+	tgCUse_Va      = 16, // va_list storage checks
 };
 
 // TYG_OVF_<op>_<bits>(a, b, &r) for tgOp_AddOvf and the like, op SADD, UADD, SSUB, USUB, SMUL or
@@ -1253,18 +1254,21 @@ TG_INTERNAL bool tg_c_sig_equal(tyg_sig const *a, tyg_sig const *b) {
 	return true;
 }
 
-// Prints the prototype of a function symbol, without the semicolon, or with `def` the
-// header of its definition, whose parameters are named.
 // The signature sym's prototype has: its own, or for an alias without one its target's.
 TG_INTERNAL tyg_sig const *tg_c_proto_sig(tgModule *m, i32 sym) {
 	tyg_sig const *sig = tg_c_sym_sig(m, sym);
-	if (sig == NULL && m->symbols.data[sym].alias_of != 0) sig = tg_c_sym_sig(m, (i32)(tg_alias_target(m, sym) - m->symbols.data));
+	if (sig == NULL && m->symbols.data[sym].alias_of != 0) {
+		tgSymbol const *target = tg_alias_target(m, sym);
+		if (target != NULL) sig = tg_c_sym_sig(m, (i32)(target - m->symbols.data));
+	}
 	return sig;
 }
 
+// Prints the prototype of a function symbol, without the semicolon, or with `def` the
+// header of its definition, whose parameters are named.
 TG_INTERNAL void tg_c_proto(tgModule *m, tgBytes *b, i32 sym, tgProc *def) {
 	tgSymbol const *s = &m->symbols.data[sym];
-	tyg_sig const *sig = tg_c_proto_sig(m, sym);
+	tyg_sig const *sig = def != NULL ? def->sig : tg_c_proto_sig(m, sym);
 	if (sig != NULL && (sig->flags & TYG_SIG_NORETURN)) tg_c_puts(b, "TYG_NORETURN ");
 	if (sig != NULL && (sig->flags & TYG_SIG_RETURNS_TWICE)) tg_c_puts(b, "TYG_RETURNS_TWICE ");
 	if (sig != NULL && !tg_t_is_void(sig->ret) && (sig->flags & TYG_SIG_PURE) == TYG_SIG_PURE)
@@ -1858,20 +1862,21 @@ TG_INTERNAL void tg_c_mem_set_begin(tgProc *p, tgBytes *b, tyg_type const *t, tg
 	tg_c_puts(b, ", ");
 }
 
-// Whether a call with signature sig may name the procedure sym itself: when sym's prototype
-// has the call's signature. While the module is built that is certain only of a prototype
-// that stays (the header's, a definition's, a foreign symbol's); `final` once it is written,
-// when every prototype is.
-TG_INTERNAL bool tg_c_call_direct(tgModule *m, i32 sym, tyg_sig const *sig, bool self, bool final) {
+// At emission (caller == NULL) aliases are resolved and all prototypes are known.
+TG_INTERNAL bool tg_c_call_direct(tgModule *m, i32 sym, tyg_sig const *sig, tgProc const *caller) {
 	tgSymbol const *ts = &m->symbols.data[sym];
 	if (ts->flags & tgSymbolFlag_Declared) return true;
-	return (final || self || ts->section != tgSection_Undef || (ts->flags & tgSymbolFlag_Foreign)) &&
-	       tg_c_sig_equal(tg_c_proto_sig(m, sym), sig);
+	if (caller != NULL) {
+		if (sym == caller->sym) return tg_c_sig_equal(caller->sig, sig);
+		// FOREIGN permits a later definition. An emitted alias can still gain its own prototype.
+		if (ts->section == tgSection_Undef || ts->alias_of != 0) return false;
+	}
+	return tg_c_sig_equal(tg_c_proto_sig(m, sym), sig);
 }
 
 // Prints a call's expression: the callee by its name when its prototype has the call's
 // signature, else through a pointer to a function of the signature's type. A callee whose
-// prototype may still change (one not defined yet) is decided by tg_write_c, once it is
+// prototype may still change is decided by tg_write_c, once the prototype is
 // known: an indirect call keeps the C compiler from seeing the call graph until it has
 // simplified the code, and LLVM at -O3 can take minutes then on recursive procedures
 // (test/bench.c's). A symbol's address goes through TYG_FN_ADDR, see the prelude.
@@ -1879,7 +1884,7 @@ TG_INTERNAL void tg_c_call_expr(tgProc *p, tgBytes *b, tgCall const *call) {
 	tgModule *m = p->m;
 	tyg_sig const *sig = call->c->sig;
 	tyg_type const *rt = sig->ret != NULL ? sig->ret : tyg_type_scalar(m, TYG_VOID);
-	bool direct = call->target_sym >= 0 && tg_c_call_direct(m, call->target_sym, sig, call->target_sym == p->sym, false);
+	bool direct = call->target_sym >= 0 && tg_c_call_direct(m, call->target_sym, sig, p);
 	if (direct) {
 		tg_c_puts(b, tg_c_sym_name(m, call->target_sym).text);
 	} else {
@@ -2455,11 +2460,16 @@ TG_INTERNAL void tg_c_instr(tgProc *p, tgBytes *b, tgInstr const *in, i32 *line,
 		break;
 	case tgOp_VaStart: {
 		char buf[16];
+		p->c_uses |= tgCUse_Va;
 		tg_c_printf(b, "va_start(*(va_list *)%s, %s);", tg_c_voidp(p, a, pa), tg_c_param_name(p, p->sig->count - 1, buf));
 		break;
 	}
-	case tgOp_VaCopy:  tg_c_printf(b, "va_copy(*(va_list *)%s, *(va_list *)%s);", tg_c_voidp(p, a, pa), tg_c_voidp(p, in->b, pb)); break;
+	case tgOp_VaCopy:
+		p->c_uses |= tgCUse_Va;
+		tg_c_printf(b, "va_copy(*(va_list *)%s, *(va_list *)%s);", tg_c_voidp(p, a, pa), tg_c_voidp(p, in->b, pb));
+		break;
 	case tgOp_VaArg: {
+		p->c_uses |= tgCUse_Va;
 		// fetched as the type the C default argument promotions give it
 		tyg_type const *vt = p->c_va_types.data[in->imm];
 		char const *promoted = vt->kind == tgT_F32 ? "double" : vt->kind == tgT_Int && vt->bits < 32 ? "int32_t" : NULL;
@@ -3365,7 +3375,6 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	isize fwd_calls = m->c_fwd_calls.count;   // on failure, the calls it marked go with it
 	tg_c_debug_names(p);
 	tg_c_pointers(p);
-	tg_c_proto(m, &b, p->sym, p);
 	tg_c_puts(&b, " {\n");
 	isize decl = b.count;
 	// what changes between a setjmp and its longjmp is lost unless volatile
@@ -3489,6 +3498,8 @@ TG_INTERNAL bool tg_c_proc(tgProc *p) {
 	if (p->fail_reason == NULL && !p->c_returns_twice) tg_c_fold(p, &b, decl, body);
 	tg_c_puts(&b, "}\n");
 	if (p->fail_reason == NULL) {
+		// Printing the header registers its record types, so wait until the body succeeds.
+		tg_c_proto(m, &m->c_procs, p->sym, p);
 		tg_array_add_elems(&m->c_procs, b.data, b.count);
 		m->c_uses |= p->c_uses;
 	} else {
@@ -3517,7 +3528,7 @@ TG_INTERNAL void tg_c_write_procs(tgModule *m, tgBytes *out) {
 		s++;
 		TG_ASSERT(i < m->c_fwd_calls.count && s + m->c_fwd_calls.data[i].len <= end);
 		tgCFwdCall const *f = &m->c_fwd_calls.data[i];
-		if (tg_c_call_direct(m, f->sym, f->sig, false, true)) {
+		if (tg_c_call_direct(m, f->sym, f->sig, NULL)) {
 			tg_c_puts(out, tg_c_sym_name(m, f->sym).text);
 			s += f->len;
 		}
@@ -3616,6 +3627,12 @@ TG_INTERNAL bool tg_write_c(tgModule *m, tgBytes *out) {
 		if (m->c_uses & tgCUse_Atomics) tg_c_atomics_prelude(out);
 		if (m->c_uses & tgCUse_Intrin) tg_c_puts(out, tg_c_intrin_prelude);
 		if (m->c_uses & tgCUse_Ovf) tg_c_ovf_prelude(out);
+		if (m->c_uses & tgCUse_Va) {
+			// C99 has no alignof, so check the offset after a single byte.
+			tg_c_puts(out, "struct tyg_va_probe { char pad; va_list ap; };\n");
+			tg_c_printf(out, "typedef char tyg_va_size[sizeof(va_list) <= %lld ? 1 : -1];\n", (long long)tyg_va_list_size(m));
+			tg_c_printf(out, "typedef char tyg_va_align[offsetof(struct tyg_va_probe, ap) <= %lld ? 1 : -1];\n", (long long)tyg_va_list_align(m));
+		}
 		if (m->c_uses & tgCUse_Ld) {
 			// the C compiler's long double has the size the module laid it out with
 			tg_c_printf(out, "typedef char tyg_f80_size[sizeof(TYG_F80) == %lld ? 1 : -1];\n", (long long)tyg_type_size(tyg_type_scalar(m, TYG_F80)));

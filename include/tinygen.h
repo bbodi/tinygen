@@ -18,15 +18,28 @@
  * Everything else lives in memory and is reached through a `tyg_addr`.
  * Pointers have scalar type TYG_PTR.
  *
- * Every handle is owned by its module and lives until tyg_module_free.
+ * Module-owned handles live until tyg_module_free: tyg_sym, tyg_type, tyg_sig, tyg_file and
+ * the C header text. Procedure-owned handles belong to one procedure: the tyg_proc, its
+ * tyg_val, tyg_block and tyg_local, tyg_addr values that name them, and the string from
+ * tyg_proc_dump. They expire when the procedure ends, whether tyg_proc_end succeeds or
+ * fails, or at tyg_proc_abort. Do not keep one for the next procedure.
  * A module is not thread safe: build it from one thread.
  *
  * Errors
  * ------
- * A call that can fail returns 0 on success and nonzero on failure, or NULL for
- * a pointer. tyg_error(m) then says why, until tyg_error_clear. While a procedure
- * is open, a failing builder call records the first failure and goes on;
- * tyg_proc_end returns it, and the procedure is discarded.
+ * Check each call's return value for failure. tyg_error(m) returns the latest
+ * recorded diagnostic, if any. Use tyg_error_clear to clear it. While a procedure
+ * is open, a failing builder records the first failure for tyg_proc_end, which
+ * reports it and discards the procedure.
+ *
+ * tyg_proc_begin reports some errors at once, as NULL: a NULL module, a procedure already
+ * open, a bad symbol, a missing or foreign signature, or a TYG_SYM_DECLARED symbol in C
+ * output. Other errors wait for tyg_proc_end,
+ * for example a symbol that is already defined (a duplicate definition) or a signature the
+ * target cannot lower. So a non-NULL tyg_proc is not yet a success: finish it with
+ * tyg_proc_end or tyg_proc_abort, and never leave it open. A failed procedure leaves the
+ * module usable. An undefined symbol can be defined later. A rejected duplicate leaves
+ * the original definition intact.
  *
  * A call given a NULL module does nothing and fails the same way: it returns nonzero, NULL,
  * TYG_NO_SYM or 0 (a file id), and records no error, as there is no module to hold it. Four
@@ -105,8 +118,9 @@ tyg_target tyg_c_target(void);
 
 typedef struct tyg_module tyg_module;
 
-/* NULL when the target is not supported: x86-64 and arm64 Linux and macOS, and x86-64
- * Windows are. macOS gets Mach-O objects, Linux ELF, Windows COFF. */
+/* Returns NULL for unsupported or invalid targets or if the initial module allocation
+ * fails. Later allocation failures may abort. Native output supports x86-64 and arm64 on
+ * Linux (ELF) and macOS (Mach-O), and x86-64 on Windows (COFF). */
 tyg_module *tyg_module_new(tyg_target target, const char *source_name);
 void        tyg_module_free(tyg_module *m);
 
@@ -129,10 +143,18 @@ typedef enum tyg_language {
 int tyg_module_language(tyg_module *m, uint16_t language);
 
 /* Writes the object file, or the C source with TYG_OUTPUT_C. Returns 0 on success.
+ * It emits before opening the file. A failed emit or open leaves the existing file intact.
+ * Once the file opens, a write or close failure can leave it truncated. To keep an existing
+ * artifact, write to a temporary file in the same directory and use your platform's
+ * replacement operation after tyg_module_write succeeds. Check the replacement separately.
+ * tyg_module_emit writes nothing.
  * In the C output, TYG_STACK_POINTER and TYG_STACK_RESTORE are not supported: the
  * procedure fails. Named sections, aliases, common, weak and the
  * visibilities become attributes of the C compiler, which decides whether the
- * platform has them. */
+ * platform has them. The C output is ABI sensitive: it leaves the layout of calls,
+ * structs and va_list to the C compiler that builds it, so a front end that needs exact
+ * sizes or offsets must use a concrete target (not TYG_ARCH_ANY or TYG_OS_ANY) and build
+ * the C with that target's compiler. */
 int tyg_module_write(tyg_module *m, const char *path);
 /* The object file (or C source) in memory. Every tyg_module_emit and tyg_module_write
  * rewrites this buffer, so the bytes are valid until the next of those calls or
@@ -305,8 +327,15 @@ int tyg_type_name(tyg_module *m, const tyg_type *record, const char *name, const
 int64_t tyg_type_size(const tyg_type *t);
 int64_t tyg_type_align(const tyg_type *t);
 
-/* The size and alignment of the target's va_list, for the front end's layout. With
- * TYG_OUTPUT_C it is the platform C compiler's sizeof(va_list). */
+/* The size and alignment of the target's va_list, for the front end's layout. For a
+ * concrete native target they are exact: 24 on System V x86-64, 32 on AAPCS64 Linux, 8
+ * on Win64 and Apple arm64, aligned to 8.
+ * For C output with TYG_ARCH_ANY or TYG_OS_ANY, tinygen does not know the C compiler's
+ * va_list: the answer is a conservative 32 bytes aligned to 8, which holds a va_list on
+ * every supported ABI but is not its exact sizeof. When the C has va operations
+ * (tyg_va_start, tyg_va_arg, tyg_va_copy), it checks that the compiler's va_list fits that
+ * size and alignment, and the C compiler rejects the file if it does not. A front end
+ * that needs the exact layout names a concrete target. */
 int64_t tyg_va_list_size(tyg_module *m);
 int64_t tyg_va_list_align(tyg_module *m);
 
@@ -332,7 +361,13 @@ tyg_sig *tyg_sig_new(tyg_module *m, const tyg_type *ret,
 int tyg_sig_read_only(tyg_sig *sig, int index, int valid_storage);
 /* Pointer parameter index (zero-based) does not alias any conflicting access during the call. */
 int tyg_sig_noalias(tyg_sig *sig, int index);
-/* Supply a function symbol's C prototype before taking its address in this module. */
+/* Supply a function symbol's C prototype before taking its address in this module. The
+ * signature must come from this module. In C output, a definition accepted by tyg_proc_end
+ * supersedes an earlier prototype. Direct calls can publish a callee's signature when
+ * their body ends successfully. An explicit prototype registered while a body is open
+ * wins over pending calls if the callee has no published signature yet. Once published,
+ * a signature stays in place until an accepted definition replaces it. A discarded
+ * body publishes no signatures for itself or its direct callees. */
 int tyg_symbol_prototype(tyg_module *m, tyg_sym sym, const tyg_sig *sig);
 
 /* -------------------------------------------------------------------------
@@ -389,15 +424,20 @@ tyg_addr tyg_at_elem(tyg_addr a, const tyg_type *array, int64_t index);
  * with the element type for C output. */
 tyg_addr tyg_at_index(tyg_proc *p, tyg_addr a, const tyg_type *array, tyg_val index);
 
-/* Starts the definition of the function `sym`. One procedure is built at a time. */
+/* Starts the definition of the function `sym`. One procedure is built at a time. `sig` must
+ * come from the same module `m`: its parameter and result types are this module's, and the
+ * same sig serves tyg_call in it. Returns NULL at once for the errors listed under "Errors";
+ * a duplicate definition and the like show up at tyg_proc_end. The procedure and every
+ * handle made through it expire when it ends or aborts. */
 tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig);
-/* Lowers the procedure to machine code. Returns 0 on success. On failure the
- * procedure is discarded and tyg_error says why, for example an operation
- * this target does not support. */
+/* Emits the procedure to C or machine code and returns 0 on success. On failure it
+ * discards the procedure and tyg_error says why. Either result closes `p` and
+ * invalidates its handles. */
 int tyg_proc_end(tyg_proc *p);
 /* Abandons the procedure being built: nothing of it reaches the object. A front
  * end that finds halfway through that it cannot compile a procedure calls this
- * and then generates the procedure some other way. */
+ * and then generates the procedure some other way. Only for a procedure that tyg_proc_end
+ * has not closed. Any prior definition remains intact. */
 void tyg_proc_abort(tyg_proc *p);
 /* Returns a human-readable dump of the procedure's current IR, valid until tyg_proc_end/abort. */
 const char *tyg_proc_dump(tyg_proc *p);
@@ -405,7 +445,8 @@ const char *tyg_proc_dump(tyg_proc *p);
 /* Puts the procedure's code in the section called `section` instead of .text, for
  * example a name from the source. The section is made on first use with
  * TYG_SECF_EXEC, which tyg_data_named must also give for it. The names follow
- * tyg_data_named's rules. Returns 0 on success; on failure the code stays in .text. */
+ * tyg_data_named's rules. Returns 0 on success. On failure it keeps the current section,
+ * and tyg_proc_end can still succeed. */
 int tyg_proc_section(tyg_proc *p, const char *section);
 
 tyg_local tyg_local_new(tyg_proc *p, int64_t size, int64_t align);

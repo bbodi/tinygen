@@ -303,7 +303,7 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 		tg_set_error(m, "tyg_proc_begin: a procedure is already being built");
 		return NULL;
 	}
-	if (sig == NULL || sym < 0 || sym >= m->symbols.count) {
+	if (sig == NULL || sig->m != m || sym < 0 || sym >= m->symbols.count) {
 		tg_set_error(m, "tyg_proc_begin: invalid symbol or signature");
 		return NULL;
 	}
@@ -354,7 +354,6 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 	if (m->target.output == TYG_OUTPUT_C) {
 		// the C compiler receives the parameters: p->abi stays NULL, and each parameter is
 		// a tgOp_Param, its value or for an aggregate or a long double a pointer to it
-		tg_c_sym_sig_set(m, sym, sig, true);
 		if ((sig->flags & TYG_SIG_VARIADIC) && sig->count == 0) tg_fail(p, "C output: a variadic signature needs a named parameter");
 		for (i = 0; i < sig->count; i++) {
 			tgType st = tg_t_scalar(sig->params[i]);
@@ -430,6 +429,12 @@ int tyg_proc_end(tyg_proc *p) {
 			tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
 			tg_proc_discard(m);
 			return 1;
+		}
+		// Only accepted bodies contribute prototypes, in the order the calls were built.
+		tg_c_sym_sig_set(m, p->sym, p->sig, true);
+		for (isize i = 0; i < p->calls.count; i++) {
+			tgCall const *call = &p->calls.data[i];
+			if (call->target_sym >= 0) tg_c_sym_sig_set(m, call->target_sym, call->c->sig, false);
 		}
 		tg_proc_discard(m);
 		return 0;
