@@ -115,6 +115,14 @@ cc hello.o -o hello
 # hello, world
 ```
 
+To link with another linker, pass the usual flag to your C compiler. On Linux with lld installed:
+
+```sh
+cc -fuse-ld=lld hello.o -o hello
+```
+
+`make examples LDFLAGS=-fuse-ld=lld` does the same for the examples. `LDFLAGS` is empty by default, so `cc` picks its own linker.
+
 ### Switching to C99 Release Output
 
 Change one line to emit a self-contained `.c` file instead of an object:
@@ -208,9 +216,13 @@ With MinGW-w64, run `test/run.sh` from Git Bash or MSYS2. See [`test/WINDOWS.md`
 ### Benchmark
 
 ```sh
+mkdir -p build
 cc -std=c99 -O2 -Iinclude test/bench.c src/tinygen.c -o build/bench
-./build/bench build/bench.o linux-x64 40000 50000
+./build/bench build/bench.o linux-x64 40000 50000        # default quality
+./build/bench build/bench.o linux-x64 40000 50000 fast   # TYG_OPT_FAST
 ```
+
+The arguments are the output file, the target, the number of procedures, the number of data symbols, and an optional `fast`. `make bench` runs the same program; set `BENCH_TARGET` and `BENCH_ARGS` (for example `BENCH_ARGS="40000 50000 fast"`). The timings cover building and writing the module only. Linking the object, and compiling C output, are not timed.
 
 ---
 

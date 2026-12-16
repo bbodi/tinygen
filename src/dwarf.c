@@ -407,13 +407,21 @@ typedef struct tgDwarfPendingType {
 TG_ARRAY(tgDwarfPendingTypeArray, tgDwarfPendingType);
 TG_ARRAY(tgDtypeConstPtrArray, tyg_dtype const *);
 
+// A reference to a type by its place in the queue.
+typedef struct tgDwarfPendingRef {
+	isize at;
+	isize index;
+} tgDwarfPendingRef;
+
+TG_ARRAY(tgDwarfPendingRefArray, tgDwarfPendingRef);
+
 typedef struct tgDwarfTypes {
 	tgBytes *               info;
-	tgMap                   offsets;  // type -> DIE offset in .debug_info
 	// types whose DIE is referenced before it is written
-	tgDwarfPendingTypeArray pending;
+	tgDwarfPendingRefArray  pending;
 	tgDtypeConstPtrArray    queue;
-	tgMap                   queued;
+	tgIsizeArray            offsets;  // by queue index: the DIE offset in .debug_info
+	tgMap                   queued;   // type -> queue index
 	isize                   cu_start;
 } tgDwarfTypes;
 
@@ -428,23 +436,25 @@ TG_INTERNAL tyg_dtype const *tg_dwarf_ref_type(tyg_dtype const *t) {
 	return t == NULL ? &tg_dwarf_void_type : t;
 }
 
-TG_INTERNAL void tg_dwarf_queue(tgDwarfTypes *dt, tyg_dtype const *t) {
+// The type's queue index; a type seen for the first time is appended to the queue.
+TG_INTERNAL isize tg_dwarf_queue(tgDwarfTypes *dt, tyg_dtype const *t) {
 	u64 key = (u64)(uintptr_t)t;
-	if (tg_map_get(&dt->queued, key) == NULL) {
-		tg_map_set(&dt->queued, key, 1);
-		tg_array_add(&dt->queue, t);
-	}
+	i64 *found = tg_map_get(&dt->queued, key);
+	if (found != NULL) return (isize)*found;
+	isize index = dt->queue.count;
+	tg_map_set(&dt->queued, key, (i64)index);
+	tg_array_add(&dt->queue, t);
+	return index;
 }
 
 TG_INTERNAL void tg_dwarf_type_ref(tgDwarfTypes *dt, tyg_dtype const *t) {
 	// writes a ref4 placeholder, patched once the type is written
 	t = tg_dwarf_ref_type(t);
-	tgDwarfPendingType pd;
+	tgDwarfPendingRef pd;
 	pd.at = dt->info->count;
-	pd.type = t;
+	pd.index = tg_dwarf_queue(dt, t);
 	tgb_u32(dt->info, 0);
 	tg_array_add(&dt->pending, pd);
-	tg_dwarf_queue(dt, t);
 }
 
 // The variant of a type's abbreviation by whether it has a name and a position.
@@ -472,7 +482,8 @@ TG_INTERNAL bool tg_dwarf_enum_unsigned(tyg_dtype const *t) {
 
 TG_INTERNAL void tg_dwarf_write_type(tgDwarfTypes *dt, tyg_dtype const *t) {
 	tgBytes *b = dt->info;
-	tg_map_set(&dt->offsets, (u64)(uintptr_t)t, (i64)b->count);
+	// types are written in queue order, so this is the offset of queue entry `offsets.count`
+	tg_array_add(&dt->offsets, b->count);
 
 	switch (t->kind) {
 	case tgDt_Void:
@@ -1287,10 +1298,10 @@ TG_INTERNAL void tg_dwarf_build(tgModule *m, tgDwarf *d) {
 			}
 			tgb_bytes(&d->ranges, c->ranges.data, c->ranges.count);
 			for (isize i = 0; i < c->types.count; i++) {
-				tgDwarfPendingType pd = c->types.data[i];
-				pd.at += base;
+				tgDwarfPendingRef pd;
+				pd.at = c->types.data[i].at + base;
+				pd.index = tg_dwarf_queue(&dt, c->types.data[i].type);
 				tg_array_add(&dt.pending, pd);
-				tg_dwarf_queue(&dt, pd.type);
 			}
 		}
 		{
@@ -1315,12 +1326,11 @@ TG_INTERNAL void tg_dwarf_build(tgModule *m, tgDwarf *d) {
 			tg_dwarf_write_type(&dt, dt.queue.data[i]);
 		}
 		for (isize i = 0; i < dt.pending.count; i++) {
-			tgDwarfPendingType const *pd = &dt.pending.data[i];
-			i64 *off = tg_map_get(&dt.offsets, (u64)(uintptr_t)pd->type);
-			TG_ASSERT(off != NULL);
-			tgb_patch_u32(b, pd->at, (u32)(*off - start));
+			tgDwarfPendingRef const *pd = &dt.pending.data[i];
+			TG_ASSERT(pd->index < dt.offsets.count);
+			tgb_patch_u32(b, pd->at, (u32)(dt.offsets.data[pd->index] - start));
 		}
-		tg_map_free(&dt.offsets);
+		tg_array_free(&dt.offsets);
 		tg_map_free(&dt.queued);
 		tg_array_free(&dt.pending);
 		tg_array_free(&dt.queue);

@@ -193,7 +193,7 @@ int tyg_module_write(tyg_module *m, const char *path) {
 		tg_set_error(m, "tyg_module_write: empty path");
 		return 1;
 	}
-	m->object_path = tg_module_string(m, tg_str(path)); // CodeView's S_OBJNAME names the object
+	m->object_path = tg_str(path); // CodeView's S_OBJNAME names the object; `path` outlives the emit
 	int emitted = tyg_module_emit(m, &bytes, &size);
 	m->object_path = tg_str_lit("");
 	if (emitted != 0) return 1;

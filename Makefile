@@ -3,7 +3,7 @@
 #   make             build/tinygen.o and build/libtinygen.a
 #   make test        test/run.sh (TEST_ARGS="--docker" etc. passes flags through)
 #   make bench       build and run the benchmark on the host target
-#   make examples    build and run examples/hello.c and examples/add.c
+#   make examples    build and run examples/hello.c and examples/add.c (LDFLAGS=-fuse-ld=lld picks the linker)
 #   make install     install lib, header and tinygen.pc under PREFIX (honours DESTDIR)
 #   make uninstall   remove what install put there
 #   make clean       remove build/ (everything make, test/run.sh and the examples left there)
@@ -12,6 +12,8 @@ CC      ?= cc
 CFLAGS  ?= -O2 -Wall
 CFLAGS  += -std=c99 -Iinclude
 AR      ?= ar
+# optional, only for linking the programs make examples builds; e.g. LDFLAGS=-fuse-ld=lld
+LDFLAGS ?=
 BUILD   := build
 PREFIX  ?= /usr/local
 LIBDIR  ?= $(PREFIX)/lib
@@ -21,7 +23,7 @@ VERSION := $(shell sed -n 's/^\#define TYG_VERSION_MAJOR *//p;s/^\#define TYG_VE
 
 SRCS    := $(wildcard src/*.c src/*.h) include/tinygen.h
 
-# bench target and sizes: functions, then instructions per function
+# bench target and sizes: procedures, then data symbols; add "fast" to BENCH_ARGS for TYG_OPT_FAST
 HOST := $(shell uname -s)-$(shell uname -m)
 BENCH_TARGET ?= $(or $(HOST_$(HOST)),linux-x64)
 HOST_Darwin-arm64  := macos-arm64
@@ -57,11 +59,11 @@ bench: $(BUILD)/bench
 # hello_gen writes hello.o, which is linked and run; add_gen writes add.o for add_main.c
 examples: $(BUILD)/libtinygen.a
 	mkdir -p $(BUILD)/examples
-	$(CC) $(CFLAGS) examples/hello.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/hello_gen
-	cd $(BUILD)/examples && ./hello_gen && $(CC) hello.o -o hello && ./hello
-	$(CC) $(CFLAGS) examples/add.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/add_gen
+	$(CC) $(CFLAGS) $(LDFLAGS) examples/hello.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/hello_gen
+	cd $(BUILD)/examples && ./hello_gen && $(CC) $(LDFLAGS) hello.o -o hello && ./hello
+	$(CC) $(CFLAGS) $(LDFLAGS) examples/add.c $(BUILD)/libtinygen.a -o $(BUILD)/examples/add_gen
 	$(BUILD)/examples/add_gen $(BUILD)/examples/add.o
-	$(CC) examples/add_main.c $(BUILD)/examples/add.o -o $(BUILD)/examples/add
+	$(CC) $(LDFLAGS) examples/add_main.c $(BUILD)/examples/add.o -o $(BUILD)/examples/add
 	$(BUILD)/examples/add
 
 # the .pc file is written on every install, so it always carries this PREFIX; its flags are

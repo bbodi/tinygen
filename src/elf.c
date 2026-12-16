@@ -233,6 +233,10 @@ typedef struct tgElfNamed {
 } tgElfNamed;
 
 TG_INTERNAL void tg_elf_add_extra(tgBytes *sec, i32 const *section_sym, tgElfNamed const *named, tgOutSection target, tgExtraRelocArray const *rs) {
+	if (rs->count > 0) {
+		tgBytes *rela = tg_elf_rela_for(sec, target);
+		tg_array_reserve(rela, rela->count + rs->count * (isize)sizeof(tgElfRela));
+	}
 	for (isize i = 0; i < rs->count; i++) {
 		tgExtraReloc const *r = &rs->data[i];
 		i32 sym = r->sym_section >= tgOut_COUNT ? named[r->sym_section - tgOut_COUNT].section_sym : section_sym[r->sym_section];
@@ -469,6 +473,8 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 	memset(&syms, 0, sizeof(syms));
 	tgElfSym null_sym;
 	memset(&null_sym, 0, sizeof(null_sym));
+	// the null symbol, a section symbol per section, then at most one per module symbol
+	tg_array_reserve(&syms, 1 + (isize)tgOut_COUNT + named_count + m->symbols.count);
 	tg_array_add(&syms, null_sym);
 
 	i32 section_sym[tgOut_COUNT];
@@ -632,6 +638,7 @@ TG_INTERNAL bool tg_write_elf(tgModule *m, tgBytes *out) {
 		tg_elf_emit_rela(&sec[tgOut_RelaDebugInfo], &er);
 	}
 
+	tg_array_reserve(&sec[tgOut_Symtab], syms.count * (isize)sizeof(tgElfSym));
 	for (isize i = 0; i < syms.count; i++) {
 		tg_elf_emit_sym(&sec[tgOut_Symtab], &syms.data[i]);
 	}

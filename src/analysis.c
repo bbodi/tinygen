@@ -499,8 +499,6 @@ TG_INTERNAL void tg_vreg_counts_free(tgVregCounts *counts) {
 // The scalar locals that can live in a register, heaviest first. A local qualifies when
 // every access is a plain whole-value load or store, all int or all float, so nothing can see
 // its memory. `is_float` tells which locals hold a float.
-// Each access weighs `loop_weight` inside a loop and `other_weight` elsewhere, and a
-// local needs more than `min_weight`. `loop_depth` comes from tg_block_loop_depths.
 typedef struct tgRankedLocal { i32 weight; i32 index; } tgRankedLocal;
 TG_ARRAY(tgRankedLocalArray, tgRankedLocal);
 
@@ -512,8 +510,7 @@ TG_INTERNAL int tg_ranked_local_cmp(void const *a, void const *b) {
 	return x->index < y->index ? -1 : x->index > y->index;
 }
 
-// With `call_mem`, a call may read a local as a whole register argument, and a call with one
-// result may write it to one. With `by_ref_reg`, a local can hold a debug variable's address.
+// A call may read a whole local as a register argument or write its single result to one.
 TG_INTERNAL bool tg_call_mem_is_local(tgProc *p, tgMem const *m, i32 size) {
 	return m->kind == tgMem_Local && m->offset == 0 && p->locals.data[m->base].size == size;
 }
@@ -545,120 +542,120 @@ TG_INTERNAL void tg_block_loop_depths(tgProc *p, tgI32Array *depth) {
 	tg_array_free(&pos);
 }
 
-TG_INTERNAL void tg__rank_bad(tgBoolArray *ok, tgMem const *m) {
-	if (m->kind == tgMem_Local) ok->data[m->base] = false;
+typedef struct tgLocalRank {
+	i32  weight;
+	u8   kind; // 1: int, 2: float
+	bool ok;
+} tgLocalRank;
+TG_ARRAY(tgLocalRankArray, tgLocalRank);
+
+TG_INTERNAL void tg__rank_bad(tgLocalRank *rank, tgMem const *m) {
+	if (m->kind == tgMem_Local) rank[m->base].ok = false;
 }
 
-// kind: 1: read and written as an int, 2: as a float
-TG_INTERNAL void tg__rank_access(tgBoolArray *ok, tgBytes *kind, i32 l, bool fp) {
+TG_INTERNAL void tg__rank_access(tgLocalRank *r, bool fp) {
 	u8 k = fp ? 2 : 1;
-	if (kind->data[l] != 0 && kind->data[l] != k) ok->data[l] = false;
-	kind->data[l] = k;
+	if (r->kind != 0 && r->kind != k) r->ok = false;
+	r->kind = k;
 }
 
-// call_mem and by_ref_reg were default arguments, false.
-TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_depth, i32 loop_weight, i32 other_weight, i32 min_weight, tgI32Array *ranked, tgBoolArray *is_float, bool call_mem, bool by_ref_reg) {
+TG_INTERNAL bool tg__rank_begin(tgProc *p, tgLocalRankArray *locals, tgI32Array *ranked, tgBoolArray *is_float) {
 	tg_array_make_cap(tg_proc_arena(p), ranked, 0, 8);
 	isize n = p->locals.count;
 	tg_array_make(tg_proc_arena(p), is_float, n);
-	if (n == 0) return;
+	if (n == 0) return false;
 	// after a second return from setjmp the locals must have the values they had at the
 	// longjmp, as they do in memory; a callee saved register would be rolled back
 	for (isize i = 0; i < p->calls.count; i++) {
-		if (p->calls.data[i].returns_twice) return;
+		if (p->calls.data[i].returns_twice) return false;
 	}
 
-	tgBoolArray ok;
-	tgI32Array weight;
-	tgBytes kind; // 1: read and written as an int, 2: as a float
-	tg_array_make(tg_proc_arena(p), &ok, n);
-	tg_array_make(tg_proc_arena(p), &weight, n);
-	tg_array_make(tg_proc_arena(p), &kind, n);
+	tg_array_make(tg_proc_arena(p), locals, n);
 	for (isize i = 0; i < n; i++) {
 		tgLocal const *l = &p->locals.data[i];
-		ok.data[i] = l->over_align <= 16 && (l->size == 1 || l->size == 2 || l->size == 4 || l->size == 8);
+		locals->data[i].ok = l->over_align <= 16 && (l->size == 1 || l->size == 2 || l->size == 4 || l->size == 8);
 	}
+	return true;
+}
 
-	isize bc = p->order.count;
-	for (isize bi = 0; bi < bc; bi++) {
-		tgBlock *blk = p->order.data[bi];
-		i32 access_weight = loop_depth->data[bi] > 0 ? loop_weight : other_weight;
-		for (isize ii = 0; ii < blk->instrs.count; ii++) {
-			tgInstr const *in = &blk->instrs.data[ii];
-			switch (in->op) {
-			case tgOp_Load:
-			case tgOp_Store: {
-				if (in->mem.kind != tgMem_Local) break;
-				tgLocal const *l = &p->locals.data[in->mem.base];
-				bool fp = tg_type_is_float(in->type);
-				bool plain = in->mem.offset == 0 && (tg_type_is_int(in->type) || (fp && l->size >= 4)) && tg_type_size(in->type) == l->size &&
-				             !(in->flags & tgInstrFlag_Volatile);
-				if (!plain) ok.data[in->mem.base] = false;
-				tg__rank_access(&ok, &kind, (i32)in->mem.base, fp);
-				weight.data[in->mem.base] += access_weight;
-				break;
-			}
-			case tgOp_Lea:
-			case tgOp_AtomicLoad:
-			case tgOp_AtomicStore:
-			case tgOp_MemZero:
-			case tgOp_Prefetch:
-			case tgOp_AtomicRmw:
-			case tgOp_AtomicCas:
-			case tgOp_Cpuid:
-			case tgOp_Xgetbv:
-			case tgOp_Vec128:
-				tg__rank_bad(&ok, &in->mem);
-				break;
-			case tgOp_Call:
-			case tgOp_Ret:
-			case tgOp_Syscall: {
-				tgCall const *c = &p->calls.data[(isize)in->imm];
-				for (isize ai = 0; ai < c->args.count; ai++) {
-					tgCallArg const *arg = &c->args.data[ai];
-					if (arg->kind == tgCallArg_Gpr || arg->kind == tgCallArg_Xmm || arg->kind == tgCallArg_Stack) continue;
-					if (call_mem && arg->kind == tgCallArg_GprMem && tg_call_mem_is_local(p, &arg->mem, arg->size)) {
-						tg__rank_access(&ok, &kind, (i32)arg->mem.base, false);
-						weight.data[arg->mem.base] += access_weight;
-						continue;
-					}
-					tg__rank_bad(&ok, &arg->mem);
-				}
-				for (isize ri = 0; ri < c->rets.count; ri++) {
-					tgCallRet const *r = &c->rets.data[ri];
-					if (call_mem && in->op == tgOp_Call && c->rets.count == 1 && r->loc == tgLoc_Gpr && tg_call_mem_is_local(p, &r->dst, r->size)) {
-						tg__rank_access(&ok, &kind, (i32)r->dst.base, false);
-						weight.data[r->dst.base] += access_weight;
-						continue;
-					}
-					tg__rank_bad(&ok, &r->dst);
-				}
-				break;
-			}
-			}
-		}
+// Collected alongside the vreg facts on the final IR.
+TG_INTERNAL void tg__rank_instr(tgProc *p, tgLocalRank *rank, tgInstr const *in, i32 access_weight) {
+	switch (in->op) {
+	case tgOp_Load:
+	case tgOp_Store: {
+		if (in->mem.kind != tgMem_Local) break;
+		tgLocal const *l = &p->locals.data[in->mem.base];
+		bool fp = tg_type_is_float(in->type);
+		bool plain = in->mem.offset == 0 && (tg_type_is_int(in->type) || (fp && l->size >= 4)) && tg_type_size(in->type) == l->size &&
+		             !(in->flags & tgInstrFlag_Volatile);
+		if (!plain) rank[in->mem.base].ok = false;
+		tg__rank_access(&rank[in->mem.base], fp);
+		rank[in->mem.base].weight += access_weight;
+		break;
 	}
+	case tgOp_Lea:
+	case tgOp_AtomicLoad:
+	case tgOp_AtomicStore:
+	case tgOp_MemZero:
+	case tgOp_Prefetch:
+	case tgOp_AtomicRmw:
+	case tgOp_AtomicCas:
+	case tgOp_Cpuid:
+	case tgOp_Xgetbv:
+	case tgOp_Vec128:
+		tg__rank_bad(rank, &in->mem);
+		break;
+	case tgOp_Call:
+	case tgOp_Ret:
+	case tgOp_Syscall: {
+		tgCall const *c = &p->calls.data[(isize)in->imm];
+		for (isize ai = 0; ai < c->args.count; ai++) {
+			tgCallArg const *arg = &c->args.data[ai];
+			if (arg->kind == tgCallArg_Gpr || arg->kind == tgCallArg_Xmm || arg->kind == tgCallArg_Stack) continue;
+			if (arg->kind == tgCallArg_GprMem && tg_call_mem_is_local(p, &arg->mem, arg->size)) {
+				tg__rank_access(&rank[arg->mem.base], false);
+				rank[arg->mem.base].weight += access_weight;
+				continue;
+			}
+			tg__rank_bad(rank, &arg->mem);
+		}
+		for (isize ri = 0; ri < c->rets.count; ri++) {
+			tgCallRet const *r = &c->rets.data[ri];
+			if (in->op == tgOp_Call && c->rets.count == 1 && r->loc == tgLoc_Gpr && tg_call_mem_is_local(p, &r->dst, r->size)) {
+				tg__rank_access(&rank[r->dst.base], false);
+				rank[r->dst.base].weight += access_weight;
+				continue;
+			}
+			tg__rank_bad(rank, &r->dst);
+		}
+		break;
+	}
+	}
+}
+
+TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgLocalRank *rank, tgI32Array *ranked, tgBoolArray *is_float) {
+	isize n = p->locals.count;
 	for (isize i = 0; i < p->params_in.count; i++) {
 		tgParamIn const *in = &p->params_in.data[i];
 		if (in->dst.kind != tgMem_Local) continue;
 		bool fp = in->loc == tgLoc_Xmm || (in->loc == tgLoc_Stack && tg_type_is_float(in->type));
 		bool plain = (in->loc == tgLoc_Gpr || in->loc == tgLoc_Xmm || (in->loc == tgLoc_Stack && in->type != tgType_V128)) &&
 		             in->dst.offset == 0 && in->size == p->locals.data[in->dst.base].size && (!fp || in->size >= 4);
-		if (!plain) ok.data[in->dst.base] = false;
-		tg__rank_access(&ok, &kind, (i32)in->dst.base, fp);
+		if (!plain) rank[in->dst.base].ok = false;
+		tg__rank_access(&rank[in->dst.base], fp);
 	}
 	for (isize i = 0; i < p->debug_vars.count; i++) {
 		tgDebugVar const *v = &p->debug_vars.data[i];
-		if (v->local >= 0 && v->by_ref && !(by_ref_reg && v->frame_offset_fixup == 0)) ok.data[v->local] = false;
+		if (v->local >= 0 && v->by_ref && v->frame_offset_fixup != 0) rank[v->local].ok = false;
 	}
 
 	tgRankedLocalArray order;
 	tg_array_make_cap(tg_proc_arena(p), &order, 0, n);
 	for (isize i = 0; i < n; i++) {
-		is_float->data[i] = kind.data[i] == 2;
-		if (!ok.data[i] || weight.data[i] <= min_weight) continue;
+		is_float->data[i] = rank[i].kind == 2;
+		if (!rank[i].ok || rank[i].weight <= 0) continue;
 		tgRankedLocal r;
-		r.weight = weight.data[i];
+		r.weight = rank[i].weight;
 		r.index = (i32)i;
 		tg_array_add(&order, r);
 	}
@@ -674,9 +671,6 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_dep
 		tg_sort(order.data, order.count, tg_ranked_local_cmp);
 	}
 	for (isize i = 0; i < order.count; i++) tg_array_add(ranked, order.data[i].index);
-	tg_array_free(&ok);
-	tg_array_free(&weight);
-	tg_array_free(&kind);
 	tg_array_free(&order);
 }
 
@@ -688,7 +682,7 @@ TG_INTERNAL void tg_rank_promotable_locals(tgProc *p, tgI32Array const *loop_dep
 // stores to frame locals that nothing reads, and stores that a later store in the same block
 // overwrites before anything can read them. A debugger may look at a debug variable's local at
 // any time, so its stores stay.
-typedef struct tgCleanupCover { i32 local; u64 bytes; } tgCleanupCover;
+typedef struct tgCleanupCover { isize epoch; u64 bytes; } tgCleanupCover;
 TG_ARRAY(tgCleanupCoverArray, tgCleanupCover);
 
 // The state the helpers of tg_cleanup_proc share.
@@ -867,12 +861,14 @@ TG_INTERNAL void tg_cleanup_proc(tgProc *p, tgVregCounts *counts) {
 
 	// Stores that a later one in the block overwrites first. Going back, `covered` holds the
 	// bytes the stores after this point write, below offset 64, of the locals nothing read since.
-	tgCleanupCoverArray covered;
-	tg_array_make_cap(tg_proc_arena(p), &covered, 0, 16);
+	// A new block or a possible alias invalidates every mask without clearing the array.
+	tgCleanupCoverArray covered = {0};
+	isize epoch = 0;
 	for (isize bi = 0; bi < bc; bi++) {
 		if (block_stores.data[bi] < 2) continue; // only a later store may overwrite one
 		tgBlock *b = p->order.data[bi];
-		covered.count = 0;
+		if (!covered.data) tg_array_make(tg_proc_arena(p), &covered, ln);
+		epoch++;
 		for (isize ii = b->instrs.count-1; ii >= 0; ii--) {
 			tgInstr *in = &b->instrs.data[ii];
 			switch (in->op) {
@@ -889,35 +885,30 @@ TG_INTERNAL void tg_cleanup_proc(tgProc *p, tgVregCounts *counts) {
 				i64 size = in->op == tgOp_Store ? tg_type_size(in->type) : in->imm;
 				if (l < 0 || keep.data[l] || (in->flags & tgInstrFlag_Volatile) || in->mem.offset < 0 || in->mem.offset + size > 64) continue;
 				u64 bytes = (size >= 64 ? ~0ull : ((1ull << size) - 1)) << in->mem.offset;
-				isize k = 0;
-				while (k < covered.count && covered.data[k].local != l) k++;
-				if (k == covered.count) {
-					tgCleanupCover c;
-					c.local = l;
-					c.bytes = 0;
-					tg_array_add(&covered, c);
+				tgCleanupCover *c = &covered.data[l];
+				if (c->epoch != epoch) {
+					c->epoch = epoch;
+					c->bytes = 0;
 				}
-				if ((covered.data[k].bytes & bytes) == bytes) {
+				if ((c->bytes & bytes) == bytes) {
 					tg__cleanup_kill(&C, in);
 				} else {
-					covered.data[k].bytes |= bytes;
+					c->bytes |= bytes;
 				}
 				continue;
 			}
 			case tgOp_Load: {
 				i32 l = tg__cleanup_local_of(&in->mem);
 				if (l >= 0) {
-					for (isize k = 0; k < covered.count; k++) {
-						if (covered.data[k].local == l) covered.data[k].bytes = 0;
-					}
+					covered.data[l].bytes = 0;
 					continue;
 				}
-				covered.count = 0; // through a pointer, it may read any local whose address is known
+				epoch++; // through a pointer, it may read any local whose address is known
 				continue;
 			}
 			}
 			if (tg_op_is_pure(in->op)) continue;
-			covered.count = 0;
+			epoch++;
 		}
 	}
 	tg__cleanup_drain(&C);

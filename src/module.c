@@ -6,9 +6,18 @@
 
 // A zero terminated copy of the string that lives as long as the module.
 TG_INTERNAL tgString tg_module_string(tgModule *m, tgString s) {
-	char *p = (char *)tg_arena_alloc(&m->arena, s.len + 1, 1);
+	char *p = (char *)tg_arena_alloc_raw(&m->arena, s.len + 1, 1);
 	if (s.len) memcpy(p, s.text, (usize)s.len);
+	p[s.len] = 0;
 	return tg_str_make(p, s.len);
+}
+
+// A string that outlives the module's current procedure: `s` itself when it is the symbol's
+// name, which the module already owns, else a copy.
+TG_INTERNAL tgString tg_module_string_or_symbol(tgModule *m, tgString s, i32 sym) {
+	tgString owned = m->symbols.data[sym].name;
+	if (s.text == owned.text && s.len == owned.len) return s;
+	return tg_module_string(m, s);
 }
 
 ////////////////////////////////////////////////////////////////
@@ -333,8 +342,8 @@ TG_INTERNAL void tg_append_lowered(tgModule *m, tgLowerOut *out) {
 	tgProcDebug dbg = out->dbg;
 	for (isize i = 0; i < dbg.vars.count; i++) dbg.vars.data[i].name = tg_module_string(m, dbg.vars.data[i].name);
 	for (isize i = 0; i < dbg.inline_sites.count; i++) dbg.inline_sites.data[i].name = tg_module_string(m, dbg.inline_sites.data[i].name);
-	dbg.name = tg_module_string(m, dbg.name);
-	dbg.link_name = tg_module_string(m, dbg.link_name);
+	dbg.name = tg_module_string_or_symbol(m, dbg.name, dbg.sym);
+	dbg.link_name = tg_module_string_or_symbol(m, dbg.link_name, dbg.sym);
 	dbg.section = section;
 	dbg.start += base;
 	dbg.end += base;

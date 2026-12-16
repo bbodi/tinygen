@@ -20,6 +20,7 @@ The header (`include/tinygen.h`) reports version 0.2. No release is tagged yet.
 - `make examples` and `make.bat examples`: `examples/hello.c` and `examples/add.c`.
 - GitHub Actions CI: Linux (gcc, clang, ASan + UBSan), macOS, Windows (MSVC).
 - `CONTRIBUTING.md` and issue templates.
+- `make examples` honours an optional `LDFLAGS` when it links the programs, for example `LDFLAGS=-fuse-ld=lld`. The default linker is unchanged.
 
 ### Changed
 - `make clean` and `make.bat clean` remove all of `build/`, not only the files `make` writes there.

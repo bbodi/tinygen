@@ -26,8 +26,32 @@ static int aborts(isize need) {
 	return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
 }
 
+/* Interleaved queries on two locals, including writes at both ends of (pos, hi]. */
+static int write_intervals(void) {
+	enum { N = 512 };
+	i32 writes[2*N], next[2] = {0, N};
+	if (tg__alloc_written(NULL, &next[0], 0, 0, 10)) return 0;
+	for (i32 i = 0; i < N; i++) {
+		writes[i] = 4*i;
+		writes[N+i] = 4*i + 2;
+	}
+	for (i32 pos = 0; pos <= 4*N; pos++) {
+		for (i32 l = 0; l < 2; l++) {
+			i32 end = (l+1)*N;
+			i32 k = l*N;
+			while (k < end && writes[k] <= pos) k++;
+			for (i32 hi = pos+4; hi >= pos; hi--) {
+				bool hit = tg__alloc_written(writes, &next[l], end, pos, hi);
+				if (hit != (k < end && writes[k] <= hi) || next[l] != k) return 0;
+			}
+		}
+	}
+	return 1;
+}
+
 int main(void) {
 	int failures = 0;
+	if (!write_intervals()) { printf("FAIL: local write interval\n"); failures++; }
 	if (!aborts(INT64_MAX / 8 + 1)) { printf("FAIL: cap * 8 overflows, no panic\n"); failures++; }
 	if (!aborts(INT64_MAX)) { printf("FAIL: INT64_MAX items, no panic\n"); failures++; }
 	if (aborts(1000)) { printf("FAIL: a small array panicked\n"); failures++; }

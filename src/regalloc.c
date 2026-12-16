@@ -464,8 +464,7 @@ typedef struct tgAllocFlow {
 	isize      sn;
 } tgAllocFlow;
 
-// The facts and results start empty, and the promotable scalar locals are ranked (none in fast
-// mode).
+// The facts and results start empty.
 TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	tgProc *p = X->p;
 	tgRegAlloc *R = X->R;
@@ -475,7 +474,6 @@ TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	tg_array_make_ones(tg_proc_arena(p), &R->local_reg, p->locals.count);
 	if (!X->fast) {
 		tg_block_loop_depths(p, &X->loop_depth);
-		tg_rank_promotable_locals(p, &X->loop_depth, 16, 1, 0, &X->ranked, &X->local_fp, true, true);
 		tg_array_make_ones(tg_proc_arena(p), &X->arrive, p->locals.count); // a parameter's register
 		tg_array_make(tg_proc_arena(p), &X->is_param, p->locals.count);
 		X->arrive_v = 0; // the float registers parameters arrive in
@@ -528,6 +526,8 @@ TG_INTERNAL void tg__alloc_collect_facts(tgAllocCtx *X, tgRegTarget const *targe
 	tgRegAlloc *R = X->R;
 	tgVregFacts *fx = X->fx;
 	isize vreg_count = p->vregs.count;
+	tgLocalRankArray locals;
+	bool rank = !X->fast && tg__rank_begin(p, &locals, &X->ranked, &X->local_fp);
 	X->linear = 0;
 	R->max_call_stack = 0;
 	R->sp_moves = false;
@@ -535,9 +535,11 @@ TG_INTERNAL void tg__alloc_collect_facts(tgAllocCtx *X, tgRegTarget const *targe
 	for (isize bi = 0; bi < p->order.count; bi++) {
 		tgBlock *b = p->order.data[bi];
 		X->b = b;
+		i32 access_weight = rank && X->loop_depth.data[bi] > 0 ? 16 : 1;
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
 			tgInstr const *in = &b->instrs.data[ii];
 			X->in = in;
+			if (rank) tg__rank_instr(p, locals.data, in, access_weight);
 			tg_for_each_vreg(p, in, tg__alloc_scan, X);
 			if (in->op == tgOp_Call) {
 				R->max_call_stack = tg_max(R->max_call_stack, p->calls.data[(isize)in->imm].stack_size);
@@ -556,6 +558,10 @@ TG_INTERNAL void tg__alloc_collect_facts(tgAllocCtx *X, tgRegTarget const *targe
 			tg_array_add(&X->clobbers, X->clobbers.data[X->linear] + (clobbers ? 1 : 0));
 			X->linear++;
 		}
+	}
+	if (rank) {
+		tg_rank_promotable_locals(p, locals.data, &X->ranked, &X->local_fp);
+		tg_array_free(&locals);
 	}
 	for (isize v = 1; v < vreg_count; v++) {
 		if (fx[v].defs != 1) {
@@ -776,6 +782,16 @@ TG_INTERNAL void tg__alloc_liveness(tgAllocCtx *X, tgAllocFlow *F) {
 	tg_array_free(&stack);
 }
 
+// Queries advance in block order. Only the first write after pos can rule out (pos, hi].
+TG_INTERNAL bool tg__alloc_written(i32 const *wpos, i32 *next, i32 end, i32 pos, i32 hi) {
+	while (*next < end) {
+		i32 write = wpos[*next];
+		if (write > pos) return write <= hi;
+		(*next)++;
+	}
+	return false;
+}
+
 // Copies between a promoted local and a vreg in one block. A load's vreg reads the local's
 // register while nothing writes the local. A vreg whose only use is a store to the local is
 // computed right in its register, when nothing reads or writes the local in between.
@@ -786,18 +802,20 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 	isize bc = p->order.count;
 	tgI32Array alias_end; // last read through an alias
 	tg_array_make_ones(tg_proc_arena(p), &alias_end, p->locals.count);
-	// the positions writing each promoted local, in order: wpos[wstart[l] .. wstart[l+1])
-	tgI32Array wstart, wpos, fill;
-	tg_array_make(tg_proc_arena(p), &wstart, p->locals.count + 1);
-	tg_array_make(tg_proc_arena(p), &wpos, X->writes.count);
-	tg_array_make(tg_proc_arena(p), &fill, p->locals.count);
-	for (isize i = 0; i < X->writes.count; i++) wstart.data[X->writes.data[i].local+1]++;
-	for (isize l = 0; l < p->locals.count; l++) wstart.data[l+1] += wstart.data[l];
+	// tg__alloc_scan_events records exactly the stores and call results tg__alloc_writes tests.
+	tgI32Array next, end, wpos;
+	tg_array_make(tg_proc_arena(p), &next, p->locals.count + 1);
+	tg_array_make_uninit(tg_proc_arena(p), &end, p->locals.count);
+	tg_array_make_uninit(tg_proc_arena(p), &wpos, X->writes.count);
+	for (isize i = 0; i < X->writes.count; i++) next.data[X->writes.data[i].local+1]++;
+	for (isize l = 0; l < p->locals.count; l++) {
+		next.data[l+1] += next.data[l];
+		end.data[l] = next.data[l];
+	}
 	for (isize i = 0; i < X->writes.count; i++) {
 		tgAllocWrite const *write = &X->writes.data[i];
-		wpos.data[wstart.data[write->local] + fill.data[write->local]++] = write->pos;
+		wpos.data[end.data[write->local]++] = write->pos;
 	}
-	tg_array_free(&fill);
 	for (isize bi = 0; bi < bc; bi++) {
 		tgBlock *b = p->order.data[bi];
 		for (isize i = 0; i < b->instrs.count; i++) {
@@ -812,9 +830,7 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 				i32 id = X->gid.data[v];
 				if (fx[v].defs != 1 || R->uses.data[v] == 0 || tg_type_is_float(p->vregs.data[v]) != X->local_fp.data[l] ||
 				    X->glo.data[id] != pos || X->ghi.data[id] < pos) continue;
-				bool ok = true;
-				for (i32 k = wstart.data[l]; ok && k < wstart.data[l+1]; k++) ok = wpos.data[k] <= pos || wpos.data[k] > X->ghi.data[id];
-				if (!ok) continue;
+				if (tg__alloc_written(wpos.data, &next.data[l], end.data[l], pos, X->ghi.data[id])) continue;
 				R->via.data[v] = l;
 				alias_end.data[l] = tg_max(alias_end.data[l], X->ghi.data[id]);
 				X->ghi.data[X->lgid.data[l]] = tg_max(X->ghi.data[X->lgid.data[l]], X->ghi.data[id]);
@@ -823,9 +839,7 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 				u32 v = in->dst;
 				if (l < 0 || v == 0 || !R->in_block.data[v] || R->uses.data[v] == 0 || fx[v].last_use - pos > 256 ||
 				    tg_type_is_float(p->vregs.data[v]) != X->local_fp.data[l]) continue;
-				bool ok = true;
-				for (isize j = i+1; ok && j <= i + (fx[v].last_use - pos); j++) ok = !tg__alloc_writes(X, &b->instrs.data[j], l);
-				if (!ok) continue;
+				if (tg__alloc_written(wpos.data, &next.data[l], end.data[l], pos, fx[v].last_use)) continue;
 				R->via.data[v] = l;
 				alias_end.data[l] = tg_max(alias_end.data[l], fx[v].last_use);
 				X->ghi.data[X->lgid.data[l]] = tg_max(X->ghi.data[X->lgid.data[l]], fx[v].last_use);
@@ -842,8 +856,7 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 				for (isize j = d; ok && j < i; j++) ok = !tg__alloc_reads(X, &b->instrs.data[j], l) && (j == d || !tg__alloc_writes(X, &b->instrs.data[j], l));
 				// read again after the store, as the front end reads a value it just stored: the
 				// local's register still holds it while nothing writes the local
-				for (isize j = i+1; ok && j <= i + (fx[v].last_use - pos); j++) ok = !tg__alloc_writes(X, &b->instrs.data[j], l);
-				if (!ok) continue;
+				if (!ok || (fx[v].last_use > pos && tg__alloc_written(wpos.data, &next.data[l], end.data[l], pos, fx[v].last_use))) continue;
 				R->via.data[v] = l;
 				i32 id = X->lgid.data[l];
 				if (fx[v].def_pos < X->glo.data[id]) {
@@ -858,7 +871,8 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 		}
 	}
 	tg_array_free(&alias_end);
-	tg_array_free(&wstart);
+	tg_array_free(&next);
+	tg_array_free(&end);
 	tg_array_free(&wpos);
 }
 
