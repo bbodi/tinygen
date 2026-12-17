@@ -85,9 +85,10 @@ static char const tg_c_prelude_1[] =
 	"#elif defined(_MSC_VER)\n"
 	"#define TYG_RESTRICT __restrict\n"
 	"#else\n#define TYG_RESTRICT\n#endif\n"
-	// clang 21 warns about a char array filled to the last byte by a literal unless it is nonstring
+	// clang 21 and GCC 15 warn about a char array filled to the last byte by a literal unless it is nonstring;
+	// GCC < 15 only accepts nonstring on 1D arrays and warns (-Wattributes) on 2D ones
 	"#define TYG_NONSTRING\n"
-	"#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)\n"
+	"#if defined(__GNUC__) && __GNUC__ >= 15 && !defined(__clang__)\n"
 	"#undef TYG_NONSTRING\n#define TYG_NONSTRING __attribute__((nonstring))\n"
 	"#elif defined(__clang__) && defined(__has_attribute)\n"
 	"#if __has_attribute(nonstring)\n"
