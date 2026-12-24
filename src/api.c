@@ -46,7 +46,7 @@ tyg_target tyg_c_target(void) {
 
 tyg_module *tyg_module_new(tyg_target target, const char *source_name) {
 	if (target.output != TYG_OUTPUT_OBJECT && target.output != TYG_OUTPUT_C) return NULL;
-	if (target.opt != TYG_OPT_DEFAULT && target.opt != TYG_OPT_FAST) return NULL;
+	if ((unsigned)target.opt > (unsigned)TYG_OPT_O3) return NULL; // a negative value wraps above O3
 	if (target.output == TYG_OUTPUT_OBJECT) {
 		bool supported = ((target.os == TYG_OS_LINUX || target.os == TYG_OS_DARWIN) &&
 		                  (target.arch == TYG_ARCH_X64 || target.arch == TYG_ARCH_ARM64)) ||
@@ -113,6 +113,8 @@ void tyg_module_free(tyg_module *m) {
 	tg_array_free(&m->output);
 	tg_array_free(&m->data_bytes);
 	tg_array_free(&m->data_relocs);
+	tg_array_free(&m->o3_procs);
+	tg_arena_free(&m->o3_arena);
 	tg_arena_free(&m->proc_arena);
 	tg_arena_free(&m->arena);
 	free(m);
@@ -167,6 +169,7 @@ int tyg_module_emit(tyg_module *m, const uint8_t **bytes, size_t *size) {
 		return 1;
 	}
 	tg_array_clear(&m->output);
+	if (!tg_o3_flush(m)) return 1;
 	// no procedure is open, so its arena holds nothing: give it back before the output buffer grows
 	tg_arena_free(&m->proc_arena);
 	if (!tg_resolve_aliases(m)) return 1;

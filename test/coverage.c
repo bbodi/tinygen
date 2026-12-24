@@ -300,10 +300,14 @@ static void test_unsupported_target(void) {
 
 int main(int argc, char **argv) {
 	if (argc < 3 || !parse_target(argv[2], &target)) {
-		fprintf(stderr, "usage: coverage out.o linux-x64|linux-arm64|macos-arm64|macos-x64|windows|c [fast]\n");
+		fprintf(stderr, "usage: coverage out.o linux-x64|linux-arm64|macos-arm64|macos-x64|windows|c [fast|o2|o3]\n");
 		return 2;
 	}
-	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) target.opt = TYG_OPT_FAST;
+	for (int i = 3; i < argc; i++) {
+		if (strcmp(argv[i], "fast") == 0) target.opt = TYG_OPT_FAST;
+		if (strcmp(argv[i], "o2") == 0) target.opt = TYG_OPT_O2;
+		if (strcmp(argv[i], "o3") == 0) target.opt = TYG_OPT_O3;
+	}
 	is_c = target.output == TYG_OUTPUT_C;
 	is_elf = !is_c ? target.os == TYG_OS_LINUX : 0;
 	is_macho = !is_c ? target.os == TYG_OS_DARWIN : 0;

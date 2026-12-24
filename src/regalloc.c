@@ -118,6 +118,8 @@ typedef struct tgAllocCtx {
 	tgRegAlloc *       R;
 	tgRegPools         pools;
 	bool               fast;       // tg_opt_fast: only the vregs that live in one block get registers
+	bool               o2;         // tg_opt_o2
+	bool               loops;      // a block is in a loop
 	tgVregFacts *      fx;
 	tgI32Array         clobbers;   // prefix counts of target.clobbers
 	tgBoolArray        local_fp;
@@ -308,6 +310,10 @@ TG_INTERNAL void tg__alloc_take(tgAllocCtx *X, u32 v, i32 end, bool calls) {
 		// saving a callee saved register costs about what a few slot accesses do; a
 		// parameter's slot also costs the prologue's store
 		pool &= fp ? R->used_v : R->used_x;
+	} else if (X->o2 && !X->loops && !calls && tg__alloc_weight_of(X, v) + (is_local && X->is_param.data[l] ? 1 : 0) < pools.callee_weight) {
+		// nor is it worth a new callee saved register when the caller saved ones run out; around
+		// a loop the save costs little, and the loop often needs the register anyway
+		pool &= fp ? pools.caller_v | R->used_v : pools.caller_x | R->used_x;
 	}
 	u32 avail = *free & pool;
 	if (avail == 0) {
@@ -324,7 +330,9 @@ TG_INTERNAL void tg__alloc_take(tgAllocCtx *X, u32 v, i32 end, bool calls) {
 			if ((y & TG_LOCAL_ITEM) && X->shared.data[y & ~TG_LOCAL_ITEM] >= linear) continue;
 			i64 wy = tg__alloc_weight_of(X, y);
 			i64 ly = X->active.data[k].len;
-			if (wy*wl < w*ly) { w = wy; wl = ly; best = k; }
+			// the products can pass 64 bits in a huge procedure with deep loops
+			bool less = X->o2 ? (double)wy*(double)wl < (double)w*(double)ly : wy*wl < w*ly;
+			if (less) { w = wy; wl = ly; best = k; }
 		}
 		if (best >= 0) {
 			u32 y = X->active.data[best].v;
@@ -372,34 +380,23 @@ TG_INTERNAL void tg__alloc_take(tgAllocCtx *X, u32 v, i32 end, bool calls) {
 	tg_array_add(&X->active, act);
 }
 
-// A copy or extension whose source dies here writes the source's register: no move. The
-// lowering reads the source before it writes the result.
-TG_INTERNAL bool tg__alloc_coalesce(tgAllocCtx *X, u32 v, i32 end) {
+// Gives the item v the register of the vreg a, whose last read is the instruction at X->linear,
+// which defines v. `calls` as for tg__alloc_take.
+TG_INTERNAL bool tg__alloc_inherit(tgAllocCtx *X, u32 v, u32 a, i32 end, bool calls) {
 	tgRegAlloc *R = X->R;
-	tgVregFacts *fx = X->fx;
-	tgInstr const *in = X->in;
-	switch (in->op) {
-	case tgOp_Copy:
-	case tgOp_Trunc:
-	case tgOp_Bitcast:
-	case tgOp_Zext:
-	case tgOp_Sext:
-		break;
-	default:
-		return false;
-	}
-	u32 a = in->a;
-	if (in->dst != v || a == 0 || a == v || !R->in_block.data[a] || fx[a].last_use != X->linear) return false;
+	bool is_local = (v & TG_LOCAL_ITEM) != 0;
+	i32 l = (i32)(v & ~TG_LOCAL_ITEM);
+	if (a == 0 || a == v || !R->in_block.data[a] || X->fx[a].last_use != X->linear) return false;
 	i8 r = R->reg.data[a];
-	bool fp = tg_type_is_float(X->p->vregs.data[v]);
+	bool fp = is_local ? X->local_fp.data[l] : tg_type_is_float(X->p->vregs.data[v]);
 	if (r == TG_NOREG || (r >= TG_FREG) != fp || tg_type_is_float(X->p->vregs.data[a]) != fp) return false;
 	i32 k = X->owner[r];
 	if (k < 0 || X->active.data[k].v != a || X->active.data[k].dead) return false;
 	u32 bit = 1u << (fp ? r - TG_FREG : r);
-	bool calls = X->clobbers.data[end+1] - X->clobbers.data[X->linear+1] > 0;
 	if (calls && (bit & (fp ? X->pools.caller_v : X->pools.caller_x))) return false;
 	X->active.data[k].dead = true;
-	R->reg.data[v] = r;
+	if (is_local) R->local_reg.data[l] = r;
+	else          R->reg.data[v] = r;
 	X->owner[r] = (i32)X->active.count;
 	tgAllocActive act;
 	act.v = v;
@@ -409,6 +406,68 @@ TG_INTERNAL bool tg__alloc_coalesce(tgAllocCtx *X, u32 v, i32 end) {
 	X->expire.data[end+1] = (i32)X->active.count;
 	tg_array_add(&X->active, act);
 	return true;
+}
+
+// A copy or extension whose source dies here writes the source's register: no move. The
+// lowering reads the source before it writes the result.
+TG_INTERNAL bool tg__alloc_coalesce(tgAllocCtx *X, u32 v, i32 end, bool calls) {
+	tgInstr const *in = X->in;
+	switch (in->op) {
+	case tgOp_Copy:
+	case tgOp_Trunc:
+	case tgOp_Bitcast:
+	case tgOp_Zext:
+	case tgOp_Sext:
+		return in->dst == v && tg__alloc_inherit(X, v, in->a, end, calls);
+	default:
+		return false;
+	}
+}
+
+// Like tg__alloc_coalesce, for arithmetic at O2. x86 computes `d = a op b` in place when d is
+// a's register, or b's when op commutes, and takes a move otherwise. Both lowerings allow
+// either; division, MulHiU and shifts by a register use fixed registers on x86 and stay out.
+TG_INTERNAL bool tg__alloc_coalesce_alu(tgAllocCtx *X, u32 v, i32 end, bool calls) {
+	tgInstr const *in = X->in;
+	bool commutes = false;
+	switch (in->op) {
+	case tgOp_Add:
+	case tgOp_Mul:
+	case tgOp_And:
+	case tgOp_Or:
+	case tgOp_Xor:
+	case tgOp_FAdd:
+	case tgOp_FMul:
+		commutes = true;
+		break;
+	case tgOp_Sub:
+	case tgOp_FSub:
+	case tgOp_FDiv:
+	case tgOp_Neg:
+	case tgOp_Not:
+	case tgOp_FNeg:
+		break;
+	case tgOp_Shl:
+	case tgOp_LShr:
+	case tgOp_AShr:
+		if (!X->R->is_const.data[in->b]) return false;
+		break;
+	default:
+		return false;
+	}
+	if (in->dst != v) return false;
+	return tg__alloc_inherit(X, v, in->a, end, calls) || (commutes && tg__alloc_inherit(X, v, in->b, end, calls));
+}
+
+// At O2 an item whose interval starts where an instruction writes it, a vreg other blocks read
+// or a local stored to, takes over the register of an operand that dies there.
+TG_INTERNAL bool tg__alloc_coalesce_item(tgAllocCtx *X, u32 v, i32 end, bool calls) {
+	tgInstr const *in = X->in;
+	if (v & TG_LOCAL_ITEM) {
+		return in->op == tgOp_Store && in->mem.kind == tgMem_Local && in->mem.base == (v & ~TG_LOCAL_ITEM) &&
+		       tg__alloc_inherit(X, v, in->a, end, calls);
+	}
+	return tg__alloc_coalesce(X, v, end, calls) || tg__alloc_coalesce_alu(X, v, end, calls);
 }
 
 // A register for v, which the instruction at X->linear defines and only its block reads.
@@ -426,7 +485,8 @@ TG_INTERNAL void tg__alloc_assign_def(tgAllocCtx *X, u32 v) {
 		return;
 	}
 	i32 end = fx[v].last_use >= 0 ? fx[v].last_use : linear;
-	if (tg__alloc_coalesce(X, v, end)) return;
+	bool calls = X->clobbers.data[end+1] - X->clobbers.data[linear+1] > 0;
+	if (tg__alloc_coalesce(X, v, end, calls)) return;
 	// read only as an argument, before that call: right in the argument register
 	i8 w = fx[v].want;
 	if (w >= 0 && R->uses.data[v] == 1 && X->clobbers.data[end] - X->clobbers.data[linear+1] == 0 &&
@@ -449,7 +509,8 @@ TG_INTERNAL void tg__alloc_assign_def(tgAllocCtx *X, u32 v) {
 			return;
 		}
 	}
-	tg__alloc_take(X, v, end, X->clobbers.data[end+1] - X->clobbers.data[linear+1] > 0);
+	if (X->o2 && tg__alloc_coalesce_alu(X, v, end, calls)) return;
+	tg__alloc_take(X, v, end, calls);
 }
 
 TG_FORCEINLINE void tg__alloc_assign(void *ctx, u32 v, bool is_def) {
@@ -464,6 +525,38 @@ typedef struct tgAllocFlow {
 	isize      sn;
 } tgAllocFlow;
 
+// Per block in p->order, the loops around it, like tg_block_loop_depths. That counts every jump
+// back to a loop's head, so a `continue` makes its loop look one deeper; here a head is one loop,
+// up to the last jump back to it.
+TG_INTERNAL void tg__alloc_loop_depths(tgProc *p, tgI32Array *depth) {
+	isize bc = p->order.count;
+	tgI32Array pos, last;
+	tg_array_make(tg_proc_arena(p), &pos, p->blocks.count);
+	tg_array_make_ones(tg_proc_arena(p), &last, bc); // per block, the last block jumping back to it, or -1
+	tg_array_make(tg_proc_arena(p), depth, bc + 1);
+	for (isize i = 0; i < bc; i++) pos.data[p->order.data[i]->index] = (i32)i;
+	for (isize i = 0; i < bc; i++) {
+		tgBlock *b = p->order.data[i];
+		for (isize ii = 0; ii < b->instrs.count; ii++) {
+			tgInstr const *in = &b->instrs.data[ii];
+			if (in->op != tgOp_Jump && in->op != tgOp_Branch) continue;
+			i32 t = (i32)in->imm;
+			if (p->blocks.data[t]->placed && pos.data[t] <= i) last.data[pos.data[t]] = (i32)i;
+			if (in->op != tgOp_Branch) continue;
+			t = (i32)in->c;
+			if (p->blocks.data[t]->placed && pos.data[t] <= i) last.data[pos.data[t]] = (i32)i;
+		}
+	}
+	for (isize i = 0; i < bc; i++) {
+		if (last.data[i] < 0) continue;
+		depth->data[i] += 1;
+		depth->data[last.data[i]+1] -= 1;
+	}
+	for (isize i = 1; i < bc; i++) depth->data[i] += depth->data[i-1];
+	tg_array_free(&pos);
+	tg_array_free(&last);
+}
+
 // The facts and results start empty.
 TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	tgProc *p = X->p;
@@ -473,7 +566,8 @@ TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 	// register it arrives in
 	tg_array_make_ones(tg_proc_arena(p), &R->local_reg, p->locals.count);
 	if (!X->fast) {
-		tg_block_loop_depths(p, &X->loop_depth);
+		if (X->o2) tg__alloc_loop_depths(p, &X->loop_depth);
+		else       tg_block_loop_depths(p, &X->loop_depth);
 		tg_array_make_ones(tg_proc_arena(p), &X->arrive, p->locals.count); // a parameter's register
 		tg_array_make(tg_proc_arena(p), &X->is_param, p->locals.count);
 		X->arrive_v = 0; // the float registers parameters arrive in
@@ -516,6 +610,7 @@ TG_INTERNAL void tg__alloc_setup(tgAllocCtx *X) {
 TG_INTERNAL void tg__alloc_block_weights(tgAllocCtx *X) {
 	tgProc *p = X->p;
 	tg_array_make(tg_proc_arena(p), &X->bweight, p->blocks.count);
+	for (isize i = 0; !X->fast && i < p->order.count; i++) X->loops |= X->loop_depth.data[i] > 0;
 	for (isize i = 0; i < p->order.count; i++) X->bweight.data[p->order.data[i]->index] = X->fast ? 1 : 1ll << (3*tg_min(X->loop_depth.data[i], 6));
 }
 
@@ -800,6 +895,7 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 	tgRegAlloc *R = X->R;
 	tgVregFacts *fx = X->fx;
 	isize bc = p->order.count;
+	i32 reach = X->o2 ? 1024 : 256; // how far apart a copy's definition, store and last read may be
 	tgI32Array alias_end; // last read through an alias
 	tg_array_make_ones(tg_proc_arena(p), &alias_end, p->locals.count);
 	// tg__alloc_scan_events records exactly the stores and call results tg__alloc_writes tests.
@@ -837,7 +933,7 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 			} else if (in->op == tgOp_Load) {
 				i32 l = tg__alloc_local_of(X, &in->mem);
 				u32 v = in->dst;
-				if (l < 0 || v == 0 || !R->in_block.data[v] || R->uses.data[v] == 0 || fx[v].last_use - pos > 256 ||
+				if (l < 0 || v == 0 || !R->in_block.data[v] || R->uses.data[v] == 0 || fx[v].last_use - pos > reach ||
 				    tg_type_is_float(p->vregs.data[v]) != X->local_fp.data[l]) continue;
 				if (tg__alloc_written(wpos.data, &next.data[l], end.data[l], pos, fx[v].last_use)) continue;
 				R->via.data[v] = l;
@@ -847,8 +943,8 @@ TG_INTERNAL void tg__alloc_local_copies(tgAllocCtx *X, tgAllocFlow *F, tgRegTarg
 				i32 l = tg__alloc_local_of(X, &in->mem);
 				u32 v = in->a;
 				if (l < 0 || v == 0 || !R->in_block.data[v] || R->is_const.data[v] || R->remat.data[v] || R->via.data[v] >= 0 ||
-				    !(X->local_fp.data[l] ? tg_type_is_float(p->vregs.data[v]) : tg_type_is_int(p->vregs.data[v])) || pos - fx[v].def_pos > 256 || alias_end.data[l] > fx[v].def_pos ||
-				    fx[v].last_use - pos > 256) continue;
+				    !(X->local_fp.data[l] ? tg_type_is_float(p->vregs.data[v]) : tg_type_is_int(p->vregs.data[v])) || pos - fx[v].def_pos > reach || alias_end.data[l] > fx[v].def_pos ||
+				    fx[v].last_use - pos > reach) continue;
 				isize d = fx[v].def_pos - F->bstart.data[bi];
 				// the definition may read the local, as in `total = total + x`, when it reads before it writes
 				if (alias_end.data[l] == fx[v].def_pos && !(target->reads_first && target->reads_first(target->ctx, &b->instrs.data[d]))) continue;
@@ -938,6 +1034,7 @@ TG_INTERNAL void tg__alloc_assign_regs(tgAllocCtx *X) {
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
 			tgInstr const *in = &b->instrs.data[ii];
 			i32 linear = X->linear;
+			X->in = in;
 			for (i32 k = X->expire.data[linear]; k >= 0; k = X->active.data[k].next) {
 				if (X->active.data[k].dead) continue;
 				u32 v = X->active.data[k].v;
@@ -957,9 +1054,10 @@ TG_INTERNAL void tg__alloc_assign_regs(tgAllocCtx *X) {
 					continue;
 				}
 				// a call that defines v writes it afterwards
-				tg__alloc_take(X, X->gvreg.data[id], X->ghi.data[id], X->clobbers.data[X->ghi.data[id]+1] - X->clobbers.data[linear + (X->glo_def.data[id] ? 1 : 0)] > 0);
+				bool calls = X->clobbers.data[X->ghi.data[id]+1] - X->clobbers.data[linear + (X->glo_def.data[id] ? 1 : 0)] > 0;
+				if (X->o2 && X->glo_def.data[id] && tg__alloc_coalesce_item(X, gv, X->ghi.data[id], calls)) continue;
+				tg__alloc_take(X, gv, X->ghi.data[id], calls);
 			}
-			X->in = in;
 			tg_for_each_vreg(p, in, tg__alloc_assign, X);
 			X->linear++;
 		}
@@ -976,6 +1074,7 @@ TG_INTERNAL void tg_alloc_regs(tgProc *p, tgRegAlloc *R, tgRegPools pools, tgReg
 	X->R = R;
 	X->pools = pools;
 	X->fast = tg_opt_fast(p->m);
+	X->o2 = tg_opt_o2(p->m);
 	tg__alloc_setup(X);
 	tg__alloc_block_weights(X);
 	tg__alloc_collect_facts(X, target);
@@ -990,7 +1089,8 @@ TG_INTERNAL void tg_alloc_regs(tgProc *p, tgRegAlloc *R, tgRegPools pools, tgReg
 		tg__alloc_scan_events(X, &flow);
 		tg__alloc_liveness(X, &flow);
 		tg__alloc_local_copies(X, &flow, target);
-		tg__alloc_scope_extents(X, &flow);
+		// the variables are recorded without debug info too, where no debugger reads them
+		if (!X->o2 || tg_debug_info(p->m)) tg__alloc_scope_extents(X, &flow);
 		tg__alloc_order_starts(X);
 		tg_array_free(&flow.bstart);
 		tg_array_free(&flow.bend);

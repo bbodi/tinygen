@@ -329,6 +329,7 @@ tyg_proc *tyg_proc_begin(tyg_module *m, tyg_sym sym, const tyg_sig *sig) {
 	p->calls.arena = tg_proc_arena(p);
 	p->params_in.arena = tg_proc_arena(p);
 	p->param_vals.arena = tg_proc_arena(p);
+	p->param_locals.arena = tg_proc_arena(p);
 	p->debug_vars.arena = tg_proc_arena(p);
 	p->debug_scope_parent.arena = tg_proc_arena(p);
 	p->inline_sites.arena = tg_proc_arena(p);
@@ -399,54 +400,11 @@ void tyg_proc_abort(tyg_proc *p) {
 	tg_proc_discard(p->m);
 }
 
-int tyg_proc_end(tyg_proc *p) {
-	tgModule *m;
+// The passes every level shares, the lowering, and the append to the module. False when the
+// lowering refused the procedure, which then has p->fail_reason and emitted nothing.
+TG_INTERNAL bool tg_finish_proc(tgProc *p) {
+	tgModule *m = p->m;
 	tgLowerOut out;
-	if (p == NULL) return 1;
-	m = p->m;
-	if (tg_b_ok(p)) {
-		tg_end_proc(p);
-	}
-	if (p->fail_reason != NULL) {
-		tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
-		tg_proc_discard(m);
-		return 1;
-	}
-	if (m->target.output == TYG_OUTPUT_C) {
-		// the builder's IR as a C function, without the passes; on failure the symbol stays
-		// undefined and m->c_procs unchanged
-		tgSymbol *s = &m->symbols.data[p->sym];
-		u16 flags = s->flags;
-		TG_CHECK_IR_AFTER(p, "the builder");
-		s->section = p->code_section != 0 ? p->code_section : tgSection_Text;
-		s->flags |= tgSymbolFlag_Func;
-		TG_STAGE(p->m, "tinygen: C procedure");
-		bool written = tg_c_proc(p);
-		TG_STAGE_END(p->m);
-		if (!written) {
-			s->section = tgSection_Undef;
-			s->flags = flags;
-			tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
-			tg_proc_discard(m);
-			return 1;
-		}
-		// Only accepted bodies contribute prototypes, in the order the calls were built.
-		tg_c_sym_sig_set(m, p->sym, p->sig, true);
-		for (isize i = 0; i < p->calls.count; i++) {
-			tgCall const *call = &p->calls.data[i];
-			if (call->target_sym >= 0) tg_c_sym_sig_set(m, call->target_sym, call->c->sig, false);
-		}
-		tg_proc_discard(m);
-		return 0;
-	}
-
-	// the procedure counts as defined from here on, and calls to itself see that
-	tgSymbol *sym = &m->symbols.data[p->sym];
-	tgSection was_section = sym->section;
-	u16 was_flags = sym->flags;
-	sym->section = tgSection_Text;
-	sym->flags |= tgSymbolFlag_Func;
-
 	// the procedure's arena holds the code and its records until they are appended
 	memset(&out, 0, sizeof(out));
 	out.text.arena = tg_proc_arena(p);
@@ -455,11 +413,10 @@ int tyg_proc_end(tyg_proc *p) {
 	out.pending.arena = tg_proc_arena(p);
 
 	// The passes over the IR, in order. Each walks p->order and acts only on vregs with one
-	// definition. None adds a block or a local, and none gives a vreg a second definition, so
+	// definition. None but tg_opt_o2_proc adds a block or a local, and none gives a vreg a second definition, so
 	// each pass may rely on the builder's single definitions. Each turns what it removes into a
 	// Nop, which keeps positions stable. TYG_OPT_FAST skips those that only make the code a little
 	// better, which the lowerings handle.
-	TG_CHECK_IR_AFTER(p, "the builder");
 	bool fast = tg_opt_fast(m);
 	// The definitions and uses of each vreg, and what the passes first learn of the locals.
 	// Each pass keeps the counts up to date, up to tg_pair_loads, which moves definitions.
@@ -521,18 +478,88 @@ int tyg_proc_end(tyg_proc *p) {
 		x64_lower_proc(p, &out);
 	}
 	TG_STAGE_END(p->m);
+	if (p->fail_reason != NULL) return false;
+	out.section = p->code_section != 0 ? p->code_section : tgSection_Text;
+	TG_STAGE(p->m, "tinygen: append");
+	tg_append_lowered(m, &out);
+	TG_STAGE_END(p->m);
+	return true;
+}
+
+TG_INTERNAL bool tg_o3_queue(tgProc *p); // o3.c
+
+int tyg_proc_end(tyg_proc *p) {
+	tgModule *m;
+	if (p == NULL) return 1;
+	m = p->m;
+	if (tg_b_ok(p)) {
+		tg_end_proc(p);
+	}
 	if (p->fail_reason != NULL) {
-		// the lowering refused the procedure and emitted nothing
+		tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
+		tg_proc_discard(m);
+		return 1;
+	}
+	if (m->target.output == TYG_OUTPUT_C) {
+		// the builder's IR as a C function, without the passes; on failure the symbol stays
+		// undefined and m->c_procs unchanged
+		tgSymbol *s = &m->symbols.data[p->sym];
+		u16 flags = s->flags;
+		TG_CHECK_IR_AFTER(p, "the builder");
+		s->section = p->code_section != 0 ? p->code_section : tgSection_Text;
+		s->flags |= tgSymbolFlag_Func;
+		TG_STAGE(p->m, "tinygen: C procedure");
+		bool written = tg_c_proc(p);
+		TG_STAGE_END(p->m);
+		if (!written) {
+			s->section = tgSection_Undef;
+			s->flags = flags;
+			tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
+			tg_proc_discard(m);
+			return 1;
+		}
+		// Only accepted bodies contribute prototypes, in the order the calls were built.
+		tg_c_sym_sig_set(m, p->sym, p->sig, true);
+		for (isize i = 0; i < p->calls.count; i++) {
+			tgCall const *call = &p->calls.data[i];
+			if (call->target_sym >= 0) tg_c_sym_sig_set(m, call->target_sym, call->c->sig, false);
+		}
+		tg_proc_discard(m);
+		return 0;
+	}
+
+	// the procedure counts as defined from here on, and calls to itself see that
+	tgSymbol *sym = &m->symbols.data[p->sym];
+	tgSection was_section = sym->section;
+	u16 was_flags = sym->flags;
+	sym->section = tgSection_Text;
+	sym->flags |= tgSymbolFlag_Func;
+
+	TG_CHECK_IR_AFTER(p, "the builder");
+	if (tg_o3_defers(m)) {
+		// tg_o3_flush optimizes and lowers it, once it has seen the procedures it calls
+		sym->section = p->code_section != 0 ? p->code_section : tgSection_Text;
+		if (tg_o3_queue(p)) {
+			tg_proc_discard(m);
+			return 0;
+		}
+	}
+	// O2: the passes in opt.c come first. They add blocks and locals, and leave each vreg with one
+	// definition.
+	if (p->fail_reason == NULL && tg_opt_o2(m)) {
+		TG_STAGE(p->m, "tinygen: opt_o2");
+		tg_opt_o2_proc(p);
+		TG_STAGE_END(p->m);
+		TG_CHECK_IR_AFTER(p, "tg_opt_o2_proc");
+	}
+	if (p->fail_reason != NULL || !tg_finish_proc(p)) {
+		// too large a frame: nothing was emitted
 		sym->section = was_section;
 		sym->flags = was_flags;
 		tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
 		tg_proc_discard(m);
 		return 1;
 	}
-	out.section = p->code_section != 0 ? p->code_section : tgSection_Text;
-	TG_STAGE(p->m, "tinygen: append");
-	tg_append_lowered(m, &out);
-	TG_STAGE_END(p->m);
 	tg_proc_discard(m);
 	return 0;
 }

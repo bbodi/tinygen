@@ -1,7 +1,7 @@
 // tinygen as one translation unit: every other .c file is included here, in dependency
 // order, so everything that is not public API is static. The stages, in the order a
 // procedure goes through them, are the IR builder (ir.c, build.c, call.c, args.c), the
-// passes and the register allocator (analysis.c, regalloc.c), a lowering (x64_lower.c,
+// passes and the register allocator (analysis.c, opt.c, regalloc.c), a lowering (x64_lower.c,
 // a64_lower.c), the module (module.c) and an object writer with its debug info, or the C
 // output (cgen.c) instead of lowering.
 #ifndef _CRT_SECURE_NO_WARNINGS
@@ -21,6 +21,7 @@
 
 // Passes, register allocation and lowering
 #include "analysis.c"    // the passes over a procedure's IR, and the IR walks they share
+#include "opt.c"         // the passes TYG_OPT_O2 adds
 #include "regalloc.c"    // register allocation, shared by both lowerings
 #include "x64_lower.c"   // IR -> x86-64 machine code
 #include "a64_lower.c"   // IR -> arm64 machine code
@@ -40,5 +41,6 @@
 #include "cgen.c"        // C output: the module as a C translation unit; after dump.c and ir.c, it names the ops and fails procedures
 #include "args.c"        // the ABI side of calls, returns and parameters
 #include "build.c"       // the public procedure builder, tyg_proc_begin to tyg_proc_end
+#include "o3.c"          // TYG_OPT_O3: the procedures put off until the object is written, inlining and unrolling
 #include "call.c"        // the public calls, and C varargs
 #include "api.c"         // the public module calls: targets, symbols, data, writing the object

@@ -1,7 +1,7 @@
 // Frames at and past the size the lowerings accept.
 //
 //   cc -std=c99 -Iinclude test/frame.c src/tinygen.c -o frame
-//   ./frame frame.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows] [fast]
+//   ./frame frame.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows] [fast|o2|o3]
 //
 // Before it writes the object, it checks on x64 System V, Win64 and arm64 that a procedure whose
 // frame is too large fails in tyg_proc_end, with the module still usable. The object holds the
@@ -12,6 +12,7 @@
 #include <string.h>
 
 static tyg_module *m;
+static tyg_opt opt; // of every module here
 
 static void check(int failed) {
 	if (failed) {
@@ -24,6 +25,7 @@ static const tyg_type *i64t(void) { return tyg_type_scalar(m, TYG_I64); }
 
 static int parse_target(char const *name, tyg_target *t) {
 	*t = (tyg_target){TYG_ARCH_X64, TYG_OS_LINUX, 1, 1};
+	t->opt = opt;
 	if (strcmp(name, "linux-x64") == 0) return 1;
 	if (strcmp(name, "windows") == 0) { t->os = TYG_OS_WINDOWS; return 1; }
 	if (strcmp(name, "macos-x64") == 0) { t->os = TYG_OS_DARWIN; return 1; }
@@ -108,8 +110,14 @@ static void expect_byval(char const *target, char const *what, int caller, int64
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		fprintf(stderr, "usage: frame out.o linux-x64|linux-arm64|macos-arm64|macos-x64|windows [fast]\n");
+		fprintf(stderr, "usage: frame out.o linux-x64|linux-arm64|macos-arm64|macos-x64|windows [fast|o2|o3]\n");
 		return 2;
+	}
+	if (argc > 3) {
+		if (strcmp(argv[3], "fast") == 0) opt = TYG_OPT_FAST;
+		else if (strcmp(argv[3], "o2") == 0) opt = TYG_OPT_O2;
+		else if (strcmp(argv[3], "o3") == 0) opt = TYG_OPT_O3;
+		else { fprintf(stderr, "bad level %s\n", argv[3]); return 2; }
 	}
 	char const *targets[4] = {"linux-x64", "windows", "linux-arm64", "macos-arm64"};
 	for (int i = 0; i < 4; i++) {
@@ -128,7 +136,6 @@ int main(int argc, char **argv) {
 
 	tyg_target t;
 	if (!parse_target(argv[2], &t)) { fprintf(stderr, "bad target %s\n", argv[2]); return 2; }
-	if (argc > 3 && strcmp(argv[3], "fast") == 0) t.opt = TYG_OPT_FAST;
 	m = tyg_module_new(t, "frame.tg");
 	if (!m) { fprintf(stderr, "no module\n"); return 1; }
 	check(build_locals("tg_frame_64k", 1, 64 * 1024, 8));

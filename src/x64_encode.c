@@ -28,6 +28,8 @@ enum {
 typedef struct x64Opnd {
 	bool is_mem;
 	u8   reg;    // register, or memory base (X64_RIP for rip-relative)
+	u8   index;  // memory: the index register, never RSP, when scale is not 0
+	u8   scale;  // memory: 1, 2, 4 or 8 times the index, 0 for no index
 	i32  disp;
 	i32  sym;    // rip-relative symbol, -1 if none
 	tgRelocKind reloc;
@@ -50,6 +52,23 @@ TG_INTERNAL x64Opnd x64_m(u8 base, i32 disp) {
 	o.sym = -1;
 	return o;
 }
+
+// [base + index*scale + disp]
+TG_INTERNAL x64Opnd x64_m_sib(u8 base, u8 index, u8 scale, i32 disp) {
+	TG_ASSERT(index != RSP && base != X64_RIP && (scale == 1 || scale == 2 || scale == 4 || scale == 8));
+	x64Opnd o = x64_m(base, disp);
+	if (scale == 1 && (base & 7) == RBP && (index & 7) != RBP) {
+		// rbp and r13 as a base need a displacement
+		o.reg = index;
+		index = base;
+	}
+	o.index = index;
+	o.scale = scale;
+	return o;
+}
+
+// The REX.X bit of an operand, as 0 or 1.
+TG_INTERNAL u8 x64_opnd_x(x64Opnd rm) { return rm.is_mem && rm.scale != 0 ? (u8)(rm.index >> 3) : 0; }
 
 // reloc was a default argument of tgReloc_PC32
 TG_INTERNAL x64Opnd x64_m_sym(i32 sym, i32 addend, tgRelocKind reloc) {
@@ -108,7 +127,11 @@ TG_INTERNAL void x64_enc_modrm(tgAsm *a, u8 reg, x64Opnd rm, i32 imm_size, i32 d
 	} else {
 		mod = 2;
 	}
-	if (base == 4) {
+	if (rm.scale != 0) {
+		u8 ss = rm.scale == 8 ? 3 : (u8)(rm.scale >> 1);
+		tg_b_raw(a, (u8)((mod<<6) | (r<<3) | 4));
+		tg_b_raw(a, (u8)((ss<<6) | ((rm.index & 7)<<3) | base));
+	} else if (base == 4) {
 		tg_b_raw(a, (u8)((mod<<6) | (r<<3) | 4));
 		tg_b_raw(a, 0x24);
 	} else {
@@ -133,6 +156,7 @@ TG_INTERNAL void x64_enc(tgAsm *a, u32 flags, u8 opcode, u8 reg, x64Opnd rm, i32
 	u8 rex = 0x40;
 	if (flags & X64_W) rex |= 0x08;
 	if (reg & 8)      rex |= 0x04;
+	if (x64_opnd_x(rm)) rex |= 0x02;
 	if (rm.is_mem) {
 		if (rm.reg != X64_RIP && (rm.reg & 8)) rex |= 0x01;
 	} else {
@@ -160,16 +184,17 @@ TG_INTERNAL void x64_vmovups_wide(tgAsm *a, i32 size, bool load, u8 x, x64Opnd m
 	tg_reserve_instr(a);
 	u8 not_r = (x & 8) ? 0 : 0x80;
 	u8 not_b = (m.reg != X64_RIP && (m.reg & 8)) ? 0 : 0x20;
+	u8 not_x = x64_opnd_x(m) ? 0 : 0x40;
 	if (size == 32) {
 		tg_b_raw(a, 0xC4);
-		tg_b_raw(a, (u8)(not_r | 0x40 | not_b | 0x01)); // ~R ~X ~B, map 0F
+		tg_b_raw(a, (u8)(not_r | not_x | not_b | 0x01)); // ~R ~X ~B, map 0F
 		tg_b_raw(a, 0x7C);                               // W0, no vvvv, L=256, no prefix
 		tg_b_raw(a, load ? 0x10 : 0x11);
 		x64_enc_modrm(a, x, m, 0, 1);
 	} else {
 		TG_ASSERT(size == 64);
 		tg_b_raw(a, 0x62);
-		tg_b_raw(a, (u8)(not_r | 0x40 | not_b | 0x10 | 0x01)); // ~R ~X ~B ~R', map 0F
+		tg_b_raw(a, (u8)(not_r | not_x | not_b | 0x10 | 0x01)); // ~R ~X ~B ~R', map 0F
 		tg_b_raw(a, 0x7C);                                      // W0, no vvvv, no prefix
 		tg_b_raw(a, 0x48);                                      // L'L=512, ~V'
 		tg_b_raw(a, load ? 0x10 : 0x11);
@@ -260,6 +285,11 @@ enum {
 TG_INTERNAL void x64_alu_r_rm(tgAsm *a, x64AluOp op, i32 size, u8 reg, x64Opnd rm) {
 	u8 opc = (u8)((op<<3) | (size == 1 ? 0x02 : 0x03));
 	x64_enc(a, x64_size_flags(size), opc, reg, rm, 0);
+}
+
+// alu rm, reg
+TG_INTERNAL void x64_alu_rm_r(tgAsm *a, x64AluOp op, i32 size, x64Opnd rm, u8 reg) {
+	x64_enc(a, x64_size_flags(size), (u8)((op<<3) | (size == 1 ? 0x00 : 0x01)), reg, rm, 0);
 }
 
 // alu rm, imm32 (sign extended)
@@ -373,6 +403,25 @@ TG_INTERNAL void x64_ud2(tgAsm *a)  { tg_b(a, 0x0F); tg_b(a, 0x0B); }
 TG_INTERNAL void x64_int3(tgAsm *a) { tg_b(a, 0xCC); }
 TG_INTERNAL void x64_rep_movsb(tgAsm *a) { tg_b(a, 0xF3); tg_b(a, 0xA4); }
 TG_INTERNAL void x64_rep_stosb(tgAsm *a) { tg_b(a, 0xF3); tg_b(a, 0xAA); }
+// n bytes of padding that runs, in as few instructions as the long nops allow
+TG_INTERNAL void x64_nops(tgAsm *a, i64 n) {
+	static u8 const nops[9][9] = {
+		{0x90},
+		{0x66, 0x90},
+		{0x0F, 0x1F, 0x00},
+		{0x0F, 0x1F, 0x40, 0x00},
+		{0x0F, 0x1F, 0x44, 0x00, 0x00},
+		{0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00},
+		{0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00},
+		{0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+		{0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+	};
+	while (n > 0) {
+		i64 c = tg_min(n, (i64)9);
+		tg_bytes(a, nops[c-1], (isize)c);
+		n -= c;
+	}
+}
 TG_INTERNAL void x64_mfence(tgAsm *a) { tg_b(a, 0x0F); tg_b(a, 0xAE); tg_b(a, 0xF0); }
 TG_INTERNAL void x64_pause(tgAsm *a) { tg_b(a, 0xF3); tg_b(a, 0x90); }
 TG_INTERNAL void x64_rdtsc(tgAsm *a) { tg_b(a, 0x0F); tg_b(a, 0x31); }
@@ -403,9 +452,10 @@ TG_INTERNAL void x64_movups_m_x(tgAsm *a, x64Opnd m, u8 xmm) {
 TG_INTERNAL void x64_vfmadd213_s(tgAsm *a, i32 size, u8 xmm, u8 xmm_v, x64Opnd rm) {
 	u8 not_r = (xmm & 8) ? 0 : 0x80;
 	u8 not_b = (rm.reg != X64_RIP && (rm.reg & 8)) ? 0 : 0x20;
+	u8 not_x = x64_opnd_x(rm) ? 0 : 0x40;
 	tg_reserve_instr(a);
 	tg_b_raw(a, 0xC4);
-	tg_b_raw(a, (u8)(not_r | 0x40 | not_b | 0x02));                       // ~R ~X ~B, map 0F38
+	tg_b_raw(a, (u8)(not_r | not_x | not_b | 0x02));                       // ~R ~X ~B, map 0F38
 	tg_b_raw(a, (u8)((size == 8 ? 0x80 : 0) | ((~xmm_v & 15) << 3) | 0x01)); // W, ~vvvv, LIG, 66
 	tg_b_raw(a, 0xA9);
 	x64_enc_modrm(a, xmm, rm, 0, 1);

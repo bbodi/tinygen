@@ -33,6 +33,7 @@ TG_INTERNAL u32 a64_sf(i32 size) {
 
 // mov xd, xm
 TG_INTERNAL void a64_mov(tgAsm *a, u8 rd, u8 rm) {
+	if (rd == rm && tg_opt_o2(a->m)) return;
 	a64_emit(a, 0xAA0003E0 | ((u32)rm << 16) | rd);
 }
 
@@ -108,6 +109,12 @@ TG_INTERNAL void a64_alu(tgAsm *a, a64AluOp op, u8 rd, u8 rn, u8 rm, a64Shift sh
 	a64_emit(a, (1u<<31) | op | ((u32)shift << 22) | ((u32)rm << 16) | (amount << 10) | ((u32)rn << 5) | rd);
 }
 
+// a64_alu on w registers: a right shift then only sees the low 32 bits of rm
+TG_INTERNAL void a64_alu32(tgAsm *a, a64AluOp op, u8 rd, u8 rn, u8 rm, a64Shift shift, u32 amount) {
+	TG_ASSERT(amount < 32);
+	a64_emit(a, op | ((u32)shift << 22) | ((u32)rm << 16) | (amount << 10) | ((u32)rn << 5) | rd);
+}
+
 // The N:immr:imms fields that encode v as a 64 bit logical immediate, or -1. Such an immediate
 // is a run of ones, rotated, repeated in elements of 2 to 64 bits.
 TG_INTERNAL i32 a64_logical_imm(u64 v) {
@@ -143,6 +150,11 @@ TG_INTERNAL i32 a64_logical_imm(u64 v) {
 TG_INTERNAL void a64_logical_imm_op(tgAsm *a, a64AluOp op, u8 rd, u8 rn, i32 enc) {
 	u32 opc = op == A64_AND ? 0x92000000u : op == A64_ORR ? 0xB2000000u : 0xD2000000u;
 	a64_emit(a, opc | ((u32)enc << 10) | ((u32)rn << 5) | rd);
+}
+
+// tst xn, #imm, with `enc` from a64_logical_imm
+TG_INTERNAL void a64_tst_imm(tgAsm *a, u8 rn, i32 enc) {
+	a64_emit(a, 0xF2000000 | ((u32)enc << 10) | ((u32)rn << 5) | XZR);
 }
 
 // cmp xn, xm
@@ -200,6 +212,11 @@ TG_INTERNAL void a64_addsub_imm(tgAsm *a, bool sub, bool flags, u8 rd, u8 rn, i6
 // xd = xn * xm
 TG_INTERNAL void a64_mul(tgAsm *a, u8 rd, u8 rn, u8 rm) {
 	a64_emit(a, 0x9B007C00 | ((u32)rm << 16) | ((u32)rn << 5) | rd);
+}
+
+// xd = xa + xn * xm
+TG_INTERNAL void a64_madd(tgAsm *a, u8 rd, u8 rn, u8 rm, u8 ra) {
+	a64_emit(a, 0x9B000000 | ((u32)rm << 16) | ((u32)ra << 10) | ((u32)rn << 5) | rd);
 }
 
 // xd = xa - xn * xm
@@ -355,15 +372,15 @@ TG_INTERNAL void a64_ldst_raw(tgAsm *a, bool fp, a64MemOp op, i32 size, u8 rt, u
 	}
 }
 
-// One load or store of `size` bytes at [rn + rm].
-TG_INTERNAL void a64_ldst_reg(tgAsm *a, bool fp, a64MemOp op, i32 size, u8 rt, u8 rn, u8 rm) {
+// One load or store of `size` bytes at [rn + rm], or at [rn + rm*size] when `scaled`.
+TG_INTERNAL void a64_ldst_reg(tgAsm *a, bool fp, a64MemOp op, i32 size, u8 rt, u8 rn, u8 rm, bool scaled) {
 	u32 sz = size == 16 ? 0 : a64_size_log2(size), opc = 0;
 	switch (op) {
 	case A64_STR:  opc = size == 16 ? 2 : 0; break;
 	case A64_LDR:  opc = size == 16 ? 3 : 1; break;
 	case A64_LDRS: opc = size == 8 ? 1 : 2; break;
 	}
-	a64_emit(a, 0x38206800 | (sz << 30) | (fp ? 1u << 26 : 0) | (opc << 22) | ((u32)rm << 16) | ((u32)rn << 5) | rt);
+	a64_emit(a, 0x38206800 | (scaled ? 1u << 12 : 0) | (sz << 30) | (fp ? 1u << 26 : 0) | (opc << 22) | ((u32)rm << 16) | ((u32)rn << 5) | rt);
 }
 
 TG_INTERNAL void a64_ldr(tgAsm *a, i32 size, bool is_signed, u8 rt, u8 rn, i64 off) {
@@ -454,6 +471,7 @@ TG_INTERNAL void a64_fmov_from_fp(tgAsm *a, u8 xd, u8 vn) {
 
 // fmov dd, dn: the low 64 bits, which hold any scalar
 TG_INTERNAL void a64_fmov_reg(tgAsm *a, u8 vd, u8 vn) {
+	if (vd == vn && tg_opt_o2(a->m)) return;
 	a64_emit(a, 0x1E604000 | ((u32)vn << 5) | vd);
 }
 
@@ -541,9 +559,9 @@ TG_INTERNAL void a64_patch_b(tgAsm *a, i64 at, i64 target) {
 	tg_patch_u32(a, at, w);
 }
 
-// cbz/cbnz wt over the next instruction
-TG_INTERNAL void a64_cb_skip(tgAsm *a, bool nonzero, u8 rt) {
-	a64_emit(a, (nonzero ? 0x35000000 : 0x34000000) | (2u << 5) | rt);
+// cbz/cbnz over the next instruction, on wt or for 8 bytes on xt
+TG_INTERNAL void a64_cb_skip(tgAsm *a, bool nonzero, i32 size, u8 rt) {
+	a64_emit(a, a64_sf(size) | (nonzero ? 0x35000000 : 0x34000000) | (2u << 5) | rt);
 }
 
 // b.cond over the next instruction
@@ -551,28 +569,47 @@ TG_INTERNAL void a64_bcond_skip(tgAsm *a, a64Cond c) {
 	a64_emit(a, 0x54000000 | (2u << 5) | c);
 }
 
-// b.cond, or cbz/cbnz wt, with the offset patched in later; returns where
+// b.cond, cbz/cbnz on wt or xt, or tbz/tbnz on one bit, with the offset patched in later; returns where
 TG_INTERNAL i64 a64_bcond(tgAsm *a, a64Cond c) {
 	i64 at = tg_pos(a);
 	a64_emit(a, 0x54000000 | c);
 	return at;
 }
 
-TG_INTERNAL i64 a64_cb(tgAsm *a, bool nonzero, u8 rt) {
+TG_INTERNAL i64 a64_cb(tgAsm *a, bool nonzero, i32 size, u8 rt) {
 	i64 at = tg_pos(a);
-	a64_emit(a, (nonzero ? 0x35000000 : 0x34000000) | rt);
+	a64_emit(a, a64_sf(size) | (nonzero ? 0x35000000 : 0x34000000) | rt);
 	return at;
 }
 
-// Patches the 19 bit offset of a b.cond or cbz/cbnz; false when the target is out of range.
-TG_INTERNAL bool a64_patch_imm19(tgAsm *a, i64 at, i64 target) {
+TG_INTERNAL i64 a64_tb(tgAsm *a, bool nonzero, u32 bit, u8 rt) {
+	TG_ASSERT(bit < 64);
+	i64 at = tg_pos(a);
+	a64_emit(a, (nonzero ? 0x37000000 : 0x36000000) | ((bit >> 5) << 31) | ((bit & 31) << 19) | rt);
+	return at;
+}
+
+// Patches the `bits` wide offset at bit 5 of a conditional branch; false when the target is out of range.
+TG_INTERNAL bool a64_patch_cond(tgAsm *a, i64 at, i64 target, u32 bits) {
 	i64 delta = (target - at) / 4;
-	if (delta < -(1ll<<18) || delta >= (1ll<<18)) return false;
+	i64 reach = 1ll << (bits - 1);
+	if (delta < -reach || delta >= reach) return false;
+	u32 mask = (1u << bits) - 1;
 	u32 w = 0;
 	memmove(&w, a->code->data + at, 4);
-	w = (w & ~(0x7ffffu << 5)) | (((u32)delta & 0x7ffff) << 5);
+	w = (w & ~(mask << 5)) | (((u32)delta & mask) << 5);
 	tg_patch_u32(a, at, w);
 	return true;
+}
+
+// The 19 bit offset of a b.cond or cbz/cbnz reaches 1 MiB.
+TG_INTERNAL bool a64_patch_imm19(tgAsm *a, i64 at, i64 target) {
+	return a64_patch_cond(a, at, target, 19);
+}
+
+// The 14 bit offset of a tbz/tbnz reaches 32 KiB.
+TG_INTERNAL bool a64_patch_imm14(tgAsm *a, i64 at, i64 target) {
+	return a64_patch_cond(a, at, target, 14);
 }
 
 // b.cond to an already known position

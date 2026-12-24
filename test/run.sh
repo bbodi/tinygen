@@ -158,6 +158,20 @@ if [ -n "$host" ]; then
 	done
 	emit "bench-$host-fast" "$out/bench" "$out/obj/bench-$host-fast.o" "$host" 2000 2000 fast
 fi
+# every target at TYG_OPT_O2 and TYG_OPT_O3; abi without PIC too, where O3 inlines global procedures
+for l in o2 o3; do
+	for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
+		for g in smoke abi coverage; do
+			emit "$g-$t-$l" "$out/$g" "$out/obj/$g-$t-$l.o" "$t" "$l"
+		done
+		emit "abi-$t-nopic-$l" "$out/abi" "$out/obj/abi-$t-nopic-$l.o" "$t" nopic "$l"
+		emit "bench-$t-$l" "$out/bench" "$out/obj/bench-$t-$l.o" "$t" 2000 2000 "$l"
+	done
+	if [ -n "$host" ]; then
+		emit "cgen-$host-$l" "$out/cgen" "$out/obj/cgen-$host-$l.o" "$host" "$l"
+		emit "frame-$host-$l" "$out/frame" "$out/obj/frame-$host-$l.o" "$host" "$l"
+	fi
+done
 # frames: the refusals of every target run inside the generator, whose host object holds the large frames
 for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
 	emit "frame-$t" "$out/frame" "$out/obj/frame-$t.o" "$t"
@@ -271,7 +285,7 @@ run_native() {
 		done
 	done
 	case "$t" in
-	windows) ;; # frame_main.c uses pthreads
+	windows*) ;; # frame_main.c uses pthreads
 	*-fast) ;;
 	*)
 		echo "linking and running frame for $t"
@@ -307,8 +321,8 @@ MINGW*-x86_64|MSYS*-x86_64) run_native windows "" ;;
 esac
 case "$host" in
 "") ;;
-macos-arm64) run_native "$host-fast" "-arch arm64" ;;
-*) run_native "$host-fast" "" ;;
+macos-arm64) for l in fast o2 o3; do run_native "$host-$l" "-arch arm64"; done ;;
+*) for l in fast o2 o3; do run_native "$host-$l" ""; done ;;
 esac
 
 # run_cgen name flags input: compiles cgen_main.c with the C output or the host object and
@@ -516,7 +530,9 @@ if [ -f "$out/obj/cgen-c.c" ]; then
 		skipped="$skipped cgen-ubsan"
 	fi
 	[ ! -f "$out/obj/cgen-$host.o" ] || run_cgen "$host-O0" -O0 "$out/obj/cgen-$host.o"
-	[ ! -f "$out/obj/cgen-$host-fast.o" ] || run_cgen "$host-fast-O0" -O0 "$out/obj/cgen-$host-fast.o"
+	for l in fast o2 o3; do
+		[ ! -f "$out/obj/cgen-$host-$l.o" ] || run_cgen "$host-$l-O0" -O0 "$out/obj/cgen-$host-$l.o"
+	done
 	# cd_ptrs is read-only data that holds addresses: a text relocation in the image fails the link
 	case "$host" in linux-*)
 		[ ! -f "$out/obj/cgen-$host.o" ] || run_cgen "$host-pie" "-O0 -pie -Wl,-z,text" "$out/obj/cgen-$host.o" ;;

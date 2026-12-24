@@ -952,10 +952,14 @@ int main(int argc, char **argv) {
 		t.debug_info = TYG_DEBUG_DWARF;
 		windows = 1;
 	} else {
-		fprintf(stderr, "usage: smoke out.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows|windows-dwarf|c] [fast]\n");
+		fprintf(stderr, "usage: smoke out.o [linux-x64|linux-arm64|macos-arm64|macos-x64|windows|windows-dwarf|c] [fast|o2|o3]\n");
 		return 2;
 	}
-	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST; // run.sh: the host's object once more
+	for (int i = 3; i < argc; i++) { // run.sh: the host's object once more
+		if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST;
+		if (strcmp(argv[i], "o2") == 0) t.opt = TYG_OPT_O2;
+		if (strcmp(argv[i], "o3") == 0) t.opt = TYG_OPT_O3;
+	}
 	is_elf = t.os == TYG_OS_LINUX;
 	check_data_only(t);
 	m = tyg_module_new(t, "smoke.tg");

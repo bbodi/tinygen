@@ -986,7 +986,11 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (argc > 3 && strcmp(argv[3], "nopic") == 0) t.pic = 0;
-	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST; // run.sh: the host's object once more
+	for (int i = 3; i < argc; i++) { // run.sh: the host's object once more
+		if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST;
+		if (strcmp(argv[i], "o2") == 0) t.opt = TYG_OPT_O2;
+		if (strcmp(argv[i], "o3") == 0) t.opt = TYG_OPT_O3;
+	}
 	m = tyg_module_new(t, "abi.tg");
 	if (!m) { fprintf(stderr, "no module\n"); return 1; }
 	file = tyg_debug_file(m, "abi.tg");

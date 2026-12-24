@@ -41,8 +41,21 @@ enum {
 // Loop heads start on this many bytes, and so do procedures (a64_loop_heads).
 enum { A64_LOOP_ALIGN = 32 };
 
-typedef struct a64Fixup { i64 at; i32 block; bool imm19; } a64Fixup;
+// the width of a branch's offset field
+typedef u8 a64FixupKind;
+enum { A64_IMM26, A64_IMM19, A64_IMM14 };
+
+typedef struct a64Fixup { i64 at; i32 block; a64FixupKind kind; } a64Fixup;
 TG_ARRAY(a64FixupArray, a64Fixup);
+
+// What a conditional branch tests: `cond` on the flags when reg < 0, else whether the low
+// `size` (4 or 8) bytes of x`reg` are not zero, or with bit >= 0 only that bit of it.
+typedef struct a64Test {
+	a64Cond cond;
+	i32     reg;
+	i32     size;
+	i32     bit;
+} a64Test;
 
 typedef struct a64Lower {
 	tgProc *     p;
@@ -68,14 +81,27 @@ typedef struct a64Lower {
 	i64          proc_start;
 	i32          next_block;
 	bool         far_branches; // conditional branches skip over a `b`, the procedure is too long for theirs
+	bool         far_bits; // no tbz/tbnz, the procedure is too long for their shorter offsets
 	bool         fuse;     // the current compare only sets the flags for the next instruction
 	bool         fold_addr; // the current add only forms the address of the next load or store
 	u32          addr_vreg; // that address, its two terms in addr_x and addr_y
 	u32          addr_x, addr_y;
-	u32          shift_vreg; // a shl left to the next add or sub: its result, source and count
+	bool         addr_scaled; // addr_y counts in units of the access's size
+	u32          shift_vreg; // a shift left to the next instruction's operand: its result, source and count
 	u32          shift_src, shift_amt;
+	a64Shift     shift_kind;
 	u32          flags_vreg;
 	a64Cond      flags_cond;
+	// TYG_OPT_O2 only
+	bool         fuse_branch; // `fuse`, and that next instruction is a branch
+	i32          reg_test;    // flags_vreg is not in the flags: the branch tests this register, or -1
+	i32          reg_test_size, reg_test_bit; // as in a64Test
+	u32          mul_vreg;    // a mul left to the next add or sub: its result and operands
+	u32          mul_a, mul_b;
+	u32          bit_vreg;    // an and with one bit, left to the compare and branch after it
+	u32          bit_src, bit_index;
+	tgInstr const *load_ext;  // the extension after the current load, which the load does itself
+	u32          ext_vreg;    // the load's unwritten result, which only that extension reads
 	// what the previous instruction stored, still in a register for a load right after it
 	tgLowerStored stored;
 } a64Lower;
@@ -731,48 +757,73 @@ TG_INTERNAL void a64_jump(a64Lower *L, i32 block) {
 	a64Fixup f;
 	f.at = a64_b(&L->a);
 	f.block = block;
-	f.imm19 = false;
+	f.kind = A64_IMM26;
 	tg_array_add(&L->fixups, f);
 }
 
-// The branch to `block` when the condition is `when`.
-TG_INTERNAL void a64_jump_if(a64Lower *L, a64Cond c, i32 test, bool when, i32 block) {
+TG_INTERNAL a64Test a64_test_flags(a64Cond c) {
+	a64Test t;
+	t.cond = c;
+	t.reg = -1;
+	t.size = 0;
+	t.bit = -1;
+	return t;
+}
+
+TG_INTERNAL a64Test a64_test_reg(i32 reg, i32 size, i32 bit) {
+	a64Test t;
+	t.cond = A64_NE;
+	t.reg = reg;
+	t.size = size;
+	t.bit = bit;
+	return t;
+}
+
+// The branch to `block` when the test's outcome is `when`.
+TG_INTERNAL void a64_jump_if(a64Lower *L, a64Test c, bool when, i32 block) {
 	tgAsm *a = &L->a;
 	a64Fixup fx;
-	fx.at = test >= 0 ? a64_cb(a, when, (u8)test) : a64_bcond(a, when ? c : a64_invert(c));
+	fx.kind = A64_IMM19;
+	if (c.reg < 0) {
+		fx.at = a64_bcond(a, when ? c.cond : a64_invert(c.cond));
+	} else if (c.bit < 0) {
+		fx.at = a64_cb(a, when, c.size, (u8)c.reg);
+	} else {
+		fx.at = a64_tb(a, when, (u32)c.bit, (u8)c.reg);
+		fx.kind = A64_IMM14;
+	}
 	fx.block = block;
-	fx.imm19 = true;
 	tg_array_add(&L->fixups, fx);
 }
 
-// Skips the next instruction when the condition is `when`.
-TG_INTERNAL void a64_skip_if(a64Lower *L, a64Cond c, i32 test, bool when) {
+// Skips the next instruction when the test's outcome is `when`.
+TG_INTERNAL void a64_skip_if(a64Lower *L, a64Test c, bool when) {
 	tgAsm *a = &L->a;
-	if (test >= 0) a64_cb_skip(a, when, (u8)test);
-	else           a64_bcond_skip(a, when ? c : a64_invert(c));
+	TG_ASSERT(c.bit < 0);
+	if (c.reg >= 0) a64_cb_skip(a, when, c.size, (u8)c.reg);
+	else            a64_bcond_skip(a, when ? c.cond : a64_invert(c.cond));
 }
 
-// Goes to `t` when the condition holds, else to `f`. The condition is `c` on the flags,
-// or with `test` >= 0, whether that register is not zero.
-TG_INTERNAL void a64_branch(a64Lower *L, a64Cond c, i32 test, i32 t, i32 f) {
+// Goes to `t` when the test holds, else to `f`.
+TG_INTERNAL void a64_branch(a64Lower *L, a64Test c, i32 t, i32 f) {
 	if (L->far_branches) {
 		// cbz/cbnz and b.cond only skip one instruction, so no procedure is too long for them
 		if (t == L->next_block) {
-			a64_skip_if(L, c, test, true);
+			a64_skip_if(L, c, true);
 			a64_jump(L, f);
 		} else {
-			a64_skip_if(L, c, test, false);
+			a64_skip_if(L, c, false);
 			a64_jump(L, t);
 			if (f != L->next_block) a64_jump(L, f);
 		}
 		return;
 	}
 	if (f == L->next_block) {
-		a64_jump_if(L, c, test, true, t);
+		a64_jump_if(L, c, true, t);
 	} else if (t == L->next_block) {
-		a64_jump_if(L, c, test, false, f);
+		a64_jump_if(L, c, false, f);
 	} else {
-		a64_jump_if(L, c, test, true, t);
+		a64_jump_if(L, c, true, t);
 		a64_jump(L, f);
 	}
 }
@@ -849,15 +900,45 @@ TG_INTERNAL bool a64_can_fold_addr(a64Lower *L, tgInstr const *in, tgInstr const
 	return true;
 }
 
-// Whether the shl `in` by a constant only feeds the add or sub `n` after it, as its shifted operand.
+// Whether the i64 add `in` of the pending shift only forms the address of the load or store `n`
+// after it: [base + index*size].
+TG_INTERNAL bool a64_can_fold_scaled(a64Lower *L, tgInstr const *in, tgInstr const *n) {
+	u32 v = in->dst;
+	if (!tg_opt_o2(L->p->m) || L->shift_vreg == 0 || L->shift_kind != A64_LSL) return false;
+	if (in->op != tgOp_Add || in->type != tgType_I64 || v == 0 || L->uses.data[v] != 1 || !L->in_block.data[v]) return false;
+	if (in->a != L->shift_vreg && in->b != L->shift_vreg) return false;
+	if (n->op != tgOp_Load && n->op != tgOp_Store) return false;
+	if (n->mem.kind != tgMem_Reg || n->mem.base != v || n->mem.offset != 0) return false;
+	if (n->type == tgType_V128 || (n->op == tgOp_Store && n->a == v)) return false;
+	return L->shift_amt < 4 && (1 << L->shift_amt) == tg_type_size(n->type);
+}
+
+// Whether the mul `in` only feeds the add or sub `n` after it: madd or msub. A constant term
+// stays an immediate of the add.
+TG_INTERNAL bool a64_can_fold_mul(a64Lower *L, tgInstr const *in, tgInstr const *n) {
+	u32 v = in->dst;
+	if (!tg_opt_o2(L->p->m) || v == 0 || L->uses.data[v] != 1 || !L->in_block.data[v]) return false;
+	if ((n->op != tgOp_Add && n->op != tgOp_Sub) || n->type != in->type || tg_type_size(in->type) < 4) return false;
+	u32 other = n->b == v ? n->a : n->op == tgOp_Add && n->a == v ? n->b : 0;
+	return other != 0 && other != v && !L->is_const.data[other];
+}
+
+// Whether the shift `in` by a constant only feeds the instruction `n` after it, as its shifted
+// operand: a shl feeding an add or sub, and with TYG_OPT_O2 any shift feeding those or a logical op.
 TG_INTERNAL bool a64_can_fold_shift(a64Lower *L, tgInstr const *in, tgInstr const *n, u32 *amount) {
 	u32 v = in->dst;
 	i64 k = 0;
-	if (in->op != tgOp_Shl || v == 0 || L->uses.data[v] != 1 || !L->in_block.data[v]) return false;
+	bool o2 = tg_opt_o2(L->p->m);
+	if (in->op != tgOp_Shl) {
+		// a right shift of fewer than 4 bytes needs its source extended first
+		if (!o2 || (in->op != tgOp_LShr && in->op != tgOp_AShr) || tg_type_size(in->type) < 4) return false;
+	}
+	if (v == 0 || L->uses.data[v] != 1 || !L->in_block.data[v]) return false;
 	if (!a64_is_const(L, in->b, &k) || k < 0 || k >= (tg_type_size(in->type) == 8 ? 64 : 32)) return false;
 	if (!a64_in_reg_or_slot(L, in->a)) return false;
-	if ((n->op != tgOp_Add && n->op != tgOp_Sub) || n->type != in->type) return false;
-	u32 other = n->b == v ? n->a : n->op == tgOp_Add && n->a == v ? n->b : 0;
+	bool logical = n->op == tgOp_And || n->op == tgOp_Or || n->op == tgOp_Xor;
+	if ((n->op != tgOp_Add && n->op != tgOp_Sub && !(o2 && logical)) || n->type != in->type) return false;
+	u32 other = n->b == v ? n->a : n->op != tgOp_Sub && n->a == v ? n->b : 0;
 	if (other == 0 || other == v || L->is_const.data[other]) return false;
 	*amount = (u32)k;
 	return true;
@@ -882,6 +963,14 @@ TG_INTERNAL a64Addr a64_copy_base(a64Lower *L, u32 v, u8 scratch, a64CopyChunk c
 	r.base = a64_src(L, v, scratch, 8, tgExt_None);
 	r.off = 0;
 	return r;
+}
+
+// Whether the compare `in` is x == 0 or x != 0.
+TG_INTERNAL bool a64_is_zero_test(a64Lower *L, tgInstr const *in) {
+	i64 k = 0;
+	tgCond c = (tgCond)in->aux;
+	return in->op == tgOp_ICmp && (c == tgCond_EQ || c == tgCond_NE) &&
+	       a64_is_const(L, in->b, &k) && a64_ext_value(k, tg_type_size(in->type), tgExt_Zero) == 0;
 }
 
 TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
@@ -928,15 +1017,23 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			else               a64_put(L, in->dst, (u8)lr);
 			break;
 		}
+		// the extension after it, if the load does that too
+		u32 dst = in->dst;
+		bool sext = false;
+		if (L->load_ext != NULL) {
+			dst = L->load_ext->dst;
+			sext = L->load_ext->op == tgOp_Sext;
+			L->ext_vreg = in->dst;
+		}
 		tgLowerStored const *st = &L->stored;
 		if (st->valid && st->mem.kind == in->mem.kind && st->mem.base == in->mem.base && st->mem.offset == in->mem.offset &&
 		    st->size == size && st->fp == tg_type_is_float(in->type) && !(in->flags & tgInstrFlag_Volatile)) {
 			if (st->fp) {
 				a64_putf(L, in->dst, st->reg, size);
 			} else {
-				u8 d = a64_dst(L, in->dst, A64_T0);
-				a64_extend(a, false, size, d, st->reg);
-				a64_put(L, in->dst, d);
+				u8 d = a64_dst(L, dst, A64_T0);
+				a64_extend(a, sext, size, d, st->reg);
+				a64_put(L, dst, d);
 			}
 			break;
 		}
@@ -944,10 +1041,10 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			u8 rn = a64_src(L, L->addr_x, A64_TA, 8, tgExt_None);
 			u8 rm = a64_src(L, L->addr_y, A64_T1, 8, tgExt_None);
 			bool fp = tg_type_is_float(in->type);
-			u8 d = fp ? a64_dstf(L, in->dst, A64_F0) : a64_dst(L, in->dst, A64_T0);
-			a64_ldst_reg(a, fp, A64_LDR, size, d, rn, rm);
-			if (fp) a64_putf(L, in->dst, d, size);
-			else    a64_put(L, in->dst, d);
+			u8 d = fp ? a64_dstf(L, dst, A64_F0) : a64_dst(L, dst, A64_T0);
+			a64_ldst_reg(a, fp, sext ? A64_LDRS : A64_LDR, size, d, rn, rm, L->addr_scaled);
+			if (fp) a64_putf(L, dst, d, size);
+			else    a64_put(L, dst, d);
 			break;
 		}
 		a64Addr m = a64_mem(L, in->mem, A64_TA);
@@ -956,9 +1053,9 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			a64_ldr_fp(a, size, d, m.base, m.off);
 			a64_putf(L, in->dst, d, size);
 		} else {
-			u8 d = a64_dst(L, in->dst, A64_T0);
-			a64_ldr(a, size, false, d, m.base, m.off);
-			a64_put(L, in->dst, d);
+			u8 d = a64_dst(L, dst, A64_T0);
+			a64_ldr(a, size, sext, d, m.base, m.off);
+			a64_put(L, dst, d);
 		}
 		break;
 	}
@@ -993,7 +1090,7 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		if (a64_folded_addr(L, in)) {
 			u8 rn = a64_src(L, L->addr_x, A64_TA, 8, tgExt_None);
 			u8 rm = a64_src(L, L->addr_y, A64_T1, 8, tgExt_None);
-			a64_ldst_reg(a, st.fp, A64_STR, size, st.reg, rn, rm);
+			a64_ldst_reg(a, st.fp, A64_STR, size, st.reg, rn, rm, L->addr_scaled);
 		} else {
 			a64Addr m = a64_mem(L, in->mem, A64_TA);
 			if (st.fp) a64_str_fp(a, size, st.reg, m.base, m.off);
@@ -1035,8 +1132,28 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			L->addr_vreg = in->dst;
 			L->addr_x = x;
 			L->addr_y = y;
+			L->addr_scaled = false;
+			if (L->shift_vreg != 0) {
+				L->addr_x = x == L->shift_vreg ? y : x;
+				L->addr_y = L->shift_src;
+				L->addr_scaled = true;
+				L->shift_vreg = 0;
+			}
 			break;
 		}
+		if (L->mul_vreg != 0) {
+			TG_ASSERT(y == L->mul_vreg || (x == L->mul_vreg && in->op == tgOp_Add));
+			u8 rn = a64_src(L, L->mul_a, A64_T0, size, tgExt_None);
+			u8 rm = a64_src(L, L->mul_b, A64_T1, size, tgExt_None);
+			u8 rt = a64_src(L, y == L->mul_vreg ? x : y, A64_T2, size, tgExt_None);
+			u8 rd = a64_dst(L, in->dst, A64_T0);
+			if (in->op == tgOp_Sub) a64_msub(a, rd, rn, rm, rt);
+			else                    a64_madd(a, rd, rn, rm, rt);
+			L->mul_vreg = 0;
+			a64_put(L, in->dst, rd);
+			break;
+		}
+		if (L->bit_vreg != 0 && L->bit_vreg == in->dst) break; // the branch after the next compare tests the bit
 		if (in->op != tgOp_Sub && L->is_const.data[x] && !L->is_const.data[y]) {
 			u32 t = x; x = y; y = t;
 		}
@@ -1047,7 +1164,9 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		u8 ra = a64_src(L, x, A64_T0, size, tgExt_None);
 		i32 enc = -1;
 		if (L->shift_vreg != 0 && y == L->shift_vreg) {
-			a64_alu(a, op, d, ra, a64_src(L, L->shift_src, A64_T1, size, tgExt_None), A64_LSL, L->shift_amt);
+			u8 rb = a64_src(L, L->shift_src, A64_T1, size, tgExt_None);
+			if (L->shift_kind != A64_LSL && size == 4) a64_alu32(a, op, d, ra, rb, L->shift_kind, L->shift_amt);
+			else                                       a64_alu(a, op, d, ra, rb, L->shift_kind, L->shift_amt);
 			L->shift_vreg = 0;
 		} else if ((in->op == tgOp_Add || in->op == tgOp_Sub) && a64_is_const(L, y, &k) && a64_addsub_imm_ok(k)) {
 			a64_addsub_imm(a, in->op == tgOp_Sub, false, d, ra, k);
@@ -1060,6 +1179,7 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		break;
 	}
 	case tgOp_Mul: {
+		if (L->mul_vreg == in->dst) break; // the next add or sub multiplies
 		u8 ra = a64_src(L, in->a, A64_T0, size, tgExt_None);
 		u8 rb = a64_src(L, in->b, A64_T1, size, tgExt_None);
 		u8 d = a64_dst(L, in->dst, A64_T0);
@@ -1088,7 +1208,7 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 	case tgOp_Shl:
 	case tgOp_LShr:
 	case tgOp_AShr: {
-		if (L->shift_vreg == in->dst) break; // the next add or sub shifts its operand
+		if (L->shift_vreg == in->dst) break; // the next instruction shifts its operand
 		a64Shift kind = in->op == tgOp_Shl ? A64_LSL : in->op == tgOp_LShr ? A64_LSR : A64_ASR;
 		// the low bytes of a left shift depend only on the low bytes of its operand
 		tgExtKind ext = in->op == tgOp_AShr ? tgExt_Sign : in->op == tgOp_LShr ? tgExt_Zero : tgExt_None;
@@ -1157,6 +1277,29 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 			a64_compare_result(L, in, cc);
 			break;
 		}
+		if (L->bit_vreg != 0 && in->a == L->bit_vreg) {
+			L->bit_vreg = 0;
+			u8 r = a64_src(L, L->bit_src, A64_T0, size, tgExt_None);
+			L->flags_vreg = in->dst;
+			L->flags_cond = a64_cond_for(c);
+			if (L->far_bits) {
+				a64_tst_imm(a, r, a64_logical_imm(1ull << L->bit_index));
+			} else {
+				L->reg_test = r;
+				L->reg_test_size = 8;
+				L->reg_test_bit = (i32)L->bit_index;
+			}
+			break;
+		}
+		if (L->fuse_branch && a64_is_zero_test(L, in)) {
+			bool whole = size >= 4 || L->clean.data[in->a];
+			L->reg_test = a64_src(L, in->a, A64_T0, size, whole ? tgExt_None : tgExt_Zero);
+			L->reg_test_size = size == 8 ? 8 : 4;
+			L->reg_test_bit = -1;
+			L->flags_vreg = in->dst;
+			L->flags_cond = a64_cond_for(c);
+			break;
+		}
 		tgExtKind ext = a64_cond_is_signed(c) ? tgExt_Sign : tgExt_Zero;
 		u8 ra = a64_src(L, in->a, A64_T0, size, ext);
 		if (a64_is_const(L, in->b, &k) && a64_addsub_imm_ok(a64_ext_value(k, size, ext))) {
@@ -1176,6 +1319,10 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 	}
 	case tgOp_Zext:
 	case tgOp_Sext: {
+		if (L->ext_vreg != 0 && in->a == L->ext_vreg) {
+			L->ext_vreg = 0; // the load before it extended
+			break;
+		}
 		tgType src = (tgType)in->aux;
 		u8 d = a64_dst(L, in->dst, A64_T0);
 		a64_put(L, in->dst, a64_src(L, in->a, d, tg_type_size(src), in->op == tgOp_Sext ? tgExt_Sign : tgExt_Zero));
@@ -1329,12 +1476,22 @@ TG_INTERNAL void a64_lower_instr(a64Lower *L, tgInstr const *in) {
 		i32 f = (i32)in->c;
 		if (in->a == L->flags_vreg) {
 			L->flags_vreg = 0;
-			a64_branch(L, L->flags_cond, -1, t, f);
+			a64Test test = a64_test_flags(L->flags_cond);
+			if (L->reg_test >= 0) {
+				// an EQ test swaps the targets of the test for not zero
+				test = a64_test_reg(L->reg_test, L->reg_test_size, L->reg_test_bit);
+				if (L->flags_cond == A64_EQ) {
+					i32 x = t; t = f; f = x;
+				}
+				L->reg_test = -1;
+			}
+			a64_branch(L, test, t, f);
 		} else if (a64_is_const(L, in->a, &k)) {
 			i32 target = (k & 0xff) ? t : f;
 			if (target != L->next_block) a64_jump(L, target);
 		} else {
-			a64_branch(L, A64_NE, a64_test_bool(L, in->a), t, f);
+			i32 r = a64_test_bool(L, in->a);
+			a64_branch(L, r >= 0 ? a64_test_reg(r, 4, -1) : a64_test_flags(A64_NE), t, f);
 		}
 		break;
 	}
@@ -1669,7 +1826,6 @@ TG_INTERNAL void a64_lower_free(a64Lower *L) {
 	tg_array_free(&L->zx);
 }
 
-// Lowers p, or returns false when a conditional branch cannot reach its target unless `far_branches`.
 // A block that only one jump reaches goes right after the block jumping to it, so the jump becomes
 // a fallthrough: a front end's entry block that jumps to a setup block made last, which jumps back
 // to the body, no longer costs every call two branches. Only the order of the code changes.
@@ -1734,6 +1890,38 @@ TG_INTERNAL void a64_loop_heads(tgProc *p, tgBlockPtrArray const *order, tgBoolA
 	tg_array_free(&pos);
 }
 
+// Whether the and at i only picks one bit for the zero test and branch after it: tbz or tbnz.
+TG_INTERNAL bool a64_can_fold_bit(a64Lower *L, tgBlock *b, isize i, u32 *src, u32 *index) {
+	tgInstr const *in = &b->instrs.data[i];
+	u32 v = in->dst;
+	i64 k = 0;
+	if (!tg_opt_o2(L->p->m) || v == 0 || L->uses.data[v] != 1 || !L->in_block.data[v]) return false;
+	if (a64_is_const(L, in->b, &k))      *src = in->a;
+	else if (a64_is_const(L, in->a, &k)) *src = in->b;
+	else return false;
+	u64 bit = (u64)a64_ext_value(k, tg_type_size(in->type), tgExt_Zero);
+	if (bit == 0 || (bit & (bit - 1)) != 0) return false;
+	isize j = a64_next_code(L, b, i);
+	if (j < 0) return false;
+	tgInstr const *cmp = &b->instrs.data[j];
+	if (!a64_is_zero_test(L, cmp) || cmp->a != v || cmp->type != in->type) return false;
+	isize n = a64_next_code(L, b, j);
+	if (n < 0 || b->instrs.data[n].op != tgOp_Branch || !a64_can_fuse(L, cmp, &b->instrs.data[n])) return false;
+	*index = 0;
+	while (bit >> *index != 1) *index += 1;
+	return true;
+}
+
+// Whether the extension `n` after the load `in` is its only reader: ldrsb, ldrsh, ldrsw, or a
+// load that zero extends anyway.
+TG_INTERNAL bool a64_can_fold_ext(a64Lower *L, tgInstr const *in, tgInstr const *n) {
+	u32 v = in->dst;
+	if (!tg_opt_o2(L->p->m) || v == 0 || L->uses.data[v] != 1 || !L->in_block.data[v]) return false;
+	if (!tg_type_is_int(in->type) || tg_type_size(in->type) >= 8) return false;
+	if (in->mem.kind == tgMem_Local && L->local_reg.data[in->mem.base] >= 0) return false;
+	return (n->op == tgOp_Sext || n->op == tgOp_Zext) && n->a == v && tg_type_size((tgType)n->aux) == tg_type_size(in->type);
+}
+
 // Lowers instruction i of block b, whose code falls through to next_block.
 TG_INTERNAL void a64_lower_at(a64Lower *L, tgBlock *b, isize i, i32 next_block) {
 	tgInstr const *in = &b->instrs.data[i];
@@ -1745,20 +1933,42 @@ TG_INTERNAL void a64_lower_at(a64Lower *L, tgBlock *b, isize i, i32 next_block) 
 	L->next_block = i+1 == b->instrs.count ? next_block : -1;
 	L->fuse = false;
 	L->fold_addr = false;
+	L->fuse_branch = false;
+	L->load_ext = NULL;
 	if (in->op == tgOp_ICmp || in->op == tgOp_FCmp || tg_op_is_ovf(in->op)) {
 		isize j = a64_next_code(L, b, i);
 		L->fuse = j >= 0 && a64_can_fuse(L, in, &b->instrs.data[j]);
-	} else if (in->op == tgOp_Shl) {
+		L->fuse_branch = L->fuse && tg_opt_o2(L->p->m) && b->instrs.data[j].op == tgOp_Branch;
+	} else if (in->op == tgOp_Shl || in->op == tgOp_LShr || in->op == tgOp_AShr) {
 		isize j = a64_next_code(L, b, i);
 		u32 amount = 0;
 		if (j >= 0 && a64_can_fold_shift(L, in, &b->instrs.data[j], &amount)) {
 			L->shift_vreg = in->dst;
 			L->shift_src = in->a;
 			L->shift_amt = amount;
+			L->shift_kind = in->op == tgOp_Shl ? A64_LSL : in->op == tgOp_LShr ? A64_LSR : A64_ASR;
 		}
 	} else if (in->op == tgOp_Add) {
 		isize j = a64_next_code(L, b, i);
-		L->fold_addr = j >= 0 && a64_can_fold_addr(L, in, &b->instrs.data[j]);
+		L->fold_addr = j >= 0 && L->mul_vreg == 0 &&
+		               (a64_can_fold_addr(L, in, &b->instrs.data[j]) || a64_can_fold_scaled(L, in, &b->instrs.data[j]));
+	} else if (in->op == tgOp_Mul) {
+		isize j = a64_next_code(L, b, i);
+		if (j >= 0 && a64_can_fold_mul(L, in, &b->instrs.data[j])) {
+			L->mul_vreg = in->dst;
+			L->mul_a = in->a;
+			L->mul_b = in->b;
+		}
+	} else if (in->op == tgOp_And) {
+		u32 src = 0, index = 0;
+		if (a64_can_fold_bit(L, b, i, &src, &index)) {
+			L->bit_vreg = in->dst;
+			L->bit_src = src;
+			L->bit_index = index;
+		}
+	} else if (in->op == tgOp_Load) {
+		isize j = a64_next_code(L, b, i);
+		if (j >= 0 && a64_can_fold_ext(L, in, &b->instrs.data[j])) L->load_ext = &b->instrs.data[j];
 	}
 	u32 flags = L->flags_vreg;
 	// only the instruction right after a store sees it
@@ -1825,11 +2035,16 @@ TG_INTERNAL void a64_dup_heads(a64Lower *L, tgBlockPtrArray const *order, tgBool
 	}
 }
 
-TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches) {
+// Lowers p, or returns false when a conditional branch cannot reach its target; Lp then holds the
+// longer forms to start over with.
+TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out) {
 	a64Lower L = *Lp;
 	tgProc *p = L.p;
-	L.far_branches = far_branches;
 	L.flags_vreg = 0;
+	L.reg_test = -1;
+	L.mul_vreg = 0;
+	L.bit_vreg = 0;
+	L.ext_vreg = 0;
 	L.shift_vreg = 0;
 	L.addr_vreg = 0;
 	memset(&L.stored, 0, sizeof(L.stored));
@@ -2008,14 +2223,22 @@ TG_INTERNAL bool a64_lower_emit(a64Lower *Lp, tgLowerOut *out, bool far_branches
 		}
 		memset(&L.stored, 0, sizeof(L.stored));
 		TG_ASSERT(L.flags_vreg == 0 && L.shift_vreg == 0 && L.addr_vreg == 0);
+		TG_ASSERT(L.reg_test < 0 && L.mul_vreg == 0 && L.bit_vreg == 0 && L.ext_vreg == 0);
 	}
 	for (isize i = 0; i < L.fixups.count; i++) {
 		a64Fixup const *f = &L.fixups.data[i];
 		tgBlock *target = p->blocks.data[f->block];
 		TG_ASSERT_MSG(target->placed, "jump to an unplaced block");
-		if (!f->imm19) {
-			a64_patch_b(a, f->at, target->code_offset);
-		} else if (!a64_patch_imm19(a, f->at, target->code_offset)) {
+		bool reaches = true;
+		switch (f->kind) {
+		case A64_IMM26: a64_patch_b(a, f->at, target->code_offset); break;
+		case A64_IMM19: reaches = a64_patch_imm19(a, f->at, target->code_offset); break;
+		case A64_IMM14: reaches = a64_patch_imm14(a, f->at, target->code_offset); break;
+		}
+		if (!reaches) {
+			// tst and b.cond reach further than tbz, so only they give way at first
+			Lp->far_bits = true;
+			Lp->far_branches = f->kind == A64_IMM19;
 			Lp->fixups = L.fixups;
 			tg_array_free(&order);
 			tg_array_free(&head);
@@ -2093,15 +2316,12 @@ TG_INTERNAL void a64_lower_proc(tgProc *p, tgLowerOut *out) {
 
 	a64_lower_layout(&L);
 	if (p->fail_reason != NULL) return;
-	if (!a64_lower_emit(&L, out, false)) {
-		// a conditional branch is out of range: start over with ones that reach anywhere
+	while (!a64_lower_emit(&L, out)) {
+		// a conditional branch is out of range: start over with ones that reach further
 		out->text.count = 0;
 		out->relocs.count = 0;
 		out->lines.count = 0;
 		out->pending.count = 0;
-		bool ok = a64_lower_emit(&L, out, true);
-		TG_ASSERT(ok);
-		(void)ok;
 	}
 	a64_lower_free(&L);
 }

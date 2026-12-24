@@ -327,6 +327,143 @@ static void write_failures(tyg_output output, const char *good) {
 	tyg_module_free(m);
 }
 
+/* Every level makes a module, for an object and for C; any other value is refused. */
+static void opt_levels(void) {
+	static const tyg_opt good[] = {TYG_OPT_DEFAULT, TYG_OPT_FAST, TYG_OPT_O1, TYG_OPT_O2, TYG_OPT_O3};
+	static const tyg_opt bad[] = {(tyg_opt)-1, (tyg_opt)4, (tyg_opt)99};
+	static const tyg_output outputs[] = {TYG_OUTPUT_OBJECT, TYG_OUTPUT_C};
+	CHECK(TYG_OPT_DEFAULT == 0 && TYG_OPT_FAST == 1 && TYG_OPT_O1 == 0 && TYG_OPT_O2 == 2 && TYG_OPT_O3 == 3);
+	for (int o = 0; o < 2; o++) {
+		tyg_target t = {TYG_ARCH_X64, TYG_OS_LINUX, 0, TYG_DEBUG_NONE, outputs[o], 0, TYG_OPT_DEFAULT};
+		for (size_t i = 0; i < sizeof(good)/sizeof(good[0]); i++) {
+			const uint8_t *bytes = NULL;
+			size_t size = 0;
+			t.opt = good[i];
+			tyg_module *m = tyg_module_new(t, "limits.c");
+			CHECK(m != NULL);
+			if (m == NULL) continue;
+			define_empty(m, "f", 0);
+			CHECK(tyg_module_emit(m, &bytes, &size) == 0 && size > 0);
+			tyg_module_free(m);
+		}
+		for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
+			t.opt = bad[i];
+			tyg_module *m = tyg_module_new(t, "limits.c");
+			CHECK(m == NULL);
+			tyg_module_free(m);
+		}
+	}
+}
+
+/* The value and section of a symbol in an ELF64 object: 1 when it has the symbol, defined. */
+static int elf_symbol(const uint8_t *o, size_t size, const char *name, uint64_t *value, uint16_t *section) {
+	uint64_t shoff;
+	uint16_t shnum;
+	if (size < 64) return 0;
+	memcpy(&shoff, o + 40, 8);
+	memcpy(&shnum, o + 60, 2);
+	for (uint16_t i = 0; i < shnum; i++) {
+		const uint8_t *sh = o + shoff + 64u*i;
+		uint32_t type, link;
+		uint64_t at, bytes, names;
+		memcpy(&type, sh + 4, 4);
+		if (type != 2) continue; /* SHT_SYMTAB */
+		memcpy(&at, sh + 24, 8);
+		memcpy(&bytes, sh + 32, 8);
+		memcpy(&link, sh + 40, 4);
+		memcpy(&names, o + shoff + 64u*link + 24, 8);
+		for (uint64_t s = at; s < at + bytes; s += 24) {
+			uint32_t n;
+			memcpy(&n, o + s, 4);
+			if (strcmp((const char *)o + names + n, name) != 0) continue;
+			memcpy(section, o + s + 6, 2);
+			memcpy(value, o + s + 8, 8);
+			return *section != 0;
+		}
+	}
+	return 0;
+}
+
+/* int64_t name(int64_t x) { return callee(x) + k; }, or x + k without a callee */
+static int define_add(tyg_module *m, const char *name, const char *callee, int64_t k) {
+	const tyg_type *i64 = tyg_type_scalar(m, TYG_I64);
+	tyg_sig *sig = tyg_sig_new(m, i64, &i64, 1, 0);
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, name, TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
+	tyg_val v;
+	CHECK(p != NULL);
+	if (p == NULL) return 1;
+	v = tyg_param(p, 0);
+	if (callee != NULL) {
+		tyg_arg a = tyg_arg_val(v);
+		v = tyg_call(p, sig, tyg_direct(tyg_symbol(m, callee, TYG_SYM_FUNC | TYG_SYM_GLOBAL)), &a, 1, NULL, NULL);
+	}
+	tyg_ret(p, tyg_bin(p, TYG_ADD, v, tyg_iconst(p, TYG_I64, k)));
+	return tyg_proc_end(p);
+}
+
+/* O3 lowers the procedures when the object is written: what tyg_proc_end promises must hold
+ * before that, and the module must go on after it. */
+static void o3_lifecycle(void) {
+	const tyg_target t = {TYG_ARCH_X64, TYG_OS_LINUX, 0, TYG_DEBUG_DEFAULT, TYG_OUTPUT_OBJECT, 0, TYG_OPT_O3};
+	const uint8_t *bytes = NULL;
+	uint8_t *copy = NULL;
+	size_t size = 0, first = 0;
+	uint64_t at[3] = {0, 0, 0};
+	uint16_t in[3] = {0, 0, 0};
+	tyg_proc *p;
+	tyg_module *m = tyg_module_new(t, "limits.c");
+	CHECK(m != NULL);
+	if (m == NULL) return;
+
+	/* a caller before its callee, and an alias of a procedure that is still queued */
+	CHECK(define_add(m, "caller", "callee", 1) == 0);
+	CHECK(define_add(m, "callee", NULL, 2) == 0);
+	CHECK(tyg_alias(m, tyg_symbol(m, "other", TYG_SYM_FUNC | TYG_SYM_GLOBAL), tyg_symbol(m, "callee", 0)) == 0);
+
+	/* a duplicate and a frame past the limit fail at once; the frame's name can be used again */
+	CHECK(define_add(m, "callee", NULL, 3) != 0);
+	CHECK(has_text(tyg_error(m), "already defined"));
+	tyg_error_clear(m);
+	p = define_empty(m, "retried", 1);
+	if (p != NULL) {
+		tyg_local_new(p, (int64_t)1 << 31, 8);
+		CHECK(tyg_proc_end(p) != 0);
+		CHECK(has_text(tyg_error(m), "stack frame too large"));
+	}
+	tyg_error_clear(m);
+	CHECK(define_add(m, "retried", NULL, 4) == 0);
+
+	/* two emits give the same bytes */
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0 && size > 0);
+	CHECK(elf_symbol(bytes, size, "callee", &at[0], &in[0]) && elf_symbol(bytes, size, "other", &at[1], &in[1]));
+	CHECK(at[0] == at[1] && in[0] == in[1]);
+	CHECK(elf_symbol(bytes, size, "caller", &at[2], &in[2]) && at[2] != at[0] && in[2] == in[0]);
+	CHECK(elf_symbol(bytes, size, "retried", &at[2], &in[2]));
+	first = size;
+	copy = malloc(size);
+	CHECK(copy != NULL);
+	if (copy != NULL) memcpy(copy, bytes, size);
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0 && size == first);
+	if (copy != NULL && size == first) CHECK(memcmp(copy, bytes, size) == 0);
+	free(copy);
+
+	/* a procedure after an emit joins the ones already written, and cannot replace one */
+	CHECK(define_add(m, "callee", NULL, 5) != 0);
+	CHECK(define_add(m, "late", "callee", 6) == 0);
+	CHECK(tyg_module_emit(m, &bytes, &size) == 0 && size > first);
+	CHECK(elf_symbol(bytes, size, "late", &at[2], &in[2]) && at[2] > at[0]);
+	CHECK(elf_symbol(bytes, size, "callee", &at[1], &in[1]) && at[1] == at[0]);
+	tyg_module_free(m);
+
+	/* freed with procedures queued and no emit: a leak checker sees what is left */
+	m = tyg_module_new(t, "limits.c");
+	CHECK(m != NULL);
+	if (m == NULL) return;
+	CHECK(define_add(m, "caller", "callee", 1) == 0);
+	CHECK(define_add(m, "callee", NULL, 2) == 0);
+	tyg_module_free(m);
+}
+
 /* usage: limits [object-path c-path]. The two paths are fresh files the write checks create and
  * remove; test/run.sh and test/run.bat pass names in their own build output directory. */
 int main(int argc, char **argv) {
@@ -337,6 +474,8 @@ int main(int argc, char **argv) {
 	data_sum();
 	ghost_section();
 	macho_mod_funcs();
+	opt_levels();
+	o3_lifecycle();
 	emit_while_open(TYG_OUTPUT_OBJECT);
 	emit_while_open(TYG_OUTPUT_C);
 	write_failures(TYG_OUTPUT_OBJECT, argc > 1 ? argv[1] : NULL);

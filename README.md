@@ -47,7 +47,7 @@ tinygen is a single translation unit. `src/tinygen.c` includes every other file 
 cc -std=c99 -O2 -Iinclude -c src/tinygen.c -o tinygen.o
 ```
 
-Or `make` (builds `build/tinygen.o` and `build/libtinygen.a`), `make test`, `make bench`, `make examples`, `make clean`.
+Or `make` (builds `build/tinygen.o` and `build/libtinygen.a`), `make test`, `make bench`, `make bench-opt`, `make examples`, `make clean`.
 
 To install the library, the header and a `tinygen.pc` file (`PREFIX` defaults to `/usr/local`; `DESTDIR` is honoured), then build against it with pkg-config:
 
@@ -174,13 +174,30 @@ cc -std=c99 -O2 hello.tg.c -o hello &&
 
 ---
 
+## Optimization Levels
+
+`tyg_target.opt` sets how hard native output works on the code. The C output ignores it.
+
+| Level | What it does |
+|-------|--------------|
+| `TYG_OPT_FAST` | Compiles quickest, into larger and slower code: only values that live in one block stay in registers. |
+| `TYG_OPT_DEFAULT`, `TYG_OPT_O1` | Cheap local optimizations, with register allocation over the whole procedure. |
+| `TYG_OPT_O2` | Also reuses values and folds branches across blocks, splits small aggregates into scalars, and moves invariant code out of loops. |
+| `TYG_OPT_O3` | Also inlines small procedures of the module and unrolls small counted loops. It never reorders floating point operations. |
+
+At `TYG_OPT_O3`, `tyg_proc_end` checks and keeps the procedure, and `tyg_module_emit` or `tyg_module_write` generates the code. The module holds all its procedures in memory until then. A global symbol is inlined only when no other object can replace it: it is hidden or protected, or the target is not `pic`. A weak symbol never is.
+
+`make bench-opt` (`test/bench_opt_run.sh`) compares the levels with GCC and Clang, in compile time and in run time, and checks that every kernel gives GCC's result.
+
+---
+
 ## API Overview
 
 Everything lives in [`include/tinygen.h`](include/tinygen.h).
 
 | Area | Key APIs |
 |------|----------|
-| **Modules & Targets** | `tyg_host_target`, `tyg_c_target`, `tyg_module_new`, `tyg_module_language`, `tyg_module_write`, `tyg_module_emit`, `tyg_module_trace`, `tyg_module_free`, `tyg_target.opt` (`TYG_OPT_FAST`: quicker to compile, slower code) |
+| **Modules & Targets** | `tyg_host_target`, `tyg_c_target`, `tyg_module_new`, `tyg_module_language`, `tyg_module_write`, `tyg_module_emit`, `tyg_module_trace`, `tyg_module_free`, `tyg_target.opt` (see Optimization Levels) |
 | **Errors & Diagnostics** | `tyg_error` (recorded diagnostic), `tyg_proc_end` (reports deferred procedure failures), `tyg_error_clear`, `tyg_proc_abort`, `tyg_proc_dump` (human-readable IR dump), `tyg_target.verify_ir` (runtime IR verification) |
 | **Symbols & Data** | `tyg_symbol`, `tyg_symbol_local` (unique private symbols), `tyg_data` + `tyg_data_reloc`, structured `tyg_data_begin` / `tyg_data_bytes` / `tyg_data_zero` / `tyg_data_ptr` / `tyg_data_end`, `tyg_data_named`, `tyg_alias`, `tyg_common`, `tyg_symbol_add_flags`, `tyg_symbol_prototype`, `tyg_c_header` |
 | **Unified Types** | `tyg_type_scalar`, `tyg_type_int`, `tyg_type_ptr`, `tyg_type_ptr_to`, `tyg_type_array`, `tyg_type_record`, `tyg_type_record_begin`/`member`/`bitfield`/`record_complete`, `tyg_type_enum`/`enumerator`, `tyg_type_typedef`, `tyg_type_const`/`volatile`, `tyg_type_func`, `tyg_type_void`, `tyg_type_base`, `tyg_type_name`, `tyg_type_size`/`align`, `tyg_va_list_size`/`align`, `tyg_sig_new`, `tyg_sig_read_only`, `tyg_sig_noalias` |

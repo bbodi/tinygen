@@ -98,10 +98,23 @@ typedef enum tyg_debug_format {
 	TYG_DEBUG_DWARF   = 2,
 } tyg_debug_format;
 
-/* How hard tyg_proc_end works on the code. FAST compiles quicker into larger, slower code: it
- * skips IR passes and keeps only the values that live in one block in registers. The C output
- * ignores it. */
-typedef enum tyg_opt { TYG_OPT_DEFAULT = 0, TYG_OPT_FAST } tyg_opt;
+/* How hard tyg_proc_end works on the code. The C output accepts every level and ignores it.
+ * DEFAULT, O1: the cheap, local optimizations described at the top of this file.
+ * FAST: compiles quicker into larger, slower code: it skips IR passes and keeps only the
+ *       values that live in one block in registers.
+ * O2:   faster code for about twice the compile time: it reuses values and folds branches across
+ *       blocks, splits small aggregates into scalars and moves invariant code out of loops.
+ * O3:   everything in O2, and it inlines small procedures of the module and unrolls small counted
+ *       loops. tyg_proc_end only checks and keeps the procedure; tyg_module_emit or
+ *       tyg_module_write generates the code, so most of the time and memory goes there.
+ * tyg_module_new returns NULL for any other value. */
+typedef enum tyg_opt {
+	TYG_OPT_DEFAULT = 0,
+	TYG_OPT_FAST    = 1,
+	TYG_OPT_O1      = TYG_OPT_DEFAULT,
+	TYG_OPT_O2      = 2,
+	TYG_OPT_O3      = 3,
+} tyg_opt;
 
 typedef struct tyg_target {
 	tyg_arch         arch;

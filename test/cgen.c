@@ -1664,7 +1664,7 @@ int main(int argc, char **argv) {
 		size_t i = 0;
 		while (i < sizeof(targets) / sizeof(targets[0]) && strcmp(target + 2 * c_for, targets[i].name) != 0) i++;
 		if (i == sizeof(targets) / sizeof(targets[0])) {
-			fprintf(stderr, "usage: cgen out [c|linux-x64|linux-arm64|macos-arm64|macos-x64|windows|c-<target>] [fast]\n");
+			fprintf(stderr, "usage: cgen out [c|linux-x64|linux-arm64|macos-arm64|macos-x64|windows|c-<target>] [fast|o2|o3]\n");
 			return 2;
 		}
 		t.arch = targets[i].arch;
@@ -1673,7 +1673,11 @@ int main(int argc, char **argv) {
 		t.debug_info = TYG_DEBUG_DEFAULT;
 		t.output = c_for ? TYG_OUTPUT_C : TYG_OUTPUT_OBJECT;
 	}
-	for (int i = 3; i < argc; i++) if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST; // run.sh: the host's object once more
+	for (int i = 3; i < argc; i++) { // run.sh: the host's object once more
+		if (strcmp(argv[i], "fast") == 0) t.opt = TYG_OPT_FAST;
+		if (strcmp(argv[i], "o2") == 0) t.opt = TYG_OPT_O2;
+		if (strcmp(argv[i], "o3") == 0) t.opt = TYG_OPT_O3;
+	}
 	module_target = t;
 	m = tyg_module_new(t, "cgen.tg");
 	if (!m) { fprintf(stderr, "no module\n"); return 1; }

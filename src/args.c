@@ -226,6 +226,7 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 	i32 sse_count;
 	tgCall call;
 	tgInstr ci;
+	tgO3Call *o3 = NULL;
 
 	memset(&call_args, 0, sizeof(call_args));
 	memset(&call_rets, 0, sizeof(call_rets));
@@ -243,6 +244,16 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 		} else {
 			result_mem = *result;
 		}
+	}
+
+	if (tg_o3_defers(p->m)) {
+		o3 = tg_alloc_item(tg_proc_arena(p), tgO3Call);
+		o3->abi = abi;
+		o3->ret = has_result ? ret_type : NULL;
+		o3->args = tg_alloc_items(tg_proc_arena(p), tgArgValue, arg_count + 1);
+		o3->count = (i32)arg_count;
+		o3->result = result_mem;
+		for (isize i = 0; i < arg_count; i++) o3->args[i] = args[i];
 	}
 
 	if (abi->has_sret) {
@@ -278,6 +289,7 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 				if (v->val != 0) tg_store(p, p->vregs.data[v->val], m, v->val);
 				else tg_memcopy(p, m, v->mem, v->type->size);
 				tg_add_ptr_arg(p, &call_args, abi, arg, tg_lea_mem(p, m), 0);
+				if (o3 != NULL) o3->args[param_index].mem = m;
 			}
 			break;
 		}
@@ -378,6 +390,7 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 	call.stack_size = stack_size;
 	call.sse_count = sse_count;
 	call.returns_twice = (flags & TYG_SIG_RETURNS_TWICE) != 0;
+	call.o3 = o3;
 	if (abi->has_sret) call.sret_local = result_mem.kind == tgMem_Local ? (i32)result_mem.base + 1 : -1;
 	tg_array_add(&p->calls, call);
 
@@ -454,6 +467,14 @@ TG_INTERNAL void tg_emit_ret(tgProc *p, bool has_value, u32 val, tgMem direct_re
 	c.target_sym = -1;
 	tg_slice_from_array(tg_proc_arena(p), tgCallArgSlice, &args, &c.args);
 	c.sse_count = -1;
+	if (tg_o3_defers(p->m)) {
+		c.o3 = tg_alloc_item(tg_proc_arena(p), tgO3Call);
+		c.o3->args = tg_alloc_item(tg_proc_arena(p), tgArgValue);
+		c.o3->count = has_value ? 1 : 0;
+		c.o3->args[0].val = val;
+		c.o3->args[0].mem = direct_result;
+		c.o3->args[0].type = p->sig->ret;
+	}
 	tg_array_add(&p->calls, c);
 	i = tg_instr(tgOp_Ret);
 	i.imm = p->calls.count-1;
@@ -567,6 +588,7 @@ TG_INTERNAL void tg_begin_params(tgProc *p) {
 		tgAbiArg const *arg = &abi->params.data[param_index];
 		tgMem m;
 		i32 i;
+		i32 home = -1;
 		memset(&m, 0, sizeof(m));
 		switch (arg->kind) {
 		case tgArg_Ignore: {
@@ -601,7 +623,7 @@ TG_INTERNAL void tg_begin_params(tgProc *p) {
 			}
 			{
 				// the caller passes a copy, which the procedure may write
-				i32 l = tg_param_ptr_local(p, abi, arg, 0);
+				i32 l = home = tg_param_ptr_local(p, abi, arg, 0);
 				m = tg_mem(tgMem_Reg, tg_load(p, tgType_I64, tg_mem(tgMem_Local, (u32)l, 0)), 0);
 			}
 			break;
@@ -617,6 +639,10 @@ TG_INTERNAL void tg_begin_params(tgProc *p) {
 			tgType st = tg_t_scalar(type);
 			u32 v = st != tgType_None ? tg_load(p, st, m) : tg_lea_mem(p, m);
 			tg_array_add(&p->param_vals, v);
+		}
+		if (tg_o3_defers(p->m)) {
+			if (arg->kind != tgArg_Indirect) home = (i32)m.base;
+			tg_array_add(&p->param_locals, home);
 		}
 	}
 

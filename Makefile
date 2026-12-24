@@ -3,6 +3,7 @@
 #   make             build/tinygen.o and build/libtinygen.a
 #   make test        test/run.sh (TEST_ARGS="--docker" etc. passes flags through)
 #   make bench       build and run the benchmark on the host target
+#   make bench-opt   compare the opt levels with gcc and clang, compile time and run time
 #   make examples    build and run examples/hello.c and examples/add.c (LDFLAGS=-fuse-ld=lld picks the linker)
 #   make install     install lib, header and tinygen.pc under PREFIX (honours DESTDIR)
 #   make uninstall   remove what install put there
@@ -37,7 +38,7 @@ HOST_Linux-x86_64  := linux-x64
 HOST_Linux-aarch64 := linux-arm64
 BENCH_ARGS   ?= 40000 50000
 
-.PHONY: all lib test bench examples install uninstall clean
+.PHONY: all lib test bench bench-opt examples install uninstall clean
 
 all: lib
 
@@ -60,6 +61,9 @@ test:
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench $(BUILD)/bench.o $(BENCH_TARGET) $(BENCH_ARGS)
+
+bench-opt:
+	sh test/bench_opt_run.sh
 
 # hello_gen writes hello.o, which is linked and run; add_gen writes add.o for add_main.c
 examples: $(BUILD)/libtinygen.a

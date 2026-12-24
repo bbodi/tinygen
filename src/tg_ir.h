@@ -490,6 +490,16 @@ typedef struct tgCCall {
 	i32                count;
 } tgCCall;
 
+// O3: what the inliner needs of a call besides its lowered args and rets. For a tgOp_Ret it holds
+// the returned value as the one argument, or none.
+typedef struct tgO3Call {
+	tgAbiFunc *      abi;       // the call's
+	tyg_type const * ret;       // the result's type, NULL when there is none
+	tgArgValue *     args;      // an aggregate the abi passes by pointer names the copy the call makes
+	i32              count;
+	tgMem            result;    // where the result goes
+} tgO3Call;
+
 typedef struct tgCall {
 	u32             target_vreg; // 0 if direct
 	i32             target_sym;  // -1 if indirect
@@ -501,6 +511,7 @@ typedef struct tgCall {
 	bool            returns_twice; // setjmp: nothing stays in a register across the call
 	i32             sret_local; // hidden result: 1 + destination local, -1 for an indirect destination, 0 otherwise
 	tgCCall const * c;           // C output, else NULL; an aggregate result goes to rets[0].dst
+	tgO3Call *      o3;          // O3, else NULL; stale once a pass has changed the procedure
 } tgCall;
 
 TG_ARRAY(tgCallArray, tgCall);
@@ -735,6 +746,7 @@ struct tyg_proc {
 	tgParamInArray    params_in;
 
 	tgU32Array        param_vals;  // per parameter: its vreg, or a pointer vreg to its memory
+	tgI32Array        param_locals; // O3, per parameter: the local that receives it, or its pointer; -1 for one in parts
 	i32                sret_local;  // the local holding the hidden result pointer, or -1
 	i32                va_save_local; // variadic: the register save area, or -1
 	i32                call_align;    // the alignment the calls' stack arguments need past 16, or 0
@@ -974,6 +986,23 @@ TG_ARRAY(tgNamedSectionArray, tgNamedSection);
 // Module
 ////////////////////////////////////////////////////////////////
 
+// O3: a procedure waiting for tg_o3_flush, packed in the module's o3_arena.
+typedef struct tgO3Info { u32 v; tgVregInfo info; } tgO3Info;
+typedef struct tgO3Proc {
+	tgProc     p;           // its arrays hold what the placed blocks need, without spare room
+	i32        block_count; // p.blocks holds the placed ones only
+	tgO3Info * infos;       // the vregs whose info says more than their type or constant
+	i32        info_count;
+	tgI32Slice callees;     // the procedures it calls directly, by symbol
+	i32        cost;        // instructions that make code
+	i64        local_bytes;
+	bool       can_inline;  // its body may be copied into a caller
+	bool       takes_calls; // calls may be replaced by bodies in it
+	bool       recursive;   // it calls itself
+	u8         state;       // tg_o3_flush: 0 not seen, 1 on the walk's stack, 2 done
+} tgO3Proc;
+TG_ARRAY(tgO3ProcArray, tgO3Proc);
+
 struct tyg_module {
 	tyg_target          target;
 	tgString           source_name;
@@ -1006,6 +1035,10 @@ struct tyg_module {
 
 	tgProc *           proc;      // the procedure being built, or NULL
 	tgArena            proc_arena;
+
+	// O3: the procedures tyg_proc_end put off until the object is written
+	tgO3ProcArray      o3_procs;
+	tgArena            o3_arena;
 
 	// C output (cgen.c)
 	tgSigPtrArray      c_sigs;     // per symbol: the first signature it was defined or called with, or NULL
@@ -1051,6 +1084,9 @@ TG_INTERNAL bool tg_is_pic(tgModule const *m)          { return m->target.pic !=
 TG_INTERNAL bool tg_debug_info(tgModule const *m)      { return m->target.debug_info != 0; }
 TG_INTERNAL bool tg_is_c_output(tgModule const *m)     { return m->target.output == TYG_OUTPUT_C; }
 TG_INTERNAL bool tg_opt_fast(tgModule const *m)        { return m->target.opt == TYG_OPT_FAST; }
+TG_INTERNAL bool tg_opt_o2(tgModule const *m)          { return m->target.opt == TYG_OPT_O2 || m->target.opt == TYG_OPT_O3; } // O3 includes O2
+TG_INTERNAL bool tg_opt_o3(tgModule const *m)          { return m->target.opt == TYG_OPT_O3; }
+TG_INTERNAL bool tg_o3_defers(tgModule const *m)       { return tg_opt_o3(m) && !tg_is_c_output(m); }
 TG_INTERNAL bool tg_debug_codeview(tgModule const *m)  { return tg_is_windows(m) && tg_debug_info(m) && m->target.debug_info != TYG_DEBUG_DWARF; }
 TG_INTERNAL tgArena *tg_proc_arena(tgProc *p)          { return &p->m->proc_arena; }
 
