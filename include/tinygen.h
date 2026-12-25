@@ -107,6 +107,8 @@ typedef enum tyg_debug_format {
  * O3:   everything in O2, and it inlines small procedures of the module and unrolls small counted
  *       loops. tyg_proc_end only checks and keeps the procedure; tyg_module_emit or
  *       tyg_module_write generates the code, so most of the time and memory goes there.
+ *       tyg_proc_end checks an upper bound of the stack frame, so a frame just below the 1 GiB
+ *       limit, which the other levels accept, may be refused.
  * tyg_module_new returns NULL for any other value. */
 typedef enum tyg_opt {
 	TYG_OPT_DEFAULT = 0,

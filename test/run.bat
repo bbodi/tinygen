@@ -1,14 +1,14 @@
 @echo off
 rem Builds the test generators with MSVC (warnings are errors), emits the Windows objects, the
-rem objects of the other targets and the C output, and links and runs smoke, abi, cgen, coverage
-rem and frame against them at /Od and /O2. Run it from the repository root; it calls
+rem objects of the other targets and the C output, and links and runs smoke, abi, cgen, coverage,
+rem frame and opt against them at /Od and /O2. Run it from the repository root; it calls
 rem vcvars64.bat itself when cl is not on the path. The outputs go to build\msvc.
 rem
 rem   test\run.bat            with MSVC's cl and link
 rem   test\run.bat clang-cl   with LLVM's clang-cl, outputs in build\clang-cl
 rem
-rem limits and unsupported run on their own; frame and coverage have their objects and mains
-rem like the others (frame has no C output). grow.c is not here: it forks, so it is POSIX only.
+rem limits and unsupported run on their own; frame, coverage and opt have their objects and mains
+rem like the others (frame and opt have no C output). grow.c is not here: it forks, so it is POSIX only.
 rem
 rem cl's C has no weak or common symbols, so smoke-c.c is built with TG_SMOKE_C: smoke.c leaves
 rem them out of its C output under cl, and smoke_main.c leaves out the check that needs them.
@@ -32,7 +32,7 @@ if not exist "%O%" mkdir "%O%"
 set failed=0
 
 echo building the generators
-for %%t in (smoke abi cgen frame coverage) do (
+for %%t in (smoke abi cgen frame coverage opt) do (
 	"%CC%" /nologo /std:c11 /W3 /WX /DTG_CHECK_IR /Iinclude test\%%t.c src\tinygen.c "/Fo%O%\\" "/Fe:%O%\%%t.exe" || exit /b 1
 )
 "%CC%" /nologo /std:c11 /O2 /W3 /WX /DTG_CHECK_IR /Iinclude test\bench.c src\tinygen.c "/Fo%O%\\" "/Fe:%O%\bench.exe" || exit /b 1
@@ -49,35 +49,44 @@ for %%t in (smoke abi cgen coverage) do (
 )
 "%O%\smoke.exe" "%O%\smoke-dwarf.obj" windows-dwarf || call :fail emit smoke-dwarf
 "%O%\frame.exe" "%O%\frame.obj" windows || call :fail emit frame
+"%O%\opt.exe" "%O%\opt.obj" windows || call :fail emit opt
 "%O%\bench.exe" "%O%\bench.obj" windows 2000 2000 >nul || call :fail emit bench
 rem the objects once more with TYG_OPT_FAST
 for %%t in (smoke abi cgen coverage) do (
 	"%O%\%%t.exe" "%O%\%%t-fast.obj" windows fast || call :fail emit %%t-fast
 )
 "%O%\frame.exe" "%O%\frame-fast.obj" windows fast || call :fail emit frame-fast
+"%O%\opt.exe" "%O%\opt-fast.obj" windows fast || call :fail emit opt-fast
 "%O%\bench.exe" "%O%\bench-fast.obj" windows 2000 2000 fast >nul || call :fail emit bench-fast
+rem and with TYG_OPT_O2 and TYG_OPT_O3; abi without PIC too, where O3 inlines global procedures
+for %%l in (o2 o3) do (
+	for %%t in (smoke abi cgen coverage frame opt) do "%O%\%%t.exe" "%O%\%%t-%%l.obj" windows %%l || call :fail emit %%t-%%l
+	"%O%\smoke.exe" "%O%\smoke-dwarf-%%l.obj" windows-dwarf %%l || call :fail emit smoke-dwarf-%%l
+	"%O%\abi.exe" "%O%\abi-nopic-%%l.obj" windows nopic %%l || call :fail emit abi-nopic-%%l
+	"%O%\bench.exe" "%O%\bench-%%l.obj" windows 2000 2000 %%l >nul || call :fail emit bench-%%l
+)
 rem the objects of the other targets: only the generators run on them
-for %%t in (smoke abi coverage frame) do (
+for %%t in (smoke abi coverage frame opt) do (
 	for %%x in (%XT%) do "%O%\%%t.exe" "%O%\%%t-%%x.o" %%x || call :fail emit %%t-%%x
 )
 for %%x in (%XT%) do "%O%\bench.exe" "%O%\bench-%%x.o" %%x 2000 2000 >nul || call :fail emit bench-%%x
+for %%l in (o2 o3) do (
+	for %%x in (%XT%) do (
+		for %%t in (smoke abi coverage opt) do "%O%\%%t.exe" "%O%\%%t-%%x-%%l.o" %%x %%l || call :fail emit %%t-%%x-%%l
+		"%O%\bench.exe" "%O%\bench-%%x-%%l.o" %%x 2000 2000 %%l >nul || call :fail emit bench-%%x-%%l
+	)
+)
 rem an undefined symbol nothing refers to stays out of the object, like a C compiler's unused extern
-for %%o in (smoke smoke-fast smoke-dwarf) do (
+for %%o in (smoke smoke-fast smoke-o2 smoke-o3 smoke-dwarf smoke-dwarf-o2 smoke-dwarf-o3) do (
 	if not exist "%O%\%%o.obj" (call :fail %%o.obj missing) else (findstr /m tg_unused_extern "%O%\%%o.obj" >nul && call :fail %%o.obj lists an unused extern)
 )
 "%O%\bench.exe" "%O%\bench-c.c" c 2000 2000 >nul || call :fail emit bench-c
 
 echo running the tests against the objects
-call :run smoke smoke
-call :run abi abi
-call :run cgen cgen
-call :run coverage coverage
-call :run frame frame
-call :run smoke smoke-fast
-call :run abi abi-fast
-call :run cgen cgen-fast
-call :run coverage coverage-fast
-call :run frame frame-fast
+for %%t in (smoke abi cgen coverage frame opt) do (
+	call :run %%t %%t
+	for %%l in (fast o2 o3) do call :run %%t %%t-%%l
+)
 
 echo running the tests against the C output
 for %%o in (Od O2) do (

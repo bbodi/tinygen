@@ -298,8 +298,9 @@ TG_INTERNAL i64 tg__o3_frame_bound(tgProc const *p) {
 	return low + 8*p->vregs.count + tg_round_up(args, tg_max(16, p->call_align)) + 512;
 }
 
-// Packs the finished p for tg_o3_flush. False when its frame is too large, with p->fail_reason set.
-TG_INTERNAL bool tg_o3_queue(tgProc *p) {
+// Packs the finished p for tg_o3_flush. had_func: its symbol was a function's before p defined it.
+// False when its frame is too large, with p->fail_reason set.
+TG_INTERNAL bool tg_o3_queue(tgProc *p, bool had_func) {
 	tgModule *m = p->m;
 	if (tg__o3_frame_bound(p) > TG_MAX_FRAME) {
 		tg_fail(p, "stack frame too large");
@@ -308,6 +309,7 @@ TG_INTERNAL bool tg_o3_queue(tgProc *p) {
 	tgO3Proc q;
 	TG_STAGE(m, "tinygen: o3 pack");
 	tg__o3_pack(p, &q);
+	q.had_func = had_func;
 	tg_array_add(&m->o3_procs, q);
 	TG_STAGE_END(m);
 	return true;
@@ -354,7 +356,7 @@ TG_INTERNAL bool tg__o3_same_shape(tyg_type const *x, tyg_type const *y) {
 TG_INTERNAL bool tg__o3_fits(tgO3Call const *c, tgO3Proc const *q) {
 	tyg_sig const *sig = q->p.sig;
 	tgAbiFunc const *x = c->abi, *y = q->p.abi;
-	if (x->c_vararg || c->count != sig->count || x->params.count != y->params.count) return false;
+	if (x == NULL || x->c_vararg || c->count != sig->count || x->params.count != y->params.count) return false;
 	if (x->has_sret != y->has_sret || x->ret.kind != y->ret.kind || !tg__o3_same_shape(c->ret, sig->ret)) return false;
 	for (i32 i = 0; i < c->count; i++) {
 		if (!tg__o3_same_shape(c->args[i].type, sig->params[i]) || x->params.data[i].kind != y->params.data[i].kind) return false;
@@ -620,14 +622,16 @@ TG_INTERNAL void tg__o3_inline_proc(tgModule *m, tgO3Proc *q, i32 const *by_sym)
 	for (isize i = 0; i < I.p->order.count; i++) tg__o3_inline_block(&I, I.p->order.data[i], NULL, 0, NULL);
 	if (!I.changed) return;
 	I.p->order = I.order;
-	// a store that a callee made through a pointer is now a store of this procedure's own
-	for (isize i = 0; i < I.p->locals.count; i++) {
-		if (I.p->locals.data[i].aliasing == TYG_LOCAL_CALL_BORROWED) I.p->locals.data[i].aliasing = 0;
-	}
+	// a store that a callee made through a pointer, its result's too, is now a store of this
+	// procedure's own, which neither guarantee allows
+	for (isize i = 0; i < I.p->locals.count; i++) I.p->locals.data[i].aliasing = 0;
+	I.p->has_local_aliasing = false;
 	TG_CHECK_IR_AFTER(I.p, "tg__o3_inline_proc");
 	u8 state = q->state;
+	bool had_func = q->had_func;
 	tg__o3_pack(I.p, q);
 	q->state = state;
+	q->had_func = had_func;
 }
 
 typedef struct tgO3Visit { i32 proc; isize next; } tgO3Visit;
@@ -759,7 +763,10 @@ TG_INTERNAL bool tg__o3_match_loop(tgOpt *O, tgOptLoop const *l, tgInstr const *
 		tgBlock const *b = O->b[i];
 		if (b->sw != 0 || b->sw_chain) return false;
 		for (i32 s = 2*i; s < 2*i + 2; s++) {
-			if (i != h && O->succ[s] >= 0 && (O->succ[s] < h || O->succ[s] >= end)) return false; // another exit
+			i32 y = O->succ[s];
+			if (i == h || y < 0) continue;
+			if (y < h || y >= end) return false; // another exit
+			if (y != h && y <= i) return false;  // a cycle in the body, which no natural loop covers
 		}
 		if (i != h && tg__opt_last(O->b[i])->op != tgOp_Jump && tg__opt_last(O->b[i])->op != tgOp_Branch) return false;
 		for (isize ii = 0; ii < b->instrs.count; ii++) {
@@ -1001,6 +1008,7 @@ TG_INTERNAL bool tg_o3_flush(tgModule *m) {
 		TG_STAGE_END(m);
 		if (tg_finish_proc(p)) continue;
 		m->symbols.data[p->sym].section = tgSection_Undef;
+		if (!m->o3_procs.data[i].had_func) m->symbols.data[p->sym].flags &= (u16)~tgSymbolFlag_Func;
 		tg_set_error(m, "%.*s: %s", (int)p->name.len, p->name.text, p->fail_reason);
 		ok = false;
 	}

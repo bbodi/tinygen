@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures;
 
@@ -464,6 +465,180 @@ static void o3_lifecycle(void) {
 	tyg_module_free(m);
 }
 
+/* Inputs that O2 passes once took quadratic time for. Each takes well under a second, also with the
+ * sanitizers, and took more than the bound then. */
+enum { SLOW_SECONDS = 5 };
+
+static tyg_proc *begin_i64(tyg_module *m, const char *name, int takes, const tyg_type *ret) {
+	const tyg_type *i64 = tyg_type_scalar(m, TYG_I64);
+	return tyg_proc_begin(m, tyg_symbol(m, name, TYG_SYM_FUNC | TYG_SYM_GLOBAL), tyg_sig_new(m, ret, &i64, takes, 0));
+}
+
+static const tyg_type *pair_of(tyg_module *m, tyg_scalar s) {
+	tyg_field f[2];
+	memset(f, 0, sizeof f);
+	f[0].type = f[1].type = tyg_type_scalar(m, s);
+	f[1].offset = 8;
+	return tyg_type_record(m, 16, 8, f, 2);
+}
+
+/* n structs, each copied to the next: the last copy comes first, so what is known of the last
+ * struct's fields goes back one copy at a time */
+static int slow_copies(tyg_module *m, int n) {
+	const tyg_type *i64 = tyg_type_scalar(m, TYG_I64);
+	tyg_proc *p = begin_i64(m, "copies", 1, i64);
+	tyg_local first = 0, last = 0;
+	for (int i = 0; i < n; i++) {
+		last = tyg_local_new(p, 16, 8);
+		if (i == 0) first = last;
+	}
+	tyg_store(p, tyg_at_local(last, 0), tyg_iconst(p, TYG_I64, 0));
+	for (tyg_local l = last; l > first; l--) tyg_copy(p, tyg_at_local(l, 0), tyg_at_local(l - 1, 0), 16);
+	tyg_store(p, tyg_at_local(first, 0), tyg_param(p, 0));
+	tyg_store(p, tyg_at_local(first, 8), tyg_iconst(p, TYG_I64, 1));
+	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(first, 8)));
+	return tyg_proc_end(p);
+}
+
+/* n calls that each pass a struct {double, double} of their own */
+static int slow_float_args(tyg_module *m, int n) {
+	const tyg_type *pair = pair_of(m, TYG_F64);
+	tyg_sig *sig = tyg_sig_new(m, NULL, &pair, 1, 0);
+	tyg_sym callee = tyg_symbol(m, "takes_floats", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_proc *p = begin_i64(m, "float_args", 0, NULL);
+	tyg_val v = tyg_fconst(p, TYG_F64, 1.5);
+	for (int i = 0; i < n; i++) {
+		tyg_local l = tyg_local_new(p, 16, 8);
+		tyg_arg arg = tyg_arg_mem(tyg_at_local(l, 0));
+		tyg_store(p, tyg_at_local(l, 0), v);
+		tyg_store(p, tyg_at_local(l, 8), v);
+		tyg_call(p, sig, tyg_direct(callee), &arg, 1, NULL, NULL);
+	}
+	tyg_ret_void(p);
+	return tyg_proc_end(p);
+}
+
+/* n loads of one global, each made stale by a call */
+static int slow_loads(tyg_module *m, int n) {
+	const tyg_type *i64 = tyg_type_scalar(m, TYG_I64);
+	tyg_sig *sig = tyg_sig_new(m, NULL, &i64, 1, 0);
+	tyg_sym callee = tyg_symbol(m, "takes_int", TYG_SYM_FUNC | TYG_SYM_GLOBAL);
+	tyg_sym global = tyg_symbol(m, "global", TYG_SYM_GLOBAL);
+	tyg_proc *p = begin_i64(m, "loads", 0, NULL);
+	for (int i = 0; i < n; i++) {
+		tyg_arg arg = tyg_arg_val(tyg_load(p, TYG_I64, tyg_at_sym(global, 0)));
+		tyg_call(p, sig, tyg_direct(callee), &arg, 1, NULL, NULL);
+	}
+	tyg_ret_void(p);
+	return tyg_proc_end(p);
+}
+
+/* n jumps back to a loop head that holds n source lines, which each jump could repeat */
+static int slow_back_jumps(tyg_module *m, int n) {
+	const tyg_type *i64 = tyg_type_scalar(m, TYG_I64);
+	tyg_file file = tyg_debug_file(m, "limits.c");
+	tyg_proc *p = begin_i64(m, "back_jumps", 1, i64);
+	tyg_local l = tyg_local_new(p, 8, 8);
+	tyg_block head = tyg_block_new(p), body = tyg_block_new(p), done = tyg_block_new(p);
+	tyg_loc(p, file, 1, 1);
+	tyg_store(p, tyg_at_local(l, 0), tyg_param(p, 0));
+	tyg_jump(p, head);
+	tyg_block_set(p, head);
+	for (int i = 0; i < n; i++) tyg_loc(p, file, 2 + i%2, 1);
+	tyg_branch(p, tyg_cmp(p, TYG_SGT, tyg_load(p, TYG_I64, tyg_at_local(l, 0)), tyg_iconst(p, TYG_I64, 0)), body, done);
+	tyg_block_set(p, body);
+	for (int i = 0; i < n; i++) {
+		tyg_block back = tyg_block_new(p), next = tyg_block_new(p);
+		tyg_loc(p, file, 10 + i, 1);
+		tyg_branch(p, tyg_cmp(p, TYG_EQ, tyg_load(p, TYG_I64, tyg_at_local(l, 0)), tyg_iconst(p, TYG_I64, i + 5)), back, next);
+		tyg_block_set(p, back);
+		tyg_store(p, tyg_at_local(l, 0), tyg_iconst(p, TYG_I64, i));
+		tyg_jump(p, head);
+		tyg_block_set(p, next);
+	}
+	tyg_jump(p, done);
+	tyg_block_set(p, done);
+	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_local(l, 0)));
+	return tyg_proc_end(p);
+}
+
+static void slow_inputs(void) {
+	static const struct { const char *name; int (*build)(tyg_module *m, int n); int n; } inputs[] = {
+		{"copies", slow_copies, 16000},
+		{"float_args", slow_float_args, 40000},
+		{"loads", slow_loads, 60000},
+		{"back_jumps", slow_back_jumps, 10000},
+	};
+	for (int o = TYG_OPT_O2; o <= TYG_OPT_O3; o++) {
+		tyg_target t = {TYG_ARCH_X64, TYG_OS_LINUX, 0, TYG_DEBUG_DEFAULT, TYG_OUTPUT_OBJECT, 0, TYG_OPT_O2};
+		t.opt = (tyg_opt)o;
+		for (size_t i = 0; i < sizeof(inputs)/sizeof(inputs[0]); i++) {
+			const uint8_t *bytes = NULL;
+			size_t size = 0;
+			uint64_t value;
+			uint16_t section;
+			clock_t start = clock();
+			tyg_module *m = tyg_module_new(t, "limits.c");
+			CHECK(m != NULL);
+			if (m == NULL) continue;
+			CHECK(inputs[i].build(m, inputs[i].n) == 0);
+			CHECK(tyg_module_emit(m, &bytes, &size) == 0 && size > 0);
+			CHECK(tyg_error(m) == NULL);
+			if (size > 0) CHECK(elf_symbol(bytes, size, inputs[i].name, &value, &section));
+			tyg_module_free(m);
+			if ((clock() - start)/CLOCKS_PER_SEC >= SLOW_SECONDS) {
+				printf("FAIL %s:%d: %s at O%d took %d s or more\n", __FILE__, __LINE__, inputs[i].name, o, SLOW_SECONDS);
+				failures++;
+			}
+		}
+	}
+}
+
+/* A call through a variadic signature to a procedure of the module that is not variadic: O3 looks
+ * at it when the object is written, after the memory it was built in was used again. */
+static void o3_variadic_call(void) {
+	static const tyg_arch archs[] = {TYG_ARCH_X64, TYG_ARCH_ARM64};
+	for (int a = 0; a < 2; a++) for (int aggregate = 0; aggregate < 2; aggregate++) {
+		const tyg_target t = {archs[a], TYG_OS_LINUX, 0, TYG_DEBUG_NONE, TYG_OUTPUT_OBJECT, 0, TYG_OPT_O3};
+		const tyg_type *params[2];
+		const uint8_t *bytes = NULL;
+		size_t size = 0;
+		uint64_t value;
+		uint16_t section;
+		tyg_arg args[2];
+		tyg_module *m = tyg_module_new(t, "limits.c");
+		CHECK(m != NULL);
+		if (m == NULL) continue;
+		params[0] = tyg_type_scalar(m, TYG_I64);
+		params[1] = aggregate ? pair_of(m, TYG_I64) : params[0];
+		tyg_sym callee = tyg_symbol(m, "callee", TYG_SYM_FUNC);
+		tyg_proc *p = tyg_proc_begin(m, callee, tyg_sig_new(m, params[0], params, 2, 0));
+		tyg_val b = tyg_param(p, 1);
+		if (aggregate) b = tyg_load(p, TYG_I64, tyg_at_val(b, 8));
+		tyg_ret(p, tyg_bin(p, TYG_ADD, tyg_param(p, 0), b));
+		CHECK(tyg_proc_end(p) == 0);
+
+		p = begin_i64(m, "caller", 1, params[0]);
+		tyg_local l = tyg_local_new(p, 16, 8);
+		tyg_store(p, tyg_at_local(l, 0), tyg_param(p, 0));
+		tyg_store(p, tyg_at_local(l, 8), tyg_param(p, 0));
+		args[0] = tyg_arg_val(tyg_param(p, 0));
+		args[1] = aggregate ? tyg_arg_mem(tyg_at_local(l, 0)) : args[0];
+		tyg_ret(p, tyg_call(p, tyg_sig_new(m, params[0], params, 1, TYG_SIG_VARIADIC), tyg_direct(callee), args, 2, &params[1], NULL));
+		CHECK(tyg_proc_end(p) == 0);
+
+		p = begin_i64(m, "later", 1, params[0]);
+		b = tyg_param(p, 0);
+		for (int i = 0; i < 200; i++) b = tyg_bin(p, TYG_MUL, b, tyg_bin(p, TYG_XOR, b, tyg_iconst(p, TYG_I64, i + 3)));
+		tyg_ret(p, b);
+		CHECK(tyg_proc_end(p) == 0);
+		CHECK(tyg_module_emit(m, &bytes, &size) == 0 && size > 0);
+		CHECK(tyg_error(m) == NULL);
+		if (size > 0) CHECK(elf_symbol(bytes, size, "caller", &value, &section));
+		tyg_module_free(m);
+	}
+}
+
 /* usage: limits [object-path c-path]. The two paths are fresh files the write checks create and
  * remove; test/run.sh and test/run.bat pass names in their own build output directory. */
 int main(int argc, char **argv) {
@@ -476,6 +651,8 @@ int main(int argc, char **argv) {
 	macho_mod_funcs();
 	opt_levels();
 	o3_lifecycle();
+	o3_variadic_call();
+	slow_inputs();
 	emit_while_open(TYG_OUTPUT_OBJECT);
 	emit_while_open(TYG_OUTPUT_C);
 	write_failures(TYG_OUTPUT_OBJECT, argc > 1 ? argv[1] : NULL);

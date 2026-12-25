@@ -91,6 +91,7 @@ $cc -std=c99 -O2 -Wall -DTG_CHECK_IR -Iinclude test/bench.c src/tinygen.c -o "$o
 $cc -std=c99 -Wall -DTG_CHECK_IR -Iinclude test/cgen.c src/tinygen.c -o "$out/cgen"
 $cc -std=c99 -Wall -DTG_CHECK_IR -Iinclude test/frame.c src/tinygen.c -o "$out/frame"
 $cc -std=c99 -Wall -Wextra -DTG_CHECK_IR -Iinclude test/coverage.c src/tinygen.c -o "$out/coverage"
+$cc -std=c99 -Wall -Wextra -DTG_CHECK_IR -Iinclude test/opt.c src/tinygen.c -o "$out/opt"
 
 # Bad input must fail cleanly, not overflow or loop (the sanitizers catch those where the compiler has them).
 echo "running the limits tests"
@@ -151,9 +152,12 @@ done
 for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
 	emit "coverage-$t" "$out/coverage" "$out/obj/coverage-$t.o" "$t"
 done
+for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
+	emit "opt-$t" "$out/opt" "$out/obj/opt-$t.o" "$t"
+done
 # the host's objects once more with TYG_OPT_FAST, for the same mains
 if [ -n "$host" ]; then
-	for g in smoke abi cgen coverage; do
+	for g in smoke abi cgen coverage opt; do
 		emit "$g-$host-fast" "$out/$g" "$out/obj/$g-$host-fast.o" "$host" fast
 	done
 	emit "bench-$host-fast" "$out/bench" "$out/obj/bench-$host-fast.o" "$host" 2000 2000 fast
@@ -161,12 +165,13 @@ fi
 # every target at TYG_OPT_O2 and TYG_OPT_O3; abi without PIC too, where O3 inlines global procedures
 for l in o2 o3; do
 	for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
-		for g in smoke abi coverage; do
+		for g in smoke abi coverage opt; do
 			emit "$g-$t-$l" "$out/$g" "$out/obj/$g-$t-$l.o" "$t" "$l"
 		done
 		emit "abi-$t-nopic-$l" "$out/abi" "$out/obj/abi-$t-nopic-$l.o" "$t" nopic "$l"
 		emit "bench-$t-$l" "$out/bench" "$out/obj/bench-$t-$l.o" "$t" 2000 2000 "$l"
 	done
+	emit "smoke-windows-dwarf-$l" "$out/smoke" "$out/obj/smoke-windows-dwarf-$l.o" windows-dwarf "$l"
 	if [ -n "$host" ]; then
 		emit "cgen-$host-$l" "$out/cgen" "$out/obj/cgen-$host-$l.o" "$host" "$l"
 		emit "frame-$host-$l" "$out/frame" "$out/obj/frame-$host-$l.o" "$host" "$l"
@@ -271,8 +276,8 @@ fi
 run_native() {
 	t=$1
 	flags=$2
-	echo "linking and running smoke, abi and coverage for $t at -O0 and -O2"
-	for test in smoke abi coverage; do
+	echo "linking and running smoke, abi, coverage and opt for $t at -O0 and -O2"
+	for test in smoke abi coverage opt; do
 		for o in -O0 -O2; do
 			bin="$out/$test-$t$o"
 			# shellcheck disable=SC2086
@@ -652,6 +657,31 @@ check_object() {
 	[ "$relocs" -gt 0 ] || fail "$b: no relocations"
 }
 
+# check_switch_lines object: each compare of opt.c's tg_opt_switch is on the switch's line 10, not on
+# a case's (20 to 27). At least one per case, and the cases have lines of their own.
+check_switch_lines() {
+	b=$(basename "$1")
+	"$dwarfdump" --debug-line "$1" > "$v/$b.lines" 2>&1 || { fail "llvm-dwarfdump --debug-line $b"; return 0; }
+	"$objdump" -d --no-show-raw-insn "$1" > "$v/$b.code" 2>&1 || { fail "llvm-objdump $b"; return 0; }
+	# an address is compared as text, with its zeros in front
+	bad=$(awk '
+		function hex(s) { while (length(s) < 16) s = "0" s; return s }
+		FNR == 1 { nfile++ }
+		nfile == 1 && /^0x/ { at[n] = hex(substr($1, 3)); line[n++] = $2; if ($2 >= 20 && $2 <= 27 && !($2 in seen)) { seen[$2] = 1; cases++ } next }
+		nfile == 2 && /^[0-9a-f]+ <.*>:$/ { inside = $2 ~ /^<_?tg_opt_switch>:$/; next }
+		nfile == 2 && inside && $2 ~ /^(cmp|test|ccmp|cbn?z|tbn?z)/ {
+			pc = $1
+			sub(/:$/, "", pc)
+			pc = hex(pc)
+			for (i = 0; i < n && at[i] <= pc; i++) l = line[i]
+			compares++
+			if (l != 10) print $1 " " $2 " is on line " l
+		}
+		END { if (compares < 8 || cases != 8) print compares + 0 " compares, " cases + 0 " cases with a line" }
+	' "$v/$b.lines" "$v/$b.code")
+	[ -z "$bad" ] || { printf '%s\n' "$bad"; fail "$b: tg_opt_switch has a compare off line 10"; }
+}
+
 # elf_sections file: "name type flags" of the tg_ sections, from readelf
 elf_sections() {
 	readelf -SW "$1" | sed 's/^ *\[ *[0-9]*\] *//' | awk '$1 ~ /^\.tg_/ { print $1, $2, $7 }'
@@ -715,12 +745,15 @@ else
 	for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows; do
 		p=""
 		case "$t" in macos-*) p="_" ;; esac
-		check_object "$out/obj/smoke-$t.o" "$p" tg_add tg_fib tg_sum tg_call_cb
-		check_object "$out/obj/abi-$t.o" "$p" tg_a16_sum tg_call_c tg_call_vread
-		check_object "$out/obj/coverage-$t.o" "$p" tg_move_dyn tg_noalias_add tg_proto_callee tg_proto_addr tg_blocks tg_volatile tg_vis_hidden tg_vis_read tg_in_x
+		for l in "" -o2 -o3; do
+			check_object "$out/obj/smoke-$t$l.o" "$p" tg_add tg_fib tg_sum tg_call_cb
+			check_object "$out/obj/abi-$t$l.o" "$p" tg_a16_sum tg_call_c tg_call_vread
+			check_object "$out/obj/coverage-$t$l.o" "$p" tg_move_dyn tg_noalias_add tg_proto_callee tg_proto_addr tg_blocks tg_volatile tg_vis_hidden tg_vis_read tg_in_x
+			check_object "$out/obj/opt-$t$l.o" "$p" tg_opt_ovf tg_opt_irr tg_opt_immutable_32 tg_opt_as_variadic tg_opt_switch tg_opt_weak opt_weak
+		done
 		check_flags "$t"
 	done
-	check_object "$out/obj/smoke-windows-dwarf.o" "" tg_add tg_fib
+	for l in "" -o2 -o3; do check_object "$out/obj/smoke-windows-dwarf$l.o" "" tg_add tg_fib; done
 	echo "object checks done"
 fi
 
@@ -728,12 +761,18 @@ if [ -z "$dwarfdump" ]; then
 	echo "DWARF checks: skipped, no llvm-dwarfdump"
 	skipped="$skipped dwarf"
 else
-	for o in smoke-linux-x64 smoke-linux-arm64 smoke-macos-arm64 smoke-macos-x64 smoke-windows-dwarf coverage-linux-x64 coverage-linux-arm64 coverage-macos-arm64 coverage-macos-x64; do
-		"$dwarfdump" --verify "$out/obj/$o.o" > "$v/$o.dwarf" 2>&1 && grep -q '^No errors' "$v/$o.dwarf" || { tail -n 5 "$v/$o.dwarf"; fail "llvm-dwarfdump --verify $o"; }
-	done
-	# coverage.c declares a variable of tyg_type_volatile's type
-	for o in coverage-linux-x64 coverage-linux-arm64 coverage-macos-arm64 coverage-macos-x64; do
-		"$dwarfdump" "$out/obj/$o.o" 2> /dev/null | grep -q DW_TAG_volatile_type || fail "$o: no DW_TAG_volatile_type"
+	for l in "" -o2 -o3; do
+		for t in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-dwarf; do
+			for g in smoke abi coverage opt; do
+				[ "$t" != windows-dwarf ] || [ $g = smoke ] || continue
+				o=$g-$t$l
+				"$dwarfdump" --verify "$out/obj/$o.o" > "$v/$o.dwarf" 2>&1 && grep -q '^No errors' "$v/$o.dwarf" || { tail -n 5 "$v/$o.dwarf"; fail "llvm-dwarfdump --verify $o"; }
+			done
+			[ "$t" != windows-dwarf ] || continue
+			# coverage.c declares a variable of tyg_type_volatile's type
+			"$dwarfdump" "$out/obj/coverage-$t$l.o" 2> /dev/null | grep -q DW_TAG_volatile_type || fail "coverage-$t$l: no DW_TAG_volatile_type"
+			[ -z "$objdump" ] || check_switch_lines "$out/obj/opt-$t$l.o"
+		done
 	done
 	echo "DWARF verified"
 fi
@@ -741,17 +780,20 @@ fi
 if [ -z "$readobj" ]; then
 	skipped="$skipped codeview"
 else
-	for o in smoke-windows coverage-windows abi-windows; do
+	for g in smoke coverage abi opt; do for l in "" -o2 -o3; do
+		o=$g-windows$l
 		if ! "$readobj" --codeview "$out/obj/$o.o" > "$v/$o.codeview" 2>&1 || ! grep -q CodeViewTypes "$v/$o.codeview" || grep -qiE 'error|warning' "$v/$o.codeview"; then
 			fail "llvm-readobj --codeview $o"
 		fi
-	done
+	done; done
 	if [ -n "$pdbutil" ]; then
-		for o in smoke-windows coverage-windows; do
-			"$pdbutil" dump --symbols --types "$out/obj/$o.o" > "$v/$o.pdbutil" 2>&1 || fail "llvm-pdbutil dump $o"
+		for l in "" -o2 -o3; do
+			for sym in smoke:tg_add coverage:tg_move_dyn abi:tg_a16_sum opt:tg_opt_switch; do
+				o=${sym%:*}-windows$l
+				"$pdbutil" dump --symbols --types "$out/obj/$o.o" > "$v/$o.pdbutil" 2>&1 || fail "llvm-pdbutil dump $o"
+				grep -q "S_GPROC32.*${sym#*:}" "$v/$o.pdbutil" || fail "llvm-pdbutil: no S_GPROC32 for ${sym#*:} in $o"
+			done
 		done
-		grep -q 'S_GPROC32.*tg_add' "$v/smoke-windows.pdbutil" || fail "llvm-pdbutil: no S_GPROC32 for tg_add"
-		grep -q 'S_GPROC32.*tg_move_dyn' "$v/coverage-windows.pdbutil" || fail "llvm-pdbutil: no S_GPROC32 for tg_move_dyn"
 	else
 		echo "llvm-pdbutil: skipped, not found"
 		skipped="$skipped pdbutil"

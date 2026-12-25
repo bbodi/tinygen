@@ -248,7 +248,8 @@ TG_INTERNAL u32 tg_emit_call_internal(tgProc *p, tgAbiFunc *abi, tyg_type const 
 
 	if (tg_o3_defers(p->m)) {
 		o3 = tg_alloc_item(tg_proc_arena(p), tgO3Call);
-		o3->abi = abi;
+		// a variadic call's abi may be in the proc_arena, and no body replaces such a call
+		o3->abi = (flags & TYG_SIG_VARIADIC) ? NULL : abi;
 		o3->ret = has_result ? ret_type : NULL;
 		o3->args = tg_alloc_items(tg_proc_arena(p), tgArgValue, arg_count + 1);
 		o3->count = (i32)arg_count;

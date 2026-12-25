@@ -493,7 +493,7 @@ typedef struct tgCCall {
 // O3: what the inliner needs of a call besides its lowered args and rets. For a tgOp_Ret it holds
 // the returned value as the one argument, or none.
 typedef struct tgO3Call {
-	tgAbiFunc *      abi;       // the call's
+	tgAbiFunc *      abi;       // the call's, or NULL for a variadic signature
 	tyg_type const * ret;       // the result's type, NULL when there is none
 	tgArgValue *     args;      // an aggregate the abi passes by pointer names the copy the call makes
 	i32              count;
@@ -999,6 +999,7 @@ typedef struct tgO3Proc {
 	bool       can_inline;  // its body may be copied into a caller
 	bool       takes_calls; // calls may be replaced by bodies in it
 	bool       recursive;   // it calls itself
+	bool       had_func;    // the symbol had tgSymbolFlag_Func before this definition
 	u8         state;       // tg_o3_flush: 0 not seen, 1 on the walk's stack, 2 done
 } tgO3Proc;
 TG_ARRAY(tgO3ProcArray, tgO3Proc);

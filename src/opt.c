@@ -113,6 +113,7 @@ typedef struct tgOptSwitch {
 	u32             v;
 	tgType          t;
 	i32             def, scope;
+	tgInstr         loc;  // the line of the switch, or a Nop
 	tgOptCase *     cases;
 	tgBlockPtrArray made; // the new blocks, in order
 } tgOptSwitch;
@@ -142,6 +143,7 @@ TG_INTERNAL tgBlock *tg__opt_switch_block(tgOptSwitch *S) {
 	tgBlock *b = tg_new_block(S->p);
 	b->placed = true;
 	b->debug_scope = S->scope;
+	if (S->loc.op == tgOp_Loc) tg_array_add(&b->instrs, S->loc); // the block may land after a case's body
 	tg_array_add(&S->made, b);
 	return b;
 }
@@ -165,6 +167,12 @@ TG_INTERNAL void tg__opt_search(tgOptSwitch *S, tgBlock *b, isize lo, isize hi) 
 	tgBlock *above = tg__opt_switch_block(S);
 	tg__opt_test(S, b, tgCond_SLT, c[mid].value, below->index, above->index);
 	tg__opt_search(S, above, mid, hi);
+}
+
+// The last tgOp_Loc in the first n instructions of b, or a Nop.
+TG_INTERNAL tgInstr tg__opt_loc_before(tgBlock const *b, isize n) {
+	while (n > 0) if (b->instrs.data[--n].op == tgOp_Loc) return b->instrs.data[n];
+	return tg_instr(tgOp_Nop);
 }
 
 // The test ending b when it is `v == constant`: its compare's place, or -1.
@@ -230,6 +238,8 @@ TG_INTERNAL void tg__opt_switches(tgProc *p) {
 				break;
 			}
 		}
+		S.loc = tg__opt_loc_before(at, first);
+		if (S.loc.op != tgOp_Loc) S.loc = tg__opt_loc_before(p->blocks.data[sw.chain], p->blocks.data[sw.chain]->instrs.count);
 		S.made.arena = a;
 		tg_sort(cases.data, cases.count, tg__opt_case_cmp);
 		isize n = 0; // of equal values the first test wins
@@ -784,6 +794,13 @@ typedef struct tgOptSroa {
 	i32 *            of; // local -> 1 + its tgOptAgg, or 0
 	tgOptAggArray    aggs;
 	tgOptAccessArray acc;
+	// the graph of the copies, by their number in the order of `acc`
+	i32              copy_count;
+	i32 *            copies;     // its place in acc
+	i32 *            copy_start; // per tgOptAgg, where its copies start in copy_of; one more ends it
+	i32 *            copy_of;
+	i64 *            queue;      // tg__opt_share_slots: a heap of sweep << 32 | copy
+	i32 *            queued;     // per copy, the last sweep it was put in
 } tgOptSroa;
 
 TG_INTERNAL u64 tg__opt_bytes(i64 off, i64 size) { return ((1ull << size) - 1) << off; }
@@ -846,32 +863,93 @@ TG_INTERNAL void tg__opt_reject(tgOptAgg *g, bool *again) {
 	*again = true;
 }
 
-// Gives both sides of each copy the same slots, until nothing changes.
+// Numbers the copies, and lists those of each aggregate.
+TG_INTERNAL void tg__opt_link_copies(tgOptSroa *S) {
+	tgArena *a = S->O->a;
+	i32 n = 0;
+	for (isize i = 0; i < S->acc.count; i++) n += S->acc.data[i].kind == tgOptAccess_Copy;
+	S->copy_count = n;
+	S->copies = tg_alloc_items(a, i32, n);
+	S->copy_start = tg_alloc_items(a, i32, S->aggs.count + 2);
+	S->copy_of = tg_alloc_items(a, i32, 2*(isize)n);
+	S->queue = tg_alloc_items(a, i64, n);
+	S->queued = tg_alloc_items(a, i32, n);
+	n = 0;
+	for (isize i = 0; i < S->acc.count; i++) {
+		tgOptAccess const *c = &S->acc.data[i];
+		if (c->kind != tgOptAccess_Copy) continue;
+		S->copies[n++] = (i32)i;
+		if (c->agg >= 0) S->copy_start[c->agg+2]++;
+		if (c->to >= 0) S->copy_start[c->to+2]++;
+	}
+	for (isize g = 0; g < S->aggs.count; g++) S->copy_start[g+2] += S->copy_start[g+1];
+	for (i32 k = 0; k < n; k++) {
+		tgOptAccess const *c = &S->acc.data[S->copies[k]];
+		if (c->agg >= 0) S->copy_of[S->copy_start[c->agg+1]++] = k;
+		if (c->to >= 0) S->copy_of[S->copy_start[c->to+1]++] = k;
+	}
+}
+
+TG_INTERNAL void tg__opt_queue_push(i64 *q, i32 *n, i64 x) {
+	i32 i = (*n)++;
+	for (; i > 0 && q[(i-1)/2] > x; i = (i-1)/2) q[i] = q[(i-1)/2];
+	q[i] = x;
+}
+
+TG_INTERNAL i64 tg__opt_queue_pop(i64 *q, i32 *n) {
+	i64 top = q[0], x = q[--(*n)];
+	i32 i = 0;
+	for (i32 k = 1; k < *n; k = 2*i + 1) {
+		if (k + 1 < *n && q[k+1] < q[k]) k++;
+		if (q[k] >= x) break;
+		q[i] = q[k];
+		i = k;
+	}
+	q[i] = x;
+	return top;
+}
+
+// Gives both sides of each copy the same slots, until nothing changes. Which locals a conflict
+// rejects depends on the order, so the copies go in sweeps over `acc`. A sweep after the first
+// visits only the copies of an aggregate that changed; at the others there is nothing to do.
 TG_INTERNAL void tg__opt_share_slots(tgOptSroa *S, bool *again) {
-	for (bool changed = true; changed; ) {
-		changed = false;
-		for (isize i = 0; i < S->acc.count; i++) {
-			tgOptAccess const *c = &S->acc.data[i];
-			if (c->kind != tgOptAccess_Copy) continue;
-			tgOptAgg *f = tg__opt_agg(S, c->agg), *t = tg__opt_agg(S, c->to);
-			if (f != NULL && !tg__opt_range_ok(S->O, f, c->off, c->size)) { tg__opt_reject(f, again); f = NULL; }
-			if (t != NULL && !tg__opt_range_ok(S->O, t, c->to_off, c->size)) { tg__opt_reject(t, again); t = NULL; }
-			if (f == NULL || t == NULL) continue;
-			i32 before = f->n + t->n;
-			bool ok = true;
-			for (i32 k = 0; k < f->n && ok; k++) {
-				i64 at = f->s[k].off;
-				if (at >= c->off && at < c->off + c->size) ok = tg__opt_add_slot(S->O, t, at - c->off + c->to_off, f->s[k].type, false);
-			}
-			for (i32 k = 0; k < t->n && ok; k++) {
-				i64 at = t->s[k].off;
-				if (at >= c->to_off && at < c->to_off + c->size) ok = tg__opt_add_slot(S->O, f, at - c->to_off + c->off, t->s[k].type, false);
-			}
-			if (!ok) {
-				tg__opt_reject(f, again);
-				tg__opt_reject(t, again);
-			} else if (f->n + t->n != before) {
-				changed = true;
+	i32 n = S->copy_count; // a copy is queued once at a time
+	for (i32 i = 0; i < n; i++) {
+		S->queue[i] = i;
+		S->queued[i] = 0;
+	}
+	while (n > 0) {
+		i64 next = tg__opt_queue_pop(S->queue, &n);
+		i32 sweep = (i32)(next >> 32), at_copy = (i32)(next & 0x7fffffff);
+		tgOptAccess const *c = &S->acc.data[S->copies[at_copy]];
+		tgOptAgg *f = tg__opt_agg(S, c->agg), *t = tg__opt_agg(S, c->to);
+		if (f != NULL && !tg__opt_range_ok(S->O, f, c->off, c->size)) { tg__opt_reject(f, again); f = NULL; }
+		if (t != NULL && !tg__opt_range_ok(S->O, t, c->to_off, c->size)) { tg__opt_reject(t, again); t = NULL; }
+		if (f == NULL || t == NULL) continue;
+		i32 fn = f->n, tn = t->n;
+		bool ok = true;
+		for (i32 k = 0; k < f->n && ok; k++) {
+			i64 at = f->s[k].off;
+			if (at >= c->off && at < c->off + c->size) ok = tg__opt_add_slot(S->O, t, at - c->off + c->to_off, f->s[k].type, false);
+		}
+		for (i32 k = 0; k < t->n && ok; k++) {
+			i64 at = t->s[k].off;
+			if (at >= c->to_off && at < c->to_off + c->size) ok = tg__opt_add_slot(S->O, f, at - c->to_off + c->off, t->s[k].type, false);
+		}
+		if (!ok) {
+			tg__opt_reject(f, again);
+			tg__opt_reject(t, again);
+			continue;
+		}
+		for (i32 side = 0; side < 2; side++) {
+			i32 g = side == 0 ? c->agg : c->to;
+			if (side == 0 ? f->n == fn : t->n == tn) continue;
+			for (i32 k = S->copy_start[g]; k < S->copy_start[g+1]; k++) {
+				i32 x = S->copy_of[k];
+				i32 when = x > at_copy ? sweep : sweep + 1;
+				if (S->queued[x] >= when) continue;
+				S->queued[x] = when;
+				tg__opt_queue_push(S->queue, &n, (i64)when << 32 | x);
 			}
 		}
 	}
@@ -882,6 +960,7 @@ TG_INTERNAL void tg__opt_share_slots(tgOptSroa *S, bool *again) {
 TG_INTERNAL bool tg__opt_decide_slots(tgOptSroa *S) {
 	tgOpt *O = S->O;
 	bool again = true;
+	tg__opt_link_copies(S);
 	for (i32 round = 0; again; round++) {
 		again = false;
 		bool any = false;
@@ -1015,13 +1094,14 @@ TG_INTERNAL tgOptAgg *tg__opt_agg_of(tgOptSroa *S, tgMem const *m) {
 	return m->kind == tgMem_Local && (isize)m->base < S->O->p->locals.count ? tg__opt_agg(S, S->of[m->base] - 1) : NULL;
 }
 
-// The field's own local, when m is `size` bytes of a split local.
-TG_INTERNAL bool tg__opt_redirect(tgOptSroa *S, tgMem *m, i64 size) {
+// The field's own local, when m is `size` bytes of a split local. Its type goes to `type`, unless NULL.
+TG_INTERNAL bool tg__opt_redirect(tgOptSroa *S, tgMem *m, i64 size, tgType *type) {
 	tgOptAgg *g = tg__opt_agg_of(S, m);
 	if (g == NULL) return false;
 	tgOptSlot const *s = tg__opt_slot(g, m->offset, size);
 	TG_ASSERT(s != NULL);
 	*m = tg_mem(tgMem_Local, s->local, 0);
+	if (type != NULL) *type = s->type;
 	return true;
 }
 
@@ -1057,7 +1137,7 @@ TG_INTERNAL void tg__opt_split_copy(tgOptSroa *S, tgInstr const *in) {
 			if (at < 0 || at >= in->imm) continue;
 			tgMem m = tg_mem_offset(pass == 0 ? f : t, at);
 			m.align = 0;
-			tg__opt_redirect(S, &m, tg_type_size(s->type));
+			tg__opt_redirect(S, &m, tg_type_size(s->type), NULL);
 			if (pass == 0) v[i] = tg__opt_emit_load(O, s->type, m);
 			else tg__opt_emit_store(O, s->type, m, v[i]);
 		}
@@ -1074,12 +1154,8 @@ TG_INTERNAL void tg__opt_split_call(tgOptSroa *S, tgCall *c) {
 			extra += arg->size/8 - 1;
 			continue;
 		}
-		tg__opt_redirect(S, &arg->mem, arg->size);
 		tgType t = tgType_None;
-		for (isize k = 0; k < S->aggs.count && t == tgType_None; k++) {
-			tgOptAgg const *g = &S->aggs.data[k];
-			for (i32 s = 0; s < g->n; s++) if (g->ok && g->s[s].local == arg->mem.base) t = g->s[s].type;
-		}
+		tg__opt_redirect(S, &arg->mem, arg->size, &t);
 		// a float argument goes in by its value: the local then never needs memory
 		if (arg->kind == tgCallArg_XmmMem && tg_type_is_float(t)) {
 			arg->vreg = tg__opt_emit_load(O, t, arg->mem);
@@ -1088,7 +1164,7 @@ TG_INTERNAL void tg__opt_split_call(tgOptSroa *S, tgCall *c) {
 			arg->ext = tgExt_None;
 		}
 	}
-	for (isize i = 0; i < c->rets.count; i++) tg__opt_redirect(S, &c->rets.data[i].dst, c->rets.data[i].size);
+	for (isize i = 0; i < c->rets.count; i++) tg__opt_redirect(S, &c->rets.data[i].dst, c->rets.data[i].size, NULL);
 	bool words = false;
 	for (isize i = 0; i < c->args.count && !words; i++) words = tg__opt_arg_is_words(&c->args.data[i]) && tg__opt_agg_of(S, &c->args.data[i].mem) != NULL;
 	if (!words) return;
@@ -1164,7 +1240,7 @@ TG_INTERNAL bool tg__opt_split_aggregates(tgOpt *O) {
 	i32 *of = tg_alloc_items(O->a, i32, p->locals.count);
 	memcpy(of, S.of, sizeof(i32) * (usize)ln);
 	S.of = of;
-	for (isize i = 0; i < p->params_in.count; i++) tg__opt_redirect(&S, &p->params_in.data[i].dst, p->params_in.data[i].size);
+	for (isize i = 0; i < p->params_in.count; i++) tg__opt_redirect(&S, &p->params_in.data[i].dst, p->params_in.data[i].size, NULL);
 	for (i32 bi = 0; bi < O->bc; bi++) {
 		tgBlock *b = O->b[bi];
 		O->out.count = 0;
@@ -1173,7 +1249,7 @@ TG_INTERNAL bool tg__opt_split_aggregates(tgOpt *O) {
 			switch (in.op) {
 			case tgOp_Load:
 			case tgOp_Store:
-				tg__opt_redirect(&S, &in.mem, tg_type_size(in.type));
+				tg__opt_redirect(&S, &in.mem, tg_type_size(in.type), NULL);
 				break;
 			case tgOp_Lea:
 				if (tg__opt_agg_of(&S, &in.mem) != NULL) continue; // only copies read it
@@ -1630,6 +1706,8 @@ TG_INTERNAL tgOptValue tg__opt_load_key(tgOptWalk *W, tgType type, tgMem const *
 TG_INTERNAL u32 tg__opt_bucket(tgOptWalk const *W, tgOptValue const *k) {
 	u64 h = (u64)k->op | (u64)k->type << 8 | (u64)k->aux << 16 | (u64)k->kind << 24 | (u64)k->a << 32;
 	h = (h ^ ((u64)k->b << 7) ^ ((u64)k->c << 40)) * 0x9e3779b97f4a7c15ull;
+	// else the stale loads of one address share a bucket
+	h ^= ((u64)k->ver | (u64)k->epoch << 32) * 0xc4ceb9fe1a85ec53ull;
 	// a relation is looked up without its imm
 	if (k->op != TG_OPT_RELATION) h ^= (u64)k->imm * 0xff51afd7ed558ccdull;
 	return (u32)(h >> 32 ^ h >> 13) & W->mask;
@@ -2375,7 +2453,8 @@ TG_INTERNAL void tg__opt_remake(void *ctx, u32 *slot, bool is_def) {
 	*slot = in.dst;
 }
 
-// `cap` operations at most: each keeps a register for the whole loop.
+// `cap` operations at most: each keeps a register for the whole loop. Loads go past the cap, since
+// each saves a memory access per round.
 TG_INTERNAL void tg__opt_move_block(tgOptMotion *M, tgBlock *b, i32 def, i32 *cap) {
 	isize n = 0;
 	for (isize ii = 0; ii < b->instrs.count; ii++) {

@@ -422,13 +422,9 @@ TG_INTERNAL u8 x64_src(x64Lower *L, u32 v, u8 scratch, i32 size, tgExtKind ext) 
 	}
 	if (x64_folded(L, v)) {
 		tgInstr const *def = L->def.data[v];
-		if (def->op == tgOp_Load) {
-			TG_ASSERT(tg_type_is_int(def->type) && (ext != tgExt_Sign || tg_type_size(def->type) == size));
-			x64_load_ext(a, tg_type_size(def->type), ext == tgExt_Sign, scratch, x64_mem_opnd(L, def->mem, R11));
-		} else {
-			TG_ASSERT(!extend);
-			x64_lea(a, scratch, x64_amode_opnd(L, &L->am.data[v], 0, R11));
-		}
+		TG_ASSERT(def->op == tgOp_Load); // only memory operands and leas read a folded address
+		TG_ASSERT(tg_type_is_int(def->type) && (ext != tgExt_Sign || tg_type_size(def->type) == size));
+		x64_load_ext(a, tg_type_size(def->type), ext == tgExt_Sign, scratch, x64_mem_opnd(L, def->mem, R11));
 		return scratch;
 	}
 	if (L->remat.data[v]) {
@@ -473,10 +469,6 @@ TG_INTERNAL u8 x64_srcf(x64Lower *L, u32 v, u8 scratch, i32 size) {
 	tgAsm *a = &L->a;
 	i64 k = 0;
 	if (x64_is_const(L, v, &k)) {
-		if (L->o2 && k == 0) {
-			x64_xorps(a, scratch, scratch);
-			return scratch;
-		}
 		x64_mov_r_imm(a, R10, (u64)k);
 		x64_movd_x_rm(a, 8, scratch, x64_r(R10));
 		return scratch;
@@ -2474,7 +2466,8 @@ TG_INTERNAL bool x64_fold_load(x64Fold *F, u32 v, isize j, i32 size) {
 	x64Lower *L = F->L;
 	if (!x64_fold_single(L, v)) return false;
 	isize i = F->at.data[v];
-	tgInstr const *def = &F->b->instrs.data[i];
+	tgInstr const *def = L->def.data[v];
+	if (def == NULL || def->dst != v) return false; // a second result, as of tgOp_AddOvf
 	if (def->op != tgOp_Load || (def->flags & tgInstrFlag_Volatile) || tg_type_size(def->type) != size) return false;
 	i32 h1 = 0, h2 = 0;
 	if (def->mem.kind == tgMem_Local && L->local_reg.data[def->mem.base] >= 0) return false;
@@ -2607,6 +2600,15 @@ TG_INTERNAL void x64_fold_instr(x64Fold *F, tgInstr const *in, isize j) {
 	}
 }
 
+typedef struct x64FoldDef { x64Fold *F; tgInstr const *in; i32 at; } x64FoldDef;
+
+TG_INTERNAL void x64_fold_note_def(void *ctx, u32 v, bool is_def) {
+	x64FoldDef *D = (x64FoldDef *)ctx;
+	if (!is_def || v == 0) return;
+	D->F->L->def.data[v] = D->in;
+	D->F->at.data[v] = D->at;
+}
+
 // Decides what folds, each block front to back, so an instruction's operands are settled first.
 TG_INTERNAL void x64_fold_proc(x64Lower *L) {
 	tgProc *p = L->p;
@@ -2621,10 +2623,11 @@ TG_INTERNAL void x64_fold_proc(x64Lower *L) {
 		F.b = p->order.data[bi];
 		for (isize j = 0; j < F.b->instrs.count; j++) {
 			tgInstr const *in = &F.b->instrs.data[j];
-			if (in->dst != 0) {
-				L->def.data[in->dst] = in;
-				F.at.data[in->dst] = (i32)j;
-			}
+			x64FoldDef D;
+			D.F = &F;
+			D.in = in;
+			D.at = (i32)j;
+			tg_for_each_vreg(p, in, x64_fold_note_def, &D);
 			if (!x64_skipped(L, in)) x64_fold_instr(&F, in, j);
 		}
 	}
@@ -2747,10 +2750,12 @@ typedef struct x64Loops {
 
 // Loops start on this many bytes, like procedures.
 enum { X64_LOOP_ALIGN = 16 };
+// The longest block repeated, with what emits no code: each jump back to it walks all of it.
+enum { X64_LOOP_TEST_MAX = 32 };
 
 // Whether a few instructions of b only compute and test a condition.
 TG_INTERNAL bool x64_is_loop_test(x64Lower *L, tgBlock *b) {
-	if (b->cold || b->instrs.count == 0 || b->instrs.data[b->instrs.count-1].op != tgOp_Branch) return false;
+	if (b->cold || b->instrs.count == 0 || b->instrs.count > X64_LOOP_TEST_MAX || b->instrs.data[b->instrs.count-1].op != tgOp_Branch) return false;
 	i32 code = 0;
 	for (isize k = 0; k + 1 < b->instrs.count; k++) {
 		tgInstr const *in = &b->instrs.data[k];

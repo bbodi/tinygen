@@ -36,6 +36,10 @@ jobs:
       - name: Examples with CFLAGS
         if: matrix.cc == 'gcc'
         run: make examples CC=gcc CFLAGS=-O0
+      # fails when a kernel's checksum differs from gcc -O2's; the times of a shared runner mean little
+      - name: Bench-opt
+        if: matrix.cc == 'gcc'
+        run: make bench-opt ROUNDS=1
       # the installed header, library and tinygen.pc are enough to build and run an example
       - name: Install
         run: |

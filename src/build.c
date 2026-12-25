@@ -413,10 +413,10 @@ TG_INTERNAL bool tg_finish_proc(tgProc *p) {
 	out.pending.arena = tg_proc_arena(p);
 
 	// The passes over the IR, in order. Each walks p->order and acts only on vregs with one
-	// definition. None but tg_opt_o2_proc adds a block or a local, and none gives a vreg a second definition, so
-	// each pass may rely on the builder's single definitions. Each turns what it removes into a
-	// Nop, which keeps positions stable. TYG_OPT_FAST skips those that only make the code a little
-	// better, which the lowerings handle.
+	// definition. None adds a block or a local, and none gives a vreg a second definition, so each
+	// may rely on the single definitions the builder and the passes in opt.c leave. Each turns what
+	// it removes into a Nop, which keeps positions stable. TYG_OPT_FAST skips those that only make
+	// the code a little better, which the lowerings handle.
 	bool fast = tg_opt_fast(m);
 	// The definitions and uses of each vreg, and what the passes first learn of the locals.
 	// Each pass keeps the counts up to date, up to tg_pair_loads, which moves definitions.
@@ -486,7 +486,7 @@ TG_INTERNAL bool tg_finish_proc(tgProc *p) {
 	return true;
 }
 
-TG_INTERNAL bool tg_o3_queue(tgProc *p); // o3.c
+TG_INTERNAL bool tg_o3_queue(tgProc *p, bool had_func); // o3.c
 
 int tyg_proc_end(tyg_proc *p) {
 	tgModule *m;
@@ -539,7 +539,7 @@ int tyg_proc_end(tyg_proc *p) {
 	if (tg_o3_defers(m)) {
 		// tg_o3_flush optimizes and lowers it, once it has seen the procedures it calls
 		sym->section = p->code_section != 0 ? p->code_section : tgSection_Text;
-		if (tg_o3_queue(p)) {
+		if (tg_o3_queue(p, (was_flags & tgSymbolFlag_Func) != 0)) {
 			tg_proc_discard(m);
 			return 0;
 		}
