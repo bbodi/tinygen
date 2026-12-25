@@ -1,7 +1,8 @@
 /* What a target cannot do must fail with an error, not an assert or a broken object:
  * long double on arm64 Linux, thread local named sections off ELF, Mach-O section names
  * the format cannot hold, alignments and section counts past the object format's fields.
- * Also checks the Mach-O section type a named section gets and how COFF commons align. */
+ * Also checks the Mach-O section type a named section gets, the order of Mach-O relocations
+ * and how COFF commons align. */
 #include "tinygen.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -227,6 +228,196 @@ static void macho_section_count(void) {
 		else CHECK(r != 0 && error_has(m, "255"));
 		tyg_module_free(m);
 	}
+}
+
+/* The header of the Mach-O section `sect`, or NULL. */
+static const uint8_t *macho_section(const uint8_t *o, char const *sect) {
+	uint32_t ncmds = get_u32(o + 16), at = 32;
+	for (uint32_t c = 0; c < ncmds; c++) {
+		if (get_u32(o + at) == 0x19) { /* LC_SEGMENT_64 */
+			uint32_t nsects = get_u32(o + at + 64);
+			for (uint32_t s = 0; s < nsects; s++) {
+				const uint8_t *h = o + at + 72 + 80*s;
+				if (strncmp((char const *)h, sect, 16) == 0) return h;
+			}
+		}
+		at += get_u32(o + at + 4);
+	}
+	return NULL;
+}
+
+/* The name of the Mach-O symbol number `index`. */
+static char const *macho_sym_name(const uint8_t *o, uint32_t index) {
+	uint32_t ncmds = get_u32(o + 16), at = 32;
+	for (uint32_t c = 0; c < ncmds; c++) {
+		if (get_u32(o + at) == 0x2) /* LC_SYMTAB */
+			return (char const *)o + get_u32(o + at + 16) + get_u32(o + get_u32(o + at + 8) + 16*index);
+		at += get_u32(o + at + 4);
+	}
+	return "";
+}
+
+/* Are the relocations of `sect` exactly these offsets and target symbols, in this order? */
+static int macho_relocs_are(const uint8_t *o, char const *sect, int n, int const *offsets, char const *const *names) {
+	const uint8_t *h = macho_section(o, sect);
+	if (h == NULL || get_u32(h + 60) != (uint32_t)n) return 0;
+	for (int i = 0; i < n; i++) {
+		const uint8_t *r = o + get_u32(h + 56) + 8*i;
+		if (get_u32(r) != (uint32_t)offsets[i]) return 0;
+		if (strcmp(macho_sym_name(o, get_u32(r + 4) & 0xffffff), names[i]) != 0) return 0;
+	}
+	return 1;
+}
+
+/* 32 zero bytes in the section `sect`, or in __data when it is NULL, with four pointers stored in the order given */
+static void define_ptrs(tyg_module *m, char const *name, char const *sect, int const *offsets, char const *const *targets) {
+	static const long long zero[4] = {0};
+	tyg_sym s = tyg_symbol(m, name, TYG_SYM_GLOBAL);
+	if (sect) CHECK(tyg_data_named(m, s, sect, TYG_SECF_WRITE, zero, 32, 8) == 0);
+	else CHECK(tyg_data(m, s, TYG_SECTION_DATA, zero, 32, 8) == 0);
+	for (int i = 0; i < 4; i++) {
+		tyg_sym t = tyg_symbol(m, targets[i], TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+		CHECK(tyg_data_reloc(m, s, offsets[i], 8, t, 0) == 0);
+	}
+}
+
+/* Mach-O relocations go out by descending address, and those of one address in the order they
+ * were made. Apple's ld-prime asserts on an ARM64 PAGE21 that comes before its PAGEOFF12. */
+static void macho_reloc_order(tyg_arch arch) {
+	static char const *const abcd[4] = {"sym_a", "sym_b", "sym_c", "sym_d"};
+	static char const *const bacd[4] = {"sym_b", "sym_a", "sym_c", "sym_d"};
+	static int const mixed[4] = {16, 0, 24, 8}, falling[4] = {24, 16, 8, 0};
+	static int const twice[4] = {16, 8, 8, 0}, twice_mixed[4] = {8, 16, 8, 0}, twice_rising[4] = {0, 8, 8, 16};
+	static char const *const dbca[4] = {"sym_d", "sym_b", "sym_c", "sym_a"};
+	static char const *const u_abcd[4] = {"_sym_a", "_sym_b", "_sym_c", "_sym_d"};
+	static char const *const u_cadb[4] = {"_sym_c", "_sym_a", "_sym_d", "_sym_b"};
+	static const int one = 1;
+	tyg_target target = tyg_host_target();
+	target.arch = arch;
+	target.os = TYG_OS_DARWIN;
+	target.pic = 1;
+	target.debug_info = TYG_DEBUG_DWARF;
+	tyg_module *m = tyg_module_new(target, "relocs.c");
+	tyg_file file = tyg_debug_file(m, "relocs.c");
+	const tyg_type *i32 = tyg_type_scalar(m, TYG_I32);
+	const tyg_type *int_dt = tyg_type_base(m, "int", 4, TYG_DT_SIGNED);
+	const tyg_type *fn_dt = tyg_type_func(m, int_dt, NULL, 0, 0);
+	tyg_sig *sig = tyg_sig_new(m, i32, NULL, 0, 0);
+
+	tyg_sym syms[4];
+	syms[0] = tyg_symbol(m, "local_data", 0);
+	syms[1] = tyg_symbol(m, "ext_a", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+	syms[2] = tyg_symbol(m, "ext_b", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+	syms[3] = tyg_symbol(m, "tls", TYG_SYM_GLOBAL | TYG_SYM_TLS);
+	CHECK(tyg_data(m, syms[0], TYG_SECTION_DATA, &one, 4, 4) == 0);
+	CHECK(tyg_data(m, syms[3], TYG_SECTION_TDATA, &one, 4, 4) == 0);
+	CHECK(tyg_debug_global(m, "local_data", int_dt, syms[0], file, 1) == 0);
+
+	/* int f(void) { return local_data + ext_a + ext_b + tls + callee(); }, and g the same */
+	for (int i = 0; i < 2; i++) {
+		char const *name = i ? "g" : "f";
+		tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, name, TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
+		tyg_debug_proc(p, name, fn_dt, file, 2 + i);
+		tyg_loc(p, file, 2 + i, 1);
+		tyg_val sum = tyg_iconst(p, TYG_I32, 0);
+		for (int k = 0; k < 4; k++) sum = tyg_bin(p, TYG_ADD, sum, tyg_load(p, TYG_I32, tyg_at_sym(syms[k], 0)));
+		tyg_val c = tyg_call(p, sig, tyg_direct(tyg_symbol(m, "callee", TYG_SYM_FUNC)), NULL, 0, NULL, NULL);
+		tyg_ret(p, tyg_bin(p, TYG_ADD, sum, c));
+		CHECK(tyg_proc_end(p) == 0);
+	}
+	/* code in a second section, so there is a __debug_ranges too */
+	tyg_proc *p = tyg_proc_begin(m, tyg_symbol(m, "h", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
+	CHECK(tyg_proc_section(p, "tg_code") == 0);
+	tyg_debug_proc(p, "h", fn_dt, file, 4);
+	tyg_loc(p, file, 4, 1);
+	tyg_ret(p, tyg_iconst(p, TYG_I32, 1));
+	CHECK(tyg_proc_end(p) == 0);
+
+	/* one section each, so each keeps its own order on the way in */
+	define_ptrs(m, "mixed", "__DATA,tg_mixed", mixed, abcd);
+	define_ptrs(m, "falling", "__DATA,tg_falling", falling, abcd);
+	define_ptrs(m, "twice", "__DATA,tg_twice", twice, abcd);
+	define_ptrs(m, "twice_mixed", "__DATA,tg_twice_mixed", twice_mixed, bacd);
+	define_ptrs(m, "twice_rising", "__DATA,tg_twice_rising", twice_rising, dbca); /* a plain reversal would swap b and c */
+	define_ptrs(m, "plain", NULL, mixed, abcd); /* __data */
+
+	/* Two scrambled passes over 32 slots, with a distinct symbol for each relocation. */
+	static const uint64_t zeros[32] = {0};
+	tyg_sym pairs = tyg_symbol(m, "pairs", TYG_SYM_GLOBAL);
+	CHECK(tyg_data_named(m, pairs, "__DATA,tg_pairs", TYG_SECF_WRITE, zeros, sizeof(zeros), 8) == 0);
+	char names[64][20];
+	int offsets[64];
+	char const *expected[64];
+	for (int i = 0; i < 64; i++) {
+		int slot = (13 * i) % 32;
+		snprintf(names[i], sizeof(names[i]), "_pair_%02d", i);
+		tyg_sym t = tyg_symbol(m, names[i] + 1, TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
+		CHECK(tyg_data_reloc(m, pairs, 8 * slot, 8, t, 0) == 0);
+		offsets[i] = 8 * (31 - i / 2);
+		expected[2 * (31 - slot) + i / 32] = names[i];
+	}
+
+	const uint8_t *o = NULL;
+	size_t size = 0;
+	if (!emit_ok(m, &o, &size)) { tyg_module_free(m); return; }
+
+	/* every section; the ones listed must have two relocations or more, or they show no order */
+	static char const *const wanted[6] = {"__text", "__data", "__thread_vars", "__compact_unwind",
+		"__debug_info", "__debug_line"};
+	for (int i = 0; i < 6; i++) {
+		const uint8_t *h = macho_section(o, wanted[i]);
+		CHECK(h != NULL && get_u32(h + 60) >= 2);
+		if (h == NULL || get_u32(h + 60) < 2) printf("  in %s\n", wanted[i]);
+	}
+	uint32_t ncmds = get_u32(o + 16), at = 32;
+	for (uint32_t c = 0; c < ncmds; c++) {
+		uint32_t nsects = get_u32(o + at) == 0x19 ? get_u32(o + at + 64) : 0; /* LC_SEGMENT_64 */
+		for (uint32_t s = 0; s < nsects; s++) {
+			const uint8_t *h = o + at + 72 + 80*s;
+			const uint8_t *r = o + get_u32(h + 56);
+			uint32_t n = get_u32(h + 60);
+			int text = strncmp((char const *)h, "__text", 16) == 0, ordered = 1;
+			for (uint32_t k = 1; k < n; k++) {
+				uint32_t prev = get_u32(r + 8*(k - 1)), cur = get_u32(r + 8*k);
+				if (prev < cur || (text && prev == cur)) ordered = 0;
+			}
+			CHECK(ordered);
+			if (!ordered) printf("  in %.16s\n", (char const *)h);
+		}
+		at += get_u32(o + at + 4);
+	}
+
+	CHECK(macho_relocs_are(o, "tg_mixed", 4, falling, u_cadb));
+	CHECK(macho_relocs_are(o, "tg_falling", 4, falling, u_abcd));
+	CHECK(macho_relocs_are(o, "tg_twice", 4, twice, u_abcd));
+	CHECK(macho_relocs_are(o, "tg_twice_mixed", 4, twice, u_abcd));
+	CHECK(macho_relocs_are(o, "tg_twice_rising", 4, twice, u_abcd));
+	CHECK(macho_relocs_are(o, "tg_pairs", 64, offsets, expected));
+
+	const uint8_t *text = macho_section(o, "__text");
+	if (arch == TYG_ARCH_ARM64 && text != NULL) {
+		/* PAGE21, GOT_LOAD_PAGE21 and TLVP_LOAD_PAGE21 are 3, 5 and 8; each one's PAGEOFF12 is the
+		 * next number, for the next instruction, and must be the entry before it */
+		const uint8_t *r = o + get_u32(text + 56);
+		uint32_t n = get_u32(text + 60);
+		int pages[16] = {0};
+		for (uint32_t k = 0; k < n; k++) {
+			uint32_t info = get_u32(r + 8*k + 4), type = info >> 28;
+			pages[type]++;
+			if (type != 3 && type != 5 && type != 8) continue;
+			CHECK(k > 0);
+			if (k == 0) continue;
+			uint32_t low = get_u32(r + 8*k - 4);
+			CHECK(low >> 28 == type + 1 && (low & 0xffffff) == (info & 0xffffff));
+			CHECK(get_u32(r + 8*k - 8) == get_u32(r + 8*k) + 4);
+		}
+		/* in both f and g */
+		CHECK(pages[2] == 2); /* BRANCH26 */
+		CHECK(pages[3] == 2 && pages[4] == 2);
+		CHECK(pages[5] == 4 && pages[6] == 4);
+		CHECK(pages[8] == 2 && pages[9] == 2);
+	}
+	tyg_module_free(m);
 }
 
 /* The COFF section `name` header, or NULL; COFF symbol `name` (8 bytes or less), or NULL. */
@@ -554,6 +745,8 @@ int main(void) {
 	macho_section_types();
 	macho_common_align();
 	macho_section_count();
+	macho_reloc_order(TYG_ARCH_ARM64);
+	macho_reloc_order(TYG_ARCH_X64);
 	coff_align_limit();
 	coff_common_align();
 	printf(failures ? "unsupported: %d FAILED\n" : "unsupported: all passed\n", failures);

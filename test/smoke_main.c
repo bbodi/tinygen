@@ -39,6 +39,7 @@ long long tg_bigalloca(long long n);
 int tg_tls_bump(void);
 long long tg_read_ext(void);
 long long tg_read_ext_plain(void);
+long long tg_read_ext_both(void);
 int tg_weak_answer(void);
 extern void *tg_weak_ptr;
 long long tg_node_sum(struct Node *n, Point p);
@@ -239,6 +240,7 @@ int main(void) {
 	CHECK(tg_tls_bump() == 45);
 	CHECK(tg_read_ext() == 1234);
 	CHECK(tg_read_ext_plain() == 4321);
+	CHECK(tg_read_ext_both() == 1234 + 4321 + 3);
 	CHECK(tg_weak_answer() == 7);
 	CHECK(tg_weak_ptr == &tg_weak_target);
 	CHECK(tg_origin.x == 10 && tg_origin.y == 20);

@@ -181,8 +181,9 @@ typedef struct tgMachoPendingReloc {
 	i32  address;
 	i32  sym;
 	u32  type;
-	bool pcrel;
 	u32  length; // log2 of the size
+	i32  order;  // the position before sorting, set by tg_macho_sort_relocs
+	bool pcrel;
 	bool by_section;
 } tgMachoPendingReloc;
 
@@ -287,10 +288,57 @@ TG_INTERNAL tgMachoPendingReloc tg_macho_pending_reloc(i32 address, i32 sym, u32
 	r.address = address;
 	r.sym = sym;
 	r.type = type;
-	r.pcrel = pcrel;
 	r.length = length;
+	r.order = 0;
+	r.pcrel = pcrel;
 	r.by_section = by_section;
 	return r;
+}
+
+TG_INTERNAL bool tg_macho_reloc_after(tgMachoPendingReloc const *a, tgMachoPendingReloc const *b) {
+	return a->address < b->address || (a->address == b->address && a->order > b->order);
+}
+
+TG_INTERNAL void tg_macho_reloc_sift(tgMachoPendingReloc *d, isize i, isize n) {
+	while (i < n / 2) {
+		isize child = 2 * i + 1;
+		if (child + 1 < n && tg_macho_reloc_after(&d[child + 1], &d[child])) child++;
+		if (!tg_macho_reloc_after(&d[child], &d[i])) break;
+		tg_swap(tgMachoPendingReloc, d[i], d[child]);
+		i = child;
+	}
+}
+
+// Mach-O relocations go out in descending r_address order, like Apple's as and LLVM write
+// them: ld-prime's addFixupFromRelocations asserts on an ARM64 PAGE21 that comes before its
+// PAGEOFF12. Entries of one address keep their order, since a pair (ADDEND + PAGE21,
+// SUBTRACTOR + UNSIGNED) depends on it. Code relocations arrive ascending, so a reversal
+// is the usual case.
+TG_INTERNAL void tg_macho_sort_relocs(tgMachoPendingRelocArray *a) {
+	if (a->count <= 1) return;
+	bool desc = true, strict_asc = true;
+	for (isize k = 1; k < a->count; k++) {
+		if (a->data[k-1].address < a->data[k].address) desc = false;
+		else strict_asc = false;
+	}
+	if (desc) return;
+	if (strict_asc) {
+		for (isize i = 0, j = a->count - 1; i < j; i++, j--) {
+			tgMachoPendingReloc t = a->data[i];
+			a->data[i] = a->data[j];
+			a->data[j] = t;
+		}
+		return;
+	}
+	// In-place heapsort keeps the entry that belongs last at the root.
+	tgMachoPendingReloc *d = a->data;
+	isize n = a->count;
+	for (isize k = 0; k < n; k++) d[k].order = (i32)k;
+	for (isize i = n / 2; i-- > 0; ) tg_macho_reloc_sift(d, i, n);
+	for (isize end = n - 1; end > 0; end--) {
+		tg_swap(tgMachoPendingReloc, d[0], d[end]);
+		tg_macho_reloc_sift(d, 0, end);
+	}
 }
 
 // The segment and section of a named section, see the top of the file.
@@ -769,6 +817,7 @@ TG_INTERNAL bool tg_write_macho(tgModule *m, tgBytes *out) {
 		i32 i = layout[li];
 		if (!sect_number[i]) continue;
 		reloff[i] = out->count;
+		tg_macho_sort_relocs(&sec_relocs[i]);
 		for (isize k = 0; k < sec_relocs[i].count; k++) {
 			tgMachoPendingReloc const *pr = &sec_relocs[i].data[k];
 			u32 r_info;

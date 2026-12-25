@@ -473,6 +473,8 @@ static void build_tls_alias(void) {
 // long long tg_read_ext(void) { return tg_ext_value; }
 // extern long long tg_ext_plain; -- defined by smoke_main.c, foreign data: direct on Windows
 // long long tg_read_ext_plain(void) { return tg_ext_plain; }
+// long long tg_read_ext_both(void) { return tg_ext_value + tg_ext_plain + tg_add(1, 2); }
+// -- two GOT loads and a call in one function: Apple's ld-prime checks the order of their relocations
 // int tg_weak_answer(void) { return 7; } -- a weak definition
 // void *tg_weak_ptr = &tg_weak_target; -- a weak reference, defined by smoke_main.c
 static void build_ext_weak(void) {
@@ -485,6 +487,18 @@ static void build_ext_weak(void) {
 	tyg_sym plain = tyg_symbol(m, "tg_ext_plain", TYG_SYM_GLOBAL | TYG_SYM_FOREIGN);
 	p = tyg_proc_begin(m, tyg_symbol(m, "tg_read_ext_plain", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
 	tyg_ret(p, tyg_load(p, TYG_I64, tyg_at_sym(plain, 0)));
+	check(tyg_proc_end(p));
+
+	const tyg_type *aparams[2] = {i32t(), i32t()};
+	tyg_sig *asig = tyg_sig_new(m, i32t(), aparams, 2, 0);
+	p = tyg_proc_begin(m, tyg_symbol(m, "tg_read_ext_both", TYG_SYM_FUNC | TYG_SYM_GLOBAL), sig);
+	tyg_val both = tyg_load(p, TYG_I64, tyg_at_sym(ext, 0));
+	both = tyg_bin(p, TYG_ADD, both, tyg_load(p, TYG_I64, tyg_at_sym(plain, 0)));
+	tyg_arg args[2];
+	args[0] = val_arg(tyg_iconst(p, TYG_I32, 1));
+	args[1] = val_arg(tyg_iconst(p, TYG_I32, 2));
+	tyg_val sum = tyg_call(p, asig, tyg_direct(tyg_symbol(m, "tg_add", 0)), args, 2, NULL, NULL);
+	tyg_ret(p, tyg_bin(p, TYG_ADD, both, tyg_convert(p, TYG_SEXT, TYG_I64, sum)));
 	check(tyg_proc_end(p));
 
 	tyg_sig *wsig = tyg_sig_new(m, i32t(), NULL, 0, 0);
